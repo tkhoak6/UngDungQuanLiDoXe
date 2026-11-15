@@ -3,6 +3,12 @@
 Flutter (single codebase Android + iOS) — customer 5 tabs + staff 4 tabs,
 offline-first với SQLite local mirror (sqflite). Không động vào app Electron.
 
+V1 có thêm: **vé QR** (quét bằng camera, xác thực offline bằng khóa HMAC lưu trong
+Android Keystore), **đọc biển số ANPR on-device** (ML Kit, không gửi ảnh lên mạng),
+**thông báo local 4 sự kiện** (`flutter_local_notifications` + `workmanager`),
+**ghi nhớ đăng nhập** (mặc định BẬT, token trong secure storage + bảng `remember_tokens`),
+**đặt chỗ 24/7 kể cả qua đêm**. APK release ~115 MB (tắt R8/minify do JDK 25).
+
 ## Chạy
 
 ```bash
@@ -29,3 +35,7 @@ Auth V1 dùng hash demo `'demo:<pw>'` trong SQLite local để chạy độc l�
 Trước khi thay bằng bcrypt/server-sync thật: bắt buộc security review
 (OWASP Mobile: không lưu secret/PIN plaintext, dùng flutter_secure_storage,
 certificate pinning cho Dio). Xem `lib/repos/auth_repo.dart`.
+
+Đã dùng `flutter_secure_storage` cho **khóa xác thực QR** (`lib/data/qr_key_store.dart`)
+và **token remember-me** (`lib/data/remember_session_store.dart`, chỉ lưu hash) — nhưng
+`password_hash` của tài khoản local **vẫn là hash demo**, chưa đạt production.
