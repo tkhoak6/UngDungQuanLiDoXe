@@ -304,15 +304,28 @@ table.grid tr:last-child td { border-bottom: 0; }
 .chip { border: 1px solid var(--color-border-strong); background: var(--color-surface); border-radius: 999px; padding: 6px 14px; font-size: var(--scale-14); font-weight: 500; cursor: pointer; font-family: var(--font-ui); }
 .chip[aria-pressed="true"] { background: var(--color-primary); border-color: var(--color-primary); color: #fff; font-weight: 700; }
 
-.login-wrap { display: flex; min-height: 100vh; min-width: 1280px; }
-.login-brand { width: 480px; background: var(--color-primary); color: #fff; padding: 48px; display: flex; flex-direction: column; justify-content: center; }
+/* FE-028: 1 card duy nhất căn giữa viewport (bỏ 2-col brand-split ở màn
+   login — user chê form lệch phải 2 lần). Wrap flex center cả 2 chiều;
+   card margin:auto = safe-center (form đăng ký cao hơn viewport vẫn cuộn
+   được, không kẹp đỉnh). Nền bg + pattern chấm rất nhẹ từ tokens. */
+.login-wrap { display: flex; align-items: center; justify-content: center; min-height: 100vh; min-height: 100dvh; padding: 24px 16px; background-color: var(--color-bg); background-image: radial-gradient(var(--color-border) 1px, transparent 1.5px); background-size: 22px 22px; }
+.login-card { width: 100%; max-width: 460px; margin: auto; }
+/* FE-029 (nối FE-028): căn giữa ngang khối header card login (brand row +
+   h2 tiêu đề + p mô tả) — áp cả 2 mode vì JSX header dùng chung, chỉ đổi
+   text theo mode. Pure CSS, KHÔNG đụng JSX. Màu/font giữ nguyên (chỉ
+   text-align + justify-content). */
+.login-card > div:first-child { justify-content: center; text-align: center; }
+.login-card > h2:first-of-type,
+.login-card > h2:first-of-type + p { text-align: center; }
+.login-logo { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; flex-shrink: 0; border-radius: var(--radius-12); background: var(--color-primary); color: #fff; font-size: var(--scale-20); font-weight: 800; }
+/* Skeleton boot trong App.tsx vẫn dùng .login-form-col — cho trong suốt để
+   card thành flex-item trực tiếp của wrap, vẫn căn giữa, không sửa App.tsx. */
+.login-form-col { display: contents; }
+.login-form-col > .card { margin: auto; }
 /* Trang guest chromeless — cùng luật collapse với .shell (spec ui-fixes-001 §C2.1). */
 .guest-root { min-height: 100vh; }
 .guest-logo { display: inline-flex; align-items: center; gap: 8px; font-size: var(--scale-20); font-weight: 800; color: var(--color-primary); }
 .caps-hint { display: inline-flex; align-items: center; gap: 6px; color: var(--color-warning-strong); }
-.login-brand h1 { font-size: var(--scale-32); margin: 0 0 16px; }
-.login-form-col { flex: 1; display: flex; align-items: center; justify-content: center; background: var(--color-bg); }
-.login-card { width: 400px; }
 
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .drawer { position: fixed; right: 0; top: 0; bottom: 0; width: 360px; background: var(--color-surface); border-left: 1px solid var(--color-border); padding: 24px; z-index: 40; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
@@ -379,6 +392,5 @@ table.grid tr:last-child td { border-bottom: 0; }
   .nav-item { justify-content: center; padding: 10px 8px; }
   .nav-item .nav-label { display: none; }
   .sidebar-role { display: none; }
-  .login-brand { display: none; }
   .content { padding: 16px; }
 }

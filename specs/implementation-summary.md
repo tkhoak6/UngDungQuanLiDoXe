@@ -285,4 +285,75 @@ không đặt được, sai là báo đỏ. Khó dùng.
   binding) — QA tay: tick remember → login → tắt app → mở lại → vào thẳng;
   resume fail → login thường không banner đỏ; logout mọi role → token thu hồi.
 
+---
+
+## FE-027 — Căn giữa form đăng nhập (nối FE-025/FE-026)
+
+## QUYẾT ĐỊNH layout: giữ 2 cột, center khối tổng
+
+- Layout hiện tại là **2 cột** (brand xanh 480px + form) — KHÔNG gộp 1 cột.
+  Giữ nguyên 2 cột nhưng căn giữa **khối tổng** trong viewport desktop rộng;
+  card form (cả mode Đăng nhập + Đăng ký, cùng 1 `<form class="login-card">`)
+  center ngang + dọc trong cột form.
+- Nguyên nhân lệch trái: `.login-wrap` giữ `min-width: 1280px` (copy từ
+  `.shell`) → cửa sổ desktop hẹp hơn 1280 bị scroll ngang, form bị đẩy lệch.
+  Không đụng `LoginPage.tsx` (không cần đổi JSX), không đụng flow auth/modal.
+
+## Thay đổi (chỉ `src/renderer/index.css`, 2 rule)
+
+- `.login-wrap`: bỏ `min-width: 1280px`; thêm `justify-content: center`,
+  `background: var(--color-bg)`, `min-height: 100dvh` (song song 100vh).
+- `.login-form-col`: `flex: 0 1 720px` (thay `flex: 1`) + `padding: 32px 24px`
+  + `min-width: 0`; bỏ `align-items: center`.
+- `.login-card`: `width: 100%; max-width: 460px` (thay `width: 400px`).
+- Mới `.login-form-col > .card { margin: auto; }` — center dọc kiểu
+  safe-center (form Đăng ký cao hơn viewport vẫn cuộn được, không kẹp đỉnh);
+  bao luôn skeleton boot "Đang mở phiên làm việc…" trong `App.tsx` (dùng
+  chung `.login-wrap` / `.login-form-col`).
+- Cửa hẹp <1279px: media query cũ giữ nguyên (ẩn brand, `min-width: 0`) —
+  form-col tối đa 720px, card co theo `width: 100%`, không vỡ.
+
+## Verification (FE-027)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0). Không `console.log` (không đổi TS).
+- `npm run build:renderer` (vite) → **built in 8.77s**, không restart app.
+- Chưa chạy: nhìn tay trên Electron cửa sổ rộng/hẹp + mode Đăng ký
+  (form cao, kiểm tra cuộn) — cần designer QA tay.
+
+---
+
+## FE-028 — Login 1 thẻ căn giữa (nối FE-027 chưa đạt)
+
+## QUYẾT ĐỊNH layout: bỏ 2 cột brand-split ở màn login
+
+- User chê 2 lần: 2 cột (brand xanh trái + form phải) khiến form luôn lệch
+  phải màn hình. FE-027 chỉ căn giữa khối tổng nên vẫn lệch. Lần này BỎ
+  2 cột ở màn login → 1 card duy nhất căn giữa viewport ngang + dọc.
+- Logic auth giữ nguyên 100% (2 mode, validation, link guest, remember,
+  flash logout, caps-lock, phone-taken) — chỉ đổi JSX khung ngoài + CSS.
+
+## Thay đổi (chỉ `src/renderer/pages/LoginPage.tsx` + `src/renderer/index.css`)
+
+- `LoginPage.tsx`: xóa `.login-brand` (panel xanh 480px + 3 bullet) và
+  wrapper `.login-form-col`; `<form class="login-card card">` thành con
+  trực tiếp của `.login-wrap`. Đầu card: badge `login-logo` 44px nền
+  Primary chữ "B" + tên "Bãi Xe Thông Minh" màu Primary + dòng version
+  (gọn, không bê panel brand vào). Phần còn lại của form giữ nguyên.
+- `index.css`: `.login-wrap` → flex center 2 chiều, `min-height 100dvh`,
+  `padding 24px 16px`, nền `var(--color-bg)` + pattern chấm radial từ
+  `var(--color-border)` 22px (rất nhẹ, không màu mới). `.login-card`
+  `width:100%; max-width:460px; margin:auto` (safe-center: form đăng ký
+  cao vẫn cuộn được). Mới `.login-logo` (token primary/radius/scale).
+  Xóa mọi rule `.login-brand` (kể cả `display:none` trong media <1279px).
+  `.login-form-col { display:contents }` giữ lại cho skeleton boot trong
+  `App.tsx` (không sửa App.tsx theo scope) — card thành flex-item trực
+  tiếp, vẫn căn giữa.
+
+## Verification (FE-028)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0, không output). Không `console.log`.
+- `npm run build:renderer` (vite) → **built in 8.16s**, không restart app.
+- Chưa chạy: nhìn tay trên Electron 1280+ và cửa sổ hẹp/thấp + mode Đăng
+  ký (form cao, kiểm tra cuộn) — cần designer QA (Phase 3).
+
 

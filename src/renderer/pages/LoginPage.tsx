@@ -210,23 +210,24 @@ export function LoginPage(): JSX.Element {
 
   return (
     <div className="login-wrap">
-      <div className="login-brand">
-        <h1>Bãi xe thông minh</h1>
-        <ul style={{ fontSize: 16, lineHeight: 2, paddingLeft: 20, margin: 0 }}>
-          <li>Check-in / check-out trong vài giây</li>
-          <li>Tính phí tự động, preview trước thu</li>
-          <li>Vé tháng + báo cáo doanh thu</li>
-        </ul>
-        <div style={{ marginTop: 32, fontSize: 12, opacity: 0.8 }}>v1.0.0 · Electron + SQLite (local-first)</div>
-      </div>
-      <div className="login-form-col">
-        <form
-          className="login-card card"
-          onSubmit={mode === 'login' ? handleLoginSubmit : handleRegisterSubmit}
-          aria-label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký tài khoản khách'}
-          aria-busy={busy}
-        >
-          <h2 style={{ margin: '0 0 4px', fontSize: 20 }}>
+      <form
+        className="login-card card"
+        onSubmit={mode === 'login' ? handleLoginSubmit : handleRegisterSubmit}
+        aria-label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký tài khoản khách'}
+        aria-busy={busy}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+          <span className="login-logo" aria-hidden="true">B</span>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 18, color: 'var(--color-primary)', lineHeight: 1.25 }}>
+              Bãi Xe Thông Minh
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--color-text-60)' }}>
+              v1.0.0 · Electron + SQLite (local-first)
+            </div>
+          </div>
+        </div>
+        <h2 style={{ margin: '0 0 4px', fontSize: 20 }}>
             {mode === 'login' ? 'Đăng nhập' : 'Đăng ký tài khoản khách'}
           </h2>
           <p style={{ margin: '0 0 16px', color: 'var(--color-text-60)', fontSize: 14 }}>
@@ -488,8 +489,7 @@ export function LoginPage(): JSX.Element {
           <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--color-text-60)', textAlign: 'center' }}>
             Không cần tài khoản — chỉ xem, không gửi xe.
           </p>
-        </form>
-      </div>
+      </form>
     </div>
   );
 }
