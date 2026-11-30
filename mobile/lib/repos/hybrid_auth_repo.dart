@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:developer' as dev;
+import 'dart:io';
 
+import 'package:pocketbase/pocketbase.dart';
+
+import '../core/validators.dart';
 import '../data/pb_auth_remote.dart';
 import '../data/pb_client.dart';
 import '../data/remember_session_store.dart';
@@ -10,6 +14,10 @@ import 'auth_repo.dart';
 
 /// Nguồn phiên đăng nhập — hiển thị ở Cá nhân/Tôi + màn Trạng thái.
 enum AuthSource { remote, local }
+
+/// Kết quả đổi mật khẩu (RV5-15): đã đẩy lên server hay chỉ đổi local
+/// (offline → gắn cờ `needs_server_sync`, KHÔNG bao giờ log secret).
+enum PasswordChangeOutcome { pushed, localPending }
 
 class HybridAuthResult {
   const HybridAuthResult(this.user, this.source);
@@ -136,12 +144,146 @@ class HybridAuthRepo {
       password: password,
       fullName: fullName,
     );
+    // RV5-04: gắn cờ pending TRƯỚC khi sync nền — rớt mạng là còn cờ để
+    // mở app sau + nút "Đồng bộ" thấy. Sync ok → cờ tắt.
+    await _local.setNeedsServerSync(user.id, true);
     unawaited(_syncNewAccountToServer(
       phone: phone.trim(),
       password: password,
       fullName: fullName.trim(),
     ));
     return HybridAuthResult(user, AuthSource.local);
+  }
+
+  /// RV5-04: đẩy thủ công tài khoản còn cờ `needs_server_sync` lên server
+  /// (nút "Đồng bộ" ở Cá nhân — user nhập lại MK vì app KHÔNG lưu password).
+  /// Thành công → tắt cờ. Thất bại → throw [AuthException] tiếng Việt rõ lý do.
+  Future<void> syncAccountNow({
+    required int userId,
+    required String password,
+  }) async {
+    final row = await _local.userRowById(userId);
+    if (row == null) {
+      throw const AuthException(
+          'NOT_FOUND', 'Tài khoản không còn trên máy này.');
+    }
+    final username = row['username'] as String;
+    final phone = row['phone'] as String?;
+    final identity =
+        (phone != null && phone.isNotEmpty) ? phone : username;
+    final pb = await _pbLoader();
+    if (pb == null) {
+      throw const AuthException(
+          'OFFLINE', 'Chưa kết nối được máy chủ — thử lại khi có mạng.');
+    }
+    final register = _remoteRegisterOverride ?? _defaultRemoteRegister;
+    try {
+      final remote = await register(
+        pb,
+        phone: identity,
+        password: password,
+        fullName: (row['full_name'] as String?) ?? '',
+      );
+      await _mirrorLocal(
+        username: username,
+        password: password,
+        remote: remote,
+      );
+    } on PbOfflineException {
+      throw const AuthException(
+          'OFFLINE', 'Chưa kết nối được máy chủ — thử lại khi có mạng.');
+    } on PbAuthFailure catch (e) {
+      if (e.code == 'PHONE_TAKEN') {
+        try {
+          await _remoteLoginAndMirror(pb, username, password);
+        } on PbOfflineException {
+          throw const AuthException('OFFLINE',
+              'Chưa kết nối được máy chủ — thử lại khi có mạng.');
+        } on PbAuthFailure catch (e2) {
+          throw AuthException(e2.code, e2.message);
+        }
+      } else {
+        throw AuthException(e.code, e.message);
+      }
+    }
+    await _local.setNeedsServerSync(userId, false);
+  }
+
+  /// RV5-15: đổi mật khẩu — THỬ ĐẨY LÊN SERVER TRƯỚC, server nhận mới cho
+  /// đổi local. Server từ chối → throw rõ lý do, local GIỮ NGUYÊN.
+  /// Offline → đổi local + gắn cờ `needs_server_sync` (báo rõ cho user).
+  /// KHÔNG log password/MK dưới mọi hình thức.
+  Future<PasswordChangeOutcome> changePassword({
+    required int userId,
+    required String current,
+    required String fresh,
+  }) async {
+    final row = await _local.userRowById(userId);
+    if (row == null) {
+      throw const AuthException(
+          'NOT_FOUND', 'Tài khoản không còn trên máy này.');
+    }
+    if (row['password_hash'] != 'demo:$current') {
+      throw const AuthException('INVALID_CURRENT_PASSWORD',
+          'Mật khẩu hiện tại chưa đúng.');
+    }
+    final err = Validators.newPassword(fresh, current);
+    if (err != null) throw AuthException('WEAK_PASSWORD', err);
+    final username = row['username'] as String;
+    final pb = await _pbLoader();
+    if (pb == null) {
+      await _local.changePassword(
+          userId: userId, current: current, fresh: fresh);
+      await _local.setNeedsServerSync(userId, true);
+      return PasswordChangeOutcome.localPending;
+    }
+    // Server trước: login bằng MK hiện tại để xác thực + lấy record id.
+    late final PbRemoteUser remote;
+    try {
+      remote = await pbLogin(pb.client, username, current);
+    } on PbOfflineException {
+      await _local.changePassword(
+          userId: userId, current: current, fresh: fresh);
+      await _local.setNeedsServerSync(userId, true);
+      return PasswordChangeOutcome.localPending;
+    } on PbAuthFailure catch (e) {
+      throw AuthException('SERVER_MISMATCH',
+          'Máy chủ từ chối mật khẩu hiện tại (${e.code}) — mật khẩu trên máy chưa đổi. Ra quầy để xử lý.');
+    }
+    try {
+      await pb.client
+          .collection('users')
+          .update(remote.id, body: {
+            'password': fresh,
+            'passwordConfirm': fresh,
+          })
+          .timeout(PbClient.rpcTimeout);
+    } on TimeoutException {
+      throw const AuthException('SERVER_REJECT',
+          'Đổi mật khẩu trên máy chủ thất bại (quá thời gian) — mật khẩu trên máy chưa đổi. Thử lại khi có mạng.');
+    } on SocketException {
+      throw const AuthException('SERVER_REJECT',
+          'Đổi mật khẩu trên máy chủ thất bại (mất mạng) — mật khẩu trên máy chưa đổi. Thử lại khi có mạng.');
+    } on ClientException catch (e) {
+      throw AuthException('SERVER_REJECT',
+          'Đổi mật khẩu trên máy chủ thất bại (${e.statusCode}) — mật khẩu trên máy chưa đổi. Ra quầy để xử lý.');
+    }
+    await _local.changePassword(
+        userId: userId, current: current, fresh: fresh);
+    await _local.setNeedsServerSync(userId, false);
+    return PasswordChangeOutcome.pushed;
+  }
+
+  /// RV5-03: xem trước tài khoản đang được remember trên máy (để toast
+  /// khi login SĐT khác đè lên). Null = máy không nhớ ai.
+  Future<AppUser?> peekRememberedUser() async {
+    try {
+      final s = await _remember.readStored();
+      if (s == null) return null;
+      return await _local.findById(s.userId);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Sync nền tài khoản vừa tạo local lên PocketBase (fire-and-forget).
@@ -174,6 +316,8 @@ class HybridAuthRepo {
           password: password,
           remote: remote,
         );
+        // RV5-04: sync ok → tắt cờ pending (tìm theo username = SĐT).
+        await _clearSyncFlagByUsername(phone);
         dev.log('register sync: ok ($phone)', name: 'HybridAuthRepo');
       } on PbOfflineException {
         dev.log('register sync: offline → pending ($phone)',
@@ -182,6 +326,7 @@ class HybridAuthRepo {
         if (e.code == 'PHONE_TAKEN') {
           try {
             await _remoteLoginAndMirror(pb, phone, password);
+            await _clearSyncFlagByUsername(phone);
             dev.log('register sync: SĐT đã có → login+mirror ok ($phone)',
                 name: 'HybridAuthRepo');
           } catch (_) {
@@ -197,6 +342,25 @@ class HybridAuthRepo {
       // Catch-all: sync nền không bao giờ được crash app/test.
       dev.log('register sync: lỗi không mong đợi → pending ($e)',
           name: 'HybridAuthRepo');
+    }
+  }
+
+  /// RV5-04: tắt cờ `needs_server_sync` theo username (best-effort —
+  /// không tìm thấy / lỗi DB thì bỏ qua, cờ còn thì nút Đồng bộ lo tiếp).
+  Future<void> _clearSyncFlagByUsername(String username) async {
+    try {
+      final d = await _db.db;
+      final rows = await d.query(
+        'users',
+        where: 'username = ?',
+        whereArgs: [username],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        await _local.setNeedsServerSync(rows.first['id'] as int, false);
+      }
+    } catch (_) {
+      // Best-effort — cờ còn thì lần sau thử lại.
     }
   }
 

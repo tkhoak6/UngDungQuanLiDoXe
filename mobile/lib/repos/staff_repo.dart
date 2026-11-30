@@ -160,9 +160,11 @@ ORDER BY work_date DESC, id DESC LIMIT 1
       '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}:${n.second.toString().padLeft(2, '0')}';
 }
 
-/// SyncQueue stub V1: đếm pending + nút "Đồng bộ ngay" (P2 sync thật).
+/// SyncQueue V1: đếm pending + nút "ghi nhận kiểm tra" (P2 sync thật).
 /// Conflict chốt trước: server thắng cho giá/zone, client thắng cho
 /// giao dịch trong hàng đợi (payments append-only).
+/// RV5-05: `pushNow` CHỈ ghi `last_sync_at` (không đẩy pending nào) —
+/// UI phải ghi nhãn trung thực "Ghi nhận kiểm tra (chưa đẩy server)".
 class SyncQueue {
   SyncQueue(this._db);
 

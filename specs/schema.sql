@@ -225,16 +225,18 @@ CREATE TABLE IF NOT EXISTS payments (
 --      giữ chỗ 24/24 + qua đêm — BỎ khung 06:00–22:00; `end_time != start_time`
 --      (end < start = qua đêm sang hôm sau, duration +24h ở CHECK/app);
 --      duration 15p–4h (`CASE WHEN end>start THEN diff ELSE diff+86400 END
---      BETWEEN 900 AND 14400`); `date` = NGÀY BẮT ĐẦU (backend ép = today);
+--      BETWEEN 900 AND 14400`); `date` = NGÀY BẮT ĐẦU (backend ép = today local);
 --      `expires_at` = giờ KẾT THÚC + ~20p (datetime đầy đủ, tràn ngày khi qua
 --      đêm — sweep job dùng). Quá ~20p không check-in → sweep đánh expired.
 --    * vehicle_id NULLABLE: đặt theo SĐT + biển số text khi xe chưa có trong
 --      hệ thống; lúc check-in staff upsert vehicle rồi link sau.
---    * Quota ≤ 2 pending|active/customer: backend COUNT trước INSERT
+--    * Quota ≤ 2 pending/customer (BE-029: 'active' legacy migrate-012): backend COUNT trước INSERT
 --      (SQLite cấm subquery trong CHECK) — index idx_res_user_status_date.
---    * Luồng status: pending (giữ chỗ ≡ spec 'held') ──check-in──▶ active
---      ──dùng xong──▶ completed; quá expires_at ──sweep──▶ expired;
---      khách/staff hủy ──▶ cancelled.
+--    * Luồng status (BE-029: thống nhất pending → completed; DB cũ migrate-012):
+--      pending (giữ chỗ ≡ spec 'held') ──check-in bằng mã──▶ completed (≡ đã dùng);
+--      quá expires_at ──sweep──▶ expired; khách/staff hủy ──▶ cancelled.
+--    * GIỜ TƯỜNG LOCAL (BE-029 RV04-04/08): date/start/end/expires_at là
+--      wall-clock quầy — validate/sweep/E2 so chuỗi local, KHÔNG dùng UTC.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS reservations (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,

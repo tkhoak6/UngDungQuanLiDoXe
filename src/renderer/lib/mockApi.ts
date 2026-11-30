@@ -3,6 +3,7 @@
 // Shapes mirror seed.sql so UI can develop against realistic data.
 
 import type { RendererApi, ApiResult, RegisterInput, AuthUser } from './api';
+import type { CustomerTicketQrInput } from '../../shared/types';
 import { removeMyPassRequest, saveMyPassRequest } from './api';
 import type {
   ActivityListInput,
@@ -110,6 +111,15 @@ const passes: MonthlyPass[] = [
     customer_name: 'Trần Thị Bình', customer_phone: '0912345678',
     start_date: '2026-09-01', end_date: '2026-09-30', price: 300000,
     status: 'expired', created_by: 1, created_at: '2026-09-01 09:00:00', updated_at: '2026-09-01 09:00:00',
+  },
+  {
+    // FE-037 RV04-06: vé cancelled demo có cancel_reason để QA luồng "staff
+    // từ chối" ngay trên bản web (khách 0912345678 thấy lý do ở Vé của tôi).
+    id: 3, pass_code: 'MT-2026-0003', vehicle_id: 902, zone_id: 2,
+    customer_name: 'Trần Thị Bình', customer_phone: '0912345678',
+    start_date: '2026-10-01', end_date: '2026-10-31', price: 300000,
+    status: 'cancelled', created_by: 1, created_at: '2026-10-02 09:00:00', updated_at: '2026-10-05 10:00:00',
+    cancel_reason: 'Khu B đã hết chỗ vé tháng — ra quầy đổi sang khu C.',
   },
 ];
 
@@ -1268,6 +1278,51 @@ export const mockApi: RendererApi = {
     if (reservations[idx].status !== 'pending') return { ok: false, error: 'Vé giữ chỗ này không còn hiệu lực' };
     reservations.splice(idx, 1, { ...reservations[idx], status: 'cancelled' });
     return { ok: true, data: reservations[idx] };
+  },
+
+  // FE-038 NEW-QA-D1 mock `customer:ticket-qr` (mirror BE-029/BE-030):
+  // mine-only theo SĐT — nhận đúng field như backend: `{ticket_code}` cho vé
+  // lượt (Lịch sử), `{pass_code}` cho vé tháng (Vé của tôi). Ưu tiên
+  // ticket_code khi gửi cả hai (y hệt backend). Vé lạ → "Không tìm thấy vé".
+  async ticketQr(input: CustomerTicketQrInput) {
+    await delay(300);
+    if (!currentCustomerPhone) return { ok: false, error: 'Chưa đăng nhập' };
+    const ticketCode = (input.ticket_code ?? '').trim();
+    const passCode = (input.pass_code ?? '').trim();
+    if (ticketCode) {
+      const s = customerSessionSeeds.find((r) => r.ticket_code === ticketCode && r.phone === currentCustomerPhone);
+      if (s) {
+        const plateNorm = s.license_plate.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return {
+          ok: true,
+          data: {
+            qr_text: `P1.${s.ticket_code}.${plateNorm}.MOCK-SIG-DEMO`,
+            ticket_code: s.ticket_code,
+            license_plate: plateNorm,
+            check_in_at: s.check_in_at,
+          },
+        };
+      }
+      return { ok: false, error: 'Không tìm thấy vé của bạn' };
+    }
+    if (passCode) {
+      const pass = passes.find((p) => p.pass_code === passCode && p.customer_phone === currentCustomerPhone);
+      if (pass) {
+        const plate = passPlates[pass.pass_code] ?? customerVehicleSeeds.find((v) => v.id === pass.vehicle_id)?.license_plate ?? '';
+        const plateNorm = plate.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return {
+          ok: true,
+          data: {
+            qr_text: `P1.${pass.pass_code}.${plateNorm}.MOCK-SIG-DEMO`,
+            ticket_code: pass.pass_code,
+            license_plate: plateNorm,
+            check_in_at: pass.created_at,
+          },
+        };
+      }
+      return { ok: false, error: 'Không tìm thấy vé của bạn' };
+    }
+    return { ok: false, error: 'Mã vé là bắt buộc' };
   },
 
   // FE-035 NEW-QA1 mock `reservations:cancel` (mirror BE-028 contract): staff

@@ -36,6 +36,7 @@ class ParkingRepo {
 SELECT
   SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) AS free,
   SUM(CASE WHEN status = 'occupied' THEN 1 ELSE 0 END) AS occ,
+  SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END) AS resv,
   SUM(CASE WHEN status = 'maintenance' THEN 1 ELSE 0 END) AS maint
 FROM parking_spots WHERE zone_id = ?
 ''', [z['id']]);
@@ -46,6 +47,8 @@ FROM parking_spots WHERE zone_id = ?
         occupiedSpots: ((counts.first['occ'] as int?) ?? 0),
         maintenanceSpots: ((counts.first['maint'] as int?) ?? 0),
         capacity: z['capacity'] as int,
+        // RV5-06: ô giữ chỗ cộng vào occupancy (map/banner đếm chung).
+        reservedSpots: ((counts.first['resv'] as int?) ?? 0),
       ));
     }
     return out;
@@ -66,6 +69,11 @@ WHERE s.zone_id = ? ORDER BY s.spot_number
   }
 
   /// Check-in: tạo vehicle nếu mới + session parked + spot occupied (1 txn).
+  ///
+  /// RV5-12: bắt buộc `ownerPhone` (SĐT chủ xe, validate 10 số) — vé lọc
+  /// theo `owner_phone` nên thiếu là khách không bao giờ thấy vé/QR.
+  /// RV5-09: consume mã giữ chỗ → dùng ĐÚNG ô đã giữ (`spot_id` của
+  /// reservation), không chiếm ô mới; mã không còn hiệu lực → throw.
   Future<SessionRow> checkIn({
     required String plate,
     required String vehicleType,
@@ -74,10 +82,16 @@ WHERE s.zone_id = ? ORDER BY s.spot_number
     int? monthlyPassId,
     String? reservationCode,
     required int byUserId,
+    required String ownerPhone,
   }) async {
     final clean = Validators.normalizePlate(plate);
     final plateErr = Validators.plate(clean);
     if (plateErr != null) throw RepoException('INVALID_PLATE', plateErr);
+    final owner = ownerPhone.trim();
+    if (Validators.phone(owner) != null) {
+      throw const RepoException('INVALID_OWNER_PHONE',
+          'SĐT chủ xe chưa đúng (10 số, bắt đầu bằng 0).');
+    }
     final d = await _db.db;
     return d.transaction((txn) async {
       final dup2 = await txn.rawQuery('''
@@ -100,7 +114,36 @@ WHERE v.license_plate = ? AND ps.status = 'parked' LIMIT 1
             'ZONE_MISMATCH', 'Khu ${zone['code']} không nhận loại xe này.');
       }
       int resolvedSpot;
-      if (spotId != null) {
+      // RV5-09: consume mã giữ chỗ → dùng đúng ô đã giữ, không chiếm ô mới.
+      Map<String, Object?>? held;
+      final holdCode = (reservationCode ?? '').trim();
+      if (holdCode.isNotEmpty) {
+        final rrows = await txn.query(
+          'reservations',
+          where: 'code = ? AND status = ?',
+          whereArgs: [holdCode, 'pending'],
+          limit: 1,
+        );
+        if (rrows.isEmpty) {
+          throw const RepoException('RESERVATION_INVALID',
+              'Mã giữ chỗ không còn hiệu lực.');
+        }
+        held = rrows.first;
+      }
+      if (held != null && (held['spot_id'] as int?) != null) {
+        final hid = held['spot_id'] as int;
+        final srows = await txn.query(
+          'parking_spots',
+          where: 'id = ?',
+          whereArgs: [hid],
+          limit: 1,
+        );
+        if (srows.isEmpty) {
+          throw const RepoException(
+              'SPOT_GONE', 'Ô đã giữ không còn — chọn ô khác.');
+        }
+        resolvedSpot = hid;
+      } else if (spotId != null) {
         final s = (await txn.query('parking_spots',
                 where: 'id = ?', whereArgs: [spotId], limit: 1))
             .first;
@@ -128,9 +171,24 @@ WHERE v.license_plate = ? AND ps.status = 'parked' LIMIT 1
         vehicleId = await txn.insert('vehicles', {
           'license_plate': clean,
           'vehicle_type': vehicleType,
+          // RV5-12: gắn SĐT chủ xe ngay lúc check-in để vé hiện đúng máy khách.
+          'owner_phone': owner,
         });
       } else {
         vehicleId = vehicleRows.first['id'] as int;
+        final existingOwner =
+            (vehicleRows.first['owner_phone'] as String?) ?? '';
+        if (existingOwner.isEmpty) {
+          await txn.update(
+            'vehicles',
+            {'owner_phone': owner},
+            where: 'id = ?',
+            whereArgs: [vehicleId],
+          );
+        } else if (existingOwner != owner) {
+          throw const RepoException('PLATE_OWNED',
+              'Biển số này đã thuộc SĐT khác — kiểm tra lại SĐT chủ xe.');
+        }
       }
       final now = DateTime.now();
       final code =
@@ -154,12 +212,12 @@ WHERE v.license_plate = ? AND ps.status = 'parked' LIMIT 1
         where: 'id = ?',
         whereArgs: [resolvedSpot],
       );
-      if (reservationCode != null && reservationCode.isNotEmpty) {
+      if (held != null) {
         await txn.update(
           'reservations',
           {'status': 'active', 'pending_sync': 1},
-          where: 'code = ? AND status = ?',
-          whereArgs: [reservationCode, 'pending'],
+          where: 'id = ?',
+          whereArgs: [held['id']],
         );
       }
       return SessionRow(

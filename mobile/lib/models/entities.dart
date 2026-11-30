@@ -146,6 +146,9 @@ class ZoneAvailability {
     required this.occupiedSpots,
     required this.maintenanceSpots,
     required this.capacity,
+    // RV5-06: số ô đang giữ chỗ. Cộng vào occupancy ở banner/map
+    // (trước đây `reserved` rơi vào hư không → map báo đầy sai).
+    this.reservedSpots = 0,
   });
 
   final int zoneId;
@@ -154,6 +157,7 @@ class ZoneAvailability {
   final int occupiedSpots;
   final int maintenanceSpots;
   final int capacity;
+  final int reservedSpots;
 
   factory ZoneAvailability.fromMap(Map<String, dynamic> m) =>
       ZoneAvailability(
@@ -163,6 +167,7 @@ class ZoneAvailability {
         occupiedSpots: m['occupied_spots'] as int,
         maintenanceSpots: m['maintenance_spots'] as int,
         capacity: m['capacity'] as int,
+        reservedSpots: (m['reserved_spots'] as int?) ?? 0,
       );
 }
 

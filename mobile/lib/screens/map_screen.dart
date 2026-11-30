@@ -216,9 +216,14 @@ class _MapScreenState extends ConsumerState<MapScreen>
                   // MO-015 E3: banner Danger khi zone đầy + nút tìm khu còn chỗ.
                   if (full)
                     _FullZoneBanner(
+                      // RV5-06: cộng ô đang giữ vào occupancy — banner
+                      // "Đã đầy (0/20)" vô nghĩa khi chưa có xe nào đỗ.
                       occupied: cells
-                          .where((c) => c.status == 'occupied')
-                          .length,
+                              .where((c) => c.status == 'occupied')
+                              .length +
+                          cells
+                              .where((c) => c.status == 'reserved')
+                              .length,
                       total: cells.length,
                       zoneCode: zone.code,
                       onFindFree: () async {

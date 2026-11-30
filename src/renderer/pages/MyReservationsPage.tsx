@@ -159,6 +159,21 @@ export function MyReservationsPage({ highlightCode = null }: { highlightCode?: s
     return () => window.clearInterval(t);
   }, [loadMine, loadZones]);
 
+  // FE-037 RV04-15: countdown chạm 0 → refetch ngay (không chờ poll 60s),
+  // mỗi mã chỉ refetch 1 lần để tick tiếp theo không lặp vô hạn.
+  const expiredFired = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const due = rows.filter(
+      (r) => r.status === 'pending'
+        && !expiredFired.current.has(r.code)
+        && new Date(r.expires_at.replace(' ', 'T')).getTime() - nowMs <= 0,
+    );
+    if (due.length > 0) {
+      for (const r of due) expiredFired.current.add(r.code);
+      void loadMine(true);
+    }
+  }, [nowMs, rows, loadMine]);
+
   const pendingCount = rows.filter((r) => r.status === 'pending').length;
   const quotaReached = pendingCount >= 2; // chặn mềm phía client (server COUNT là chốt)
 
@@ -531,7 +546,10 @@ export function MyReservationsPage({ highlightCode = null }: { highlightCode?: s
             const mins = r.status === 'pending' ? minutesToExpiry(r.expires_at, nowMs) : Number.NaN;
             const soon = !Number.isNaN(mins) && mins <= 15;
             const tone = r.status === 'pending' ? (soon ? 'warning' : 'success') : 'muted';
-            const label = r.status === 'pending' ? (soon ? 'Sắp hết' : 'Giữ chỗ') : r.status === 'completed' ? 'Đã dùng' : r.status === 'expired' ? 'Hết hạn' : 'Đã hủy';
+            // FE-038 NEW-QA-D3: `active` không còn tồn tại sau migration-012
+            // (pending → completed, contract §13) — map về "Đã dùng" thay vì
+            // "Đã hủy" để DB cũ chưa migrate không hiện sai.
+            const label = r.status === 'pending' ? (soon ? 'Sắp hết' : 'Giữ chỗ') : r.status === 'completed' || r.status === 'active' ? 'Đã dùng' : r.status === 'expired' ? 'Hết hạn' : 'Đã hủy';
             return (
               <div
                 key={r.code}

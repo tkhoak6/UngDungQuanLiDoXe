@@ -70,13 +70,23 @@ class Anpr {
     // nên ghép trong-dòng không bao giờ trúng. Thử ghép chuẩn hóa của
     // từng cặp dòng kề (theo thứ tự, tối đa 2 dòng — đúng thực tế VN).
     // Dòng rác ghép vào sẽ quá dài/sai pattern nên tự rớt ở [parse].
+    //
+    // RV5-11: OCR nhòe tách thành 3 mảnh ("51H/123/45") → thử thêm bộ ba
+    // dòng kề. Dòng rác (giờ/logo — xem [isJunkLine]) bỏ trước khi ghép
+    // để không tạo ứng viên ảo từ rác + biển thật.
     final lineNorms = ocrText
         .split(RegExp(r'[\r\n]+'))
+        .where((l) => !isJunkLine(l))
         .map(normalize)
         .where((s) => s.isNotEmpty)
         .toList();
     for (var i = 0; i + 1 < lineNorms.length; i++) {
       final joined = parse(lineNorms[i] + lineNorms[i + 1]);
+      if (joined != null) add(joined);
+    }
+    for (var i = 0; i + 2 < lineNorms.length; i++) {
+      final joined =
+          parse(lineNorms[i] + lineNorms[i + 1] + lineNorms[i + 2]);
       if (joined != null) add(joined);
     }
     return found;
@@ -101,13 +111,32 @@ class Anpr {
   /// MO-017: chữ đọc được nhưng chưa khớp biển số — lấy dòng có chữ
   /// đầu tiên làm điểm xuất phát cho user sửa (chuẩn hóa + cắt tối đa
   /// 10 ký tự = độ dài biển VN dài nhất). Rỗng → '' (field để trống).
+  ///
+  /// RV5-11: bỏ dòng rác (giờ/logo — [isJunkLine]) trước khi prefill để
+  /// field không bị điền "12:30"/"PARKING" bắt user gõ lại toàn bộ.
   static String bestEffort(String ocrText) {
+    String? fallback;
     for (final line in ocrText.split(RegExp(r'[\r\n]+'))) {
       final norm = normalize(line);
       if (norm.isEmpty) continue;
+      fallback ??= norm.length > 10 ? norm.substring(0, 10) : norm;
+      if (isJunkLine(line)) continue;
       return norm.length > 10 ? norm.substring(0, 10) : norm;
     }
-    return '';
+    return fallback ?? '';
+  }
+
+  /// RV5-11: dòng rác OCR — giờ ("12:30", "2026-11-12"), mảnh 1 ký tự,
+  /// hoặc trống. Mảnh 2+ ký tự vẫn giữ để ghép 3 mảnh ("51H/123/45");
+  /// [parse] chặn ghép sai bằng pattern nên không tạo biển ảo.
+  /// KHÔNG lọc dòng không-số (VD "HELLOWORLD" vẫn giữ cho user sửa).
+  static bool isJunkLine(String rawLine) {
+    final t = rawLine.trim();
+    if (t.isEmpty) return true;
+    if (t.contains(':')) return true; // giờ/phút, tỉ lệ, metadata
+    if (RegExp(r'^\d{4}[-/]\d{1,2}[-/]\d{1,2}$').hasMatch(t)) return true;
+    if (normalize(t).length < 2) return true;
+    return false;
   }
 
   /// MO-017: đoạn OCR gọn để hiện trong màn confirm ("Máy đọc được …").

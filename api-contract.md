@@ -74,6 +74,11 @@ export interface User {
                                // deu tra co; co 1 -> moi IPC tru doi pass bi
                                // chan ('Vui long doi mat khau mac dinh truoc.');
                                // renderer ep man doi pass khi = 1.
+                               // BE-029 RV04-02: TU doi pass thanh cong → backend
+                               // thu hoi HET remember sessions cua minh
+                               // (revokeAllUserSessions) + message
+                               // 'Đã đổi mật khẩu — các phiên khác đã đăng xuất.'
+                               // lam flag de FE hien toast.
   created_at: string;
   updated_at: string;
 }
@@ -402,6 +407,9 @@ export interface SpotMapCell {
   spot_number: string;                // vd 'A-01'
   status: SpotStatus;
   occupying_plate: string | null;     // biển số xe đang đỗ (Guest view grid)
+  // BE-029 RV04-13: caller guest ẨN DANH (chưa login) → backend trả null
+  // (chỉ thấy trạng thái ô); staff/customer đã login giữ nguyên biển số.
+}
 }
 // SELECT * FROM v_spot_map WHERE zone_id = ? ORDER BY spot_number
 // → render grid 1 cell/row; poll 30s (spec parking-app.md §g)
@@ -453,6 +461,9 @@ export interface CustomerRegisterOutput {
   (username, password_hash, full_name, phone, role_id) VALUES (phone, hash, full_name, phone, id)`.
 - Lỗi trùng SĐT: `username` và `phone` đều UNIQUE → bắt `SQLITE_CONSTRAINT_UNIQUE`, trả 409.
 - Guard login hiện tại chỉ chặn `guest` → customer đăng nhập bình thường, không sửa login.
+- SĐT đụng tài khoản staff/admin (BE-029 RV04-09): lỗi riêng
+  `'SĐT này đang gắn với tài khoản nhân viên — vui lòng ra quầy để được hỗ trợ'`
+  (thay vì message trùng chung) — tránh vòng lặp đăng ký→login.
 
 ---
 
@@ -491,7 +502,12 @@ export interface CustomerReserveOutput {
                                   // 'INVALID_SLOT' (sai khung/ngoài giờ/quá khứ) | ...
 }
 // customer:reservations → {rows: Reservation[]} (chỉ của mình, ORDER BY date, start_time)
+//   + sweep hết hạn chạy ĐẦU handler (BE-029 RV04-05) — không treo `pending` khi chỉ poll kênh này
 // customer:reserve-cancel {code} → chỉ của mình + status 'pending' (spot về 'available')
+// customer:ticket-qr {ticket_code?} hoặc {pass_code?} → {QrPayloadOutput} (BE-029 RV04-07 + BE-030:
+//   mine-only — ticket: verify vehicles.owner_phone = me.phone; pass: vé mine-only còn hiệu lực →
+//   QR của session đang parked dùng vé đó, chưa vào bãi thì báo rõ; ký y hệt staff;
+//   FE render QR ở Lịch sử/Vé của tôi)
 // Check-in bằng mã: CheckInInput + `reservation_code?` → consume pending → completed
 // reservations:today — staff tra giữ chỗ hôm nay (RV-003 H4, BE-027)
 export interface ReservationsTodayInput {
@@ -524,16 +540,26 @@ export interface ReservationsCancelInput {
 
 - Quan hệ: `reservations N—1 users`; `reservations N—1 vehicles` (nullable, `SET NULL`);
   `reservations N—1 parking_zones` (RESTRICT); `reservations N—1 parking_spots` (nullable, `SET NULL`).
-- Luồng status: `pending` (giữ chỗ) ──check-in──▶ `active` ──dùng xong──▶ `completed`;
-  quá `expires_at` ──sweep──▶ `expired` (+ spot → `available`); khách/staff hủy ──▶ `cancelled`.
+- Luồng status (BE-029: thống nhất `pending → completed`; DB cũ migrate-012
+  `specs/migration-012-reservation-active.sql` chuyển `active → completed`;
+  CHECK giữ `active` để tương thích ngược): `pending` (giữ chỗ) ──check-in
+  bằng mã──▶ `completed` (đã dùng); quá `expires_at` ──sweep──▶ `expired`
+  (+ spot → `available`); khách/staff hủy ──▶ `cancelled`.
 - Quota (backend, 1 transaction): `SELECT COUNT(*) FROM reservations
-  WHERE user_id = ? AND status IN ('pending','active') AND date = ?` ≥ 2 → từ chối
+  WHERE user_id = ? AND status = 'pending' AND date = ?` ≥ 2 → từ chối
   `QUOTA_EXCEEDED` (dùng `idx_res_user_status_date`). SQLite cấm subquery trong CHECK
   nên không ép quota ở DB.
-- Sweep tự hủy (backend — job khi mở app + check lúc check-in, poll 60s ở tab Đặt chỗ):
-  `UPDATE reservations SET status = 'expired' WHERE status = 'pending'
-  AND expires_at < datetime('now')` (+ trả spot giữ về `available`,
-  dùng `idx_res_status_expires`).
+- Sweep tự hủy (backend — startup + đầu `customer:reservations` + check lúc check-in,
+  poll 60s ở tab Đặt chỗ): `UPDATE reservations SET status = 'expired'
+  WHERE status = 'pending' AND expires_at < <giờ tường local>` (+ trả spot giữ
+  về `available`, dùng `idx_res_status_expires`).
+- GIỜ TƯỜNG LOCAL (BE-029 CONTRACT CHUNG — RV04-04/08): mọi giờ đặt/giữ
+  (`date`/`start_time`/`end_time`/`expires_at`) là wall-clock quầy, so chuỗi
+  `YYYY-MM-DD HH:MM:SS` local ở validate `customer:reserve`, sweep,
+  `scheduleReservationReminder`/`scanE2Due`. KHÔNG dùng UTC cho luồng này nữa
+  (hàm giờ đã đổi: `customer:reserve`/`sessions:check-in`/`reservations:today`
+  dùng `localNowStr()/localTodayStr()`; `sweepExpiredReservations(db, nowLocal?)`
+  so param local; E2 giữ `localDateTime()`).
 - Quota/sweep/capacity dùng 4 index v004 (`idx_res_user_status_date`,
   `idx_res_zone_date_status`, `idx_res_status_expires`, `idx_res_vehicle`).
   Migration: `./specs/migration-004-reservations.sql` (backup `.bak-004`) +
@@ -758,6 +784,8 @@ export interface QrVerifyOutput {
 }
 // auth:qr-key void → {QrKeyOutput} (staff — đã login mới gọi được)
 // tickets:qr-payload {ticket_code} → {QrPayloadOutput} (staff+checkin — backend ký)
+// customer:ticket-qr {ticket_code?} hoặc {pass_code?} → {QrPayloadOutput} (BE-029 RV04-07 + BE-030 —
+//   customer mine-only qua owner_phone, ký y hệt staff; FE render QR ở Lịch sử/Vé của tôi)
 // tickets:verify-qr {qr_text} → {QrVerifyOutput} (staff+checkin — SIG + status + preview)
 // sessions:check-out CheckInInput thêm `qr_payload?` optional (verify → resolve
 // ticket_code → chạy transaction cũ; lệch với ticket_code tay → lỗi)

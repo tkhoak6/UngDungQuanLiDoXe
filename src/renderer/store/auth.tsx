@@ -67,6 +67,14 @@ interface AuthContextValue extends AuthState {
   refreshMe: () => Promise<void>;
   // FE-032 C1: xóa cờ bắt đổi pass sau khi đổi thành công (mở khóa app).
   clearMustChange: () => void;
+  // FE-037 RV04-03: quên thiết bị này — xóa token remember local + thu hồi
+  // server-side (best-effort) để máy dùng chung không tự resume vào phiên cũ.
+  forgetThisDevice: () => Promise<void>;
+}
+
+/** FE-037 RV04-03: còn token remember nào trên máy này không (để hiện nút Quên). */
+export function hasRememberToken(): boolean {
+  return readRememberToken() !== null;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -115,6 +123,24 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   // FE-032 C1: mở khóa app sau khi đổi pass seed thành công.
   const clearMustChange = useCallback(() => {
     setState((s) => ({ ...s, mustChange: false }));
+  }, []);
+
+  // FE-037 RV04-03: "Quên thiết bị này" — xóa kho local + thu hồi token
+  // server-side (best-effort, qua logout có token). Không đụng state login
+  // hiện tại (dùng được ngay cả khi chưa login — máy quầy dùng chung).
+  const forgetThisDevice = useCallback(async (): Promise<void> => {
+    const token = readRememberToken();
+    clearRememberToken();
+    if (token) {
+      try {
+        await callApi(
+          (api) => api.logout(token),
+          () => mockApi.logout(token),
+        );
+      } catch {
+        // best-effort — kho local đã xóa nên resume không còn vào được
+      }
+    }
   }, []);
 
   const logout = useCallback(() => {
@@ -173,7 +199,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     };
   }, []);
 
-  const value = useMemo(() => ({ ...state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange }), [state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange]);
+  const value = useMemo(() => ({ ...state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange, forgetThisDevice }), [state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange, forgetThisDevice]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

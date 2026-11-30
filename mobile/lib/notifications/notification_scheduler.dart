@@ -79,6 +79,9 @@ class SweepAction {
     required this.payload,
     required this.silent,
     required this.dedupeKey,
+    // RV5-14: key phụ cũng cần đánh dấu đã gửi (VD key riêng từng vé
+    // khi gộp summary) — caller ghi prefs cho cả hai.
+    this.alsoMark = const [],
   });
 
   final int id;
@@ -88,6 +91,7 @@ class SweepAction {
   final NotifPayload payload;
   final bool silent;
   final String dedupeKey;
+  final List<String> alsoMark;
 }
 
 /// Core thuần: lập danh sách E1 cần bắn (spec §1: D-3/D-0, ≤2 vé/vòng đời).
@@ -102,6 +106,8 @@ List<SweepAction> planPassSweep({
   var summaryCount = 0;
   PassSweepItem? firstDue;
   String? firstMilestone;
+  // RV5-14: giữ key riêng từng vé để đánh dấu khi gộp summary.
+  final individualKeys = <String>[];
 
   for (final p in passes) {
     final end = parseLocal(p.endDateYmd);
@@ -111,6 +117,7 @@ List<SweepAction> planPassSweep({
     if (ms == null) continue;
     final key = 'e1.${p.passCode}.${p.endDateYmd}.$ms';
     if (sentKeys.contains(key)) continue;
+    individualKeys.add(key);
     summaryCount++;
     firstDue ??= p;
     firstMilestone ??= ms;
@@ -141,6 +148,9 @@ List<SweepAction> planPassSweep({
   // Gộp summary khi ≥2 vé cùng mốc (spec §1.4) — thay các item lẻ.
   if (summaryCount >= 2 && firstDue != null && firstMilestone != null) {
     final ms = firstMilestone;
+    // RV5-14: key tóm tắt cũng dedupe — mở app lại không bắn lại.
+    final summaryKey = 'e1.summary.${ymdOf(now)}.$ms';
+    if (sentKeys.contains(summaryKey)) return <SweepAction>[];
     final copy = e1Copy(
       passCode: firstDue.passCode,
       plate: firstDue.plate,
@@ -162,7 +172,10 @@ List<SweepAction> planPassSweep({
         scheduledAt: now,
       ),
       silent: false,
-      dedupeKey: 'e1.summary.${ymdOf(now)}.$ms',
+      dedupeKey: summaryKey,
+      // RV5-14: đánh dấu luôn key riêng từng vé khi gộp để lần sau
+      // không bắn lẻ lại chính các vé này.
+      alsoMark: individualKeys,
     );
     return <SweepAction>[summary];
   }
@@ -280,10 +293,12 @@ class NotificationScheduler {
     final start = _reservationStart(row, createdNow);
     final fire = e2FireTime(start: start, createdNow: createdNow);
     final quiet = QuietHours.isQuietDateTime(fire);
+    // RV5-13: hạn tới = giờ kết thúc + 20p (khớp expires_at sweep thật).
     final copy = e2Copy(
       code: row.code,
       zoneCode: row.zoneCode,
       startHm: row.startTime,
+      deadlineHm: shiftHm(row.endTime, 20),
     );
     final payload = NotifPayload(
       event: NotifEvent.e2,
@@ -483,6 +498,10 @@ class NotificationScheduler {
         silent: a.silent,
       );
       await prefs.setBool(NotifConfig.sentKey(a.dedupeKey), true);
+      // RV5-14: summary gộp → đánh dấu luôn key riêng từng vé.
+      for (final k in a.alsoMark) {
+        await prefs.setBool(NotifConfig.sentKey(k), true);
+      }
       shown++;
     }
 
@@ -577,6 +596,10 @@ WHERE mp.customer_phone = ? AND mp.status = 'active'
           silent: a.silent,
         );
         await prefs.setBool(NotifConfig.sentKey(a.dedupeKey), true);
+        // RV5-14: summary gộp → đánh dấu luôn key riêng từng vé.
+        for (final k in a.alsoMark) {
+          await prefs.setBool(NotifConfig.sentKey(k), true);
+        }
       }
     }
 

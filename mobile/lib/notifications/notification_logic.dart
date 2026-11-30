@@ -168,6 +168,18 @@ int hmToMin(String hm) {
   return (int.tryParse(p[0]) ?? 0) * 60 + (int.tryParse(p[1]) ?? 0);
 }
 
+/// 'HH:mm' + N phút (vòng 24h) — dùng tính hạn E2 (RV5-13:
+/// tới trước giờ kết thúc + 20p). Parse lỗi → '00:00' + minutes.
+String shiftHm(String hm, int minutes) {
+  final p = hm.split(':');
+  final base =
+      (int.tryParse(p[0]) ?? 0) * 60 + (int.tryParse(p.length > 1 ? p[1] : '0') ?? 0);
+  final total = base + minutes;
+  final h = ((total ~/ 60) % 24 + 24) % 24;
+  final m = ((total % 60) + 60) % 60;
+  return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+}
+
 /// Hôm nay dạng 'yyyy-MM-dd' (work_date local).
 String ymdOf(DateTime t) =>
     '${t.year.toString().padLeft(4, '0')}-'

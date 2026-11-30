@@ -361,3 +361,116 @@
 - grep `print(|debugPrint(` trong `lib/` → 0 match thật (3 hit là tên hàm `fingerprint`)
 - KHÔNG chạy app, KHÔNG đụng desktop/Electron (theo contract).
 - Chưa cover trên VM (ghi rõ cho QA): hatch/dialog tai thỏ cần máy thật; prefill két cần 2 ca liên tiếp trên DB thật; font M3 cần designer chốt file.
+
+---
+
+# MO-020 — Sửa 15 issue luồng khách mobile (nối RV-005 review-customer-mobile)
+
+## Phạm vi (theo contract MO-020)
+
+- Chỉ `mobile/*`. Đọc `mobile/specs/review-customer-mobile.md` (RV5-01→15) TRỰC TIẾP.
+- KHÔNG đụng desktop, KHÔNG chạy app, KHÔNG Firebase.
+- Best-effort trên hạ tầng PB sẵn có (chỉ collection `users` + auth) — đồng bộ 2 chiều full là P2.
+- Security: RV5-02/15 chạm auth — token cũ thu hồi thật cùng txn, MK mới thử đẩy server trước khi nhận local, KHÔNG log secret (grep `print|debugPrint` = 3 hit đều là tên hàm `fingerprint`, không phải log).
+
+## Quyết định theo issue
+
+| Issue | File | Thay đổi |
+|---|---|---|
+| **RV5-01** | `lib/app.dart` | `_goOrHold`: chưa login → giữ link vào `_pendingLink` + toast "Đăng nhập để xem mã." (không nuốt link nữa); login xong (`ref.listen session`) → `go` nốt link đã giữ. Guest vẫn ở map. |
+| **RV5-02** | `lib/data/remember_session_store.dart` | `saveSession` đọc token cũ trong secure storage rồi DELETE `token_hash` cũ + prune + INSERT trong CÙNG `transaction` — token cũ chết ngay khi xoay vòng (restore + login đè đều dính). |
+| **RV5-03** | `lib/repos/hybrid_auth_repo.dart` (+`peekRememberedUser`), `lib/screens/auth.dart` | Trước login peek máy đang nhớ ai; sau login user khác → SnackBar "Máy đang nhớ {SĐT cũ} — tài khoản đó cần đăng nhập lại trên máy này." (best-effort, không chặn login). |
+| **RV5-04** | `lib/db/app_db.dart` (v5: `users.needs_server_sync`), `lib/repos/auth_repo.dart` (`needsServerSync/setNeedsServerSync`), `lib/repos/hybrid_auth_repo.dart` (`syncAccountNow`, cờ trong register + clear khi sync nền ok), `lib/screens/customer_profile.dart` (card Đồng bộ máy chủ + dialog nhập MK) | Cờ pending + banner/nút "Đồng bộ ngay" ở Cá nhân (đẩy THẬT qua `pbRegisterCustomer`/login+mirror). GIỚI HẠN (ghi rõ): retry tự động lúc mở app KHÔNG thể thiếu MK (app không bao giờ lưu password) → banner giữ tới khi user đồng bộ tay. |
+| **RV5-05** | `lib/screens/customer_profile.dart` (StaffMe), `lib/repos/staff_repo.dart` (comment) | Chọn **đổi nhãn trung thực** (ưu tiên đẩy thật KHÔNG khả thi: PB sẵn có không có collection giao dịch để đẩy). Nút → "Ghi nhận kiểm tra (n)" + helper "Chưa đẩy lên máy chủ — đồng bộ thật ở P2." + SnackBar nói rõ sau bấm. `pushNow` giữ nguyên semantics (ghi `last_sync_at`). |
+| **RV5-06** | `lib/repos/parking_repo.dart` (`availability` đếm `reserved`), `lib/models/entities.dart` (`ZoneAvailability.reservedSpots`, default 0, tương thích constructor cũ), `lib/screens/map_screen.dart` (banner `occupied+reserved`) | Ô giữ chỗ cộng vào occupancy; strip "Còn free/total · ĐÃ ĐẦY" đã đúng sẵn (free chỉ đếm available); dropdown khu dùng freeSpots không đổi. |
+| **RV5-07** | `lib/screens/customer_main.dart` | Validate `_zoneId` sau mỗi lần tải zones: không còn trong list còn chỗ → fallback khu còn chỗ đầu tiên (null nếu tất cả đầy) + SnackBar 1 lần/zoneId; `didUpdateWidget` reset khi deep-link đổi. Value dropdown luôn hợp lệ (null hoặc item enabled) → hết assert đỏ/trống ở debug. |
+| **RV5-08** | `lib/repos/customer_repo.dart` (`sweepExpired` → `Future<List<String>>`) | Trong cùng txn/db-call: SELECT mã hết hạn → trả từng `spot_id` còn `reserved` về `available` → UPDATE status. Trả về mã vừa hết hạn (caller hủy alarm E2). |
+| **RV5-09** | `lib/repos/parking_repo.dart` (`checkIn`), `lib/repos/customer_repo.dart` (`cancelReservation`, quota) | Consume mã → lookup reservation `pending` (sai/hết → `RESERVATION_INVALID`), dùng ĐÚNG `spot_id` đã giữ (`reserved`→`occupied`), không chiếm ô mới; `active` khi consume. `cancelReservation` cho `pending` + `active` chưa check-in (ô vẫn `reserved` → trả ô); `active` đã check-in (ô `occupied`) → `ALREADY_CONSUMED` ("ra quầy"). Quota chỉ đếm `pending` (trước đếm cả `active` ăn oan). |
+| **RV5-10** | `lib/core/reservations.dart` (`minutesToStart`), `lib/screens/customer_main.dart` (card + diff `_knownPending`) | Countdown card đếm tới `start_time` ("Bắt đầu sau Np · Bắt đầu lúc HH:MM" / "Đã tới giờ — ra quầy check-in" + "Tự hủy lúc HH:MM"); badge "Sắp tới giờ" (≤15p). Diff pending sau mỗi lần tải: mã vừa rớt → `cancelReservation` alarm E2 (post-frame, best-effort). |
+| **RV5-11** | `lib/core/anpr.dart` (`isJunkLine`, triple merge, `bestEffort` lọc rác) | Nút quét: đã LUÔN hiện mọi mode (PlateField có suffix camera 48dp + mode dropdown có nút riêng) — giữ nguyên, không thêm. `extractCandidates` + ghép bộ ba dòng kề ("51H/123/45" → ok); `bestEffort` bỏ dòng rác (giờ/ngày/mảnh 1 ký tự) trước khi prefill; không lọc dòng không-số để giữ compat test cũ. |
+| **RV5-12** | `lib/repos/parking_repo.dart` (`checkIn` bắt buộc `ownerPhone`), `lib/screens/staff_ops.dart` (ô "SĐT chủ xe *"), `lib/screens/customer_vehicles.dart` (hint trung thực) | Check-in bắt buộc SĐT chủ xe (validate 10 số); vehicle mới → gắn `owner_phone`; vehicle có sẵn trống → fill; khác SĐT → `PLATE_OWNED`. Cùng máy: vé/QR hiện đúng. Cross-device qua server là **P2** (2 DB local độc lập) — hint empty-state ghi rõ, không hứa "quầy nhập là hiện". |
+| **RV5-13** | `lib/notifications/notification_content.dart` (`e2Copy` + `deadlineHm`), `lib/notifications/notification_logic.dart` (`shiftHm`), `lib/notifications/notification_scheduler.dart` | Body E2: "Tới trước {end+20p} nếu không chỗ sẽ tự hủy" (khớp `expires_at` sweep thật). Fallback banner: "tới quầy trước 20 phút sau giờ bắt đầu giữ chỗ". |
+| **RV5-14** | `lib/notifications/notification_scheduler.dart` (`SweepAction.alsoMark`, `planPassSweep`, 2 caller mark thêm) | Key tóm tắt `e1.summary.<ngày>.<mốc>` cũng dedupe (mở app lại không bắn); khi gộp → đánh dấu luôn key riêng từng vé qua `alsoMark` (launch + background daily đều ghi). |
+| **RV5-15** | `lib/repos/hybrid_auth_repo.dart` (`changePassword` → `PasswordChangeOutcome`), `lib/screens/customer_profile.dart` | Đổi MK: verify local → thử login + update password TRÊN SERVER trước; server ok → đổi local + tắt cờ; server từ chối → throw rõ (`SERVER_MISMATCH`/`SERVER_REJECT`), local GIỮ NGUYÊN; offline/PB null → đổi local + bật cờ `needs_server_sync`. Thành công → `signOut` + về `/login` (bắt login lại). Không log secret. |
+
+## File đã tạo/sửa (chỉ `mobile/`)
+
+- Sửa: `app.dart`, `data/remember_session_store.dart`, `db/app_db.dart` (v4→v5),
+  `repos/auth_repo.dart`, `repos/hybrid_auth_repo.dart`, `repos/customer_repo.dart`,
+  `repos/parking_repo.dart`, `repos/staff_repo.dart` (comment), `core/reservations.dart`,
+  `core/anpr.dart`, `models/entities.dart`, `notifications/notification_content.dart`,
+  `notifications/notification_logic.dart`, `notifications/notification_scheduler.dart`,
+  `screens/auth.dart`, `screens/customer_main.dart`, `screens/map_screen.dart`,
+  `screens/staff_ops.dart`, `screens/customer_profile.dart`, `screens/customer_vehicles.dart`
+- Mới: `test/review_rv5_mo020_test.dart` (10 tests)
+
+## P2 / giới hạn ghi rõ (không phải bug còn sót)
+
+1. **Cross-device qua server** (RV5-12): quầy và khách là 2 DB local độc lập — vé chỉ "hiện" cùng máy. Đồng bộ thật chờ PB-merge.
+2. **Sync giao dịch** (RV5-05): hạ tầng PB sẵn có không có collection sessions/payments/reservations → giữ nhãn trung thực, sync thật ở P2.
+3. **Auto-retry mở app** (RV5-04): không thể thiếu MK (không lưu password) → banner + nút tay là luồng chính.
+4. **RV5-09 desktop rule**: không đọc được desktop — implement tương đương (active-chưa-check-in hủy được, đã-check-in từ chối).
+
+## Verification (30/11/2026, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (139 tests: 129 cũ + 10 mới MO-020)**
+- grep `print(|debugPrint(` trong `lib/` → 3 hit đều là tên hàm `fingerprint`, không phải log
+- KHÔNG chạy app, KHÔNG đụng desktop/Electron (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): xoay vòng token sau restart, deep-link tap lúc kill khi chưa login, sync tay qua dialog MK với PB thật, check-in bằng mã giữ chỗ trên máy thật, E2 không bắn lại sau sweep hết hạn.
+
+---
+
+# MO-021 — Sweep mobile dùng giờ tường local (nối DS-020 NEW-QA-M1 [High])
+
+## Phạm vi (theo contract MO-021)
+
+- Chỉ `mobile/*`. Đọc `mobile/specs/review-customer-mobile.md` §QA (NEW-QA-M1) TRỰC TIẾP.
+- KHÔNG đụng desktop, KHÔNG chạy app.
+- Security: không chạm auth/PII/payment — chỉ đổi predicate thời gian sweep.
+
+## Bug (NEW-QA-M1)
+
+- `sweepExpired` so `expires_at` (ghi bằng `stampOf(DateTime.now())` = giờ
+  tường LOCAL, `core/reservations.dart:41-43`) với `datetime('now')` của
+  SQLite (= UTC) → ở VN (UTC+7) sweep nổ trễ ~7h sau hạn thật.
+- Hệ quả: countdown (local–local, đúng) đã báo "Đã quá giờ hẹn" nhưng status
+  vẫn `pending`, ô vẫn `reserved` (ô ma), E2 vẫn bắn cho mã đã hết hạn thật
+  (hủy alarm trễ theo sweep).
+
+## Fix
+
+- `lib/repos/customer_repo.dart` (`sweepExpired`): predicate chuyển sang
+  local–local — `now = nowLocal ?? stampOf(DateTime.now())`, cả SELECT lẫn
+  UPDATE dùng `expires_at < ?` với `[now]` (bound param, không còn
+  `datetime('now')` trong SQL). Mirror desktop `sweepExpiredReservations(db,
+  nowLocal)` (BE-029) mà QA đã gợi ý.
+- API tương thích ngược: caller cũ (`myReservations`, `createReservation`)
+  không truyền `nowLocal` → mặc định giờ máy; `nowLocal` inject được cho test.
+- Giữ nguyên MO-020: trong cùng txn trả từng `spot_id` còn `reserved` về
+  `available` + trả về mã vừa hết hạn để UI diff hủy alarm E2
+  (`customer_main.dart` `_knownPending` — không đụng).
+- `created_at/paid_at DEFAULT (datetime('now'))` (audit UTC) giữ nguyên,
+  không đụng (đúng gợi ý QA).
+
+## File đã tạo/sửa (chỉ `mobile/`)
+
+- Sửa: `lib/repos/customer_repo.dart` (`sweepExpired` + param `nowLocal`)
+- Mới: `test/sweep_local_mo021_test.dart` (4 tests: SQL không còn UTC +
+  param local; case lệch múi giờ VN nổ ngay + UTC cũ trượt; default dùng
+  `stampOf(now)`; không có mã hết hạn → không UPDATE + trả rỗng)
+
+## Verification (30/11/2026, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test test/sweep_local_mo021_test.dart` → **All tests passed! (4 mới)**
+- `flutter test` (full) → **All tests passed! (143 tests)**
+- grep `datetime('now')|print(|debugPrint(` trong `customer_repo.dart` → 1 hit
+  duy nhất là chữ trong comment (không phải SQL/log)
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): giữ chỗ → không check-in → qua
+  `end+20p` → status `expired` + ô về `available` + E2 không bắn nữa (cần máy
+  thật, múi giờ Asia/Ho_Chi_Minh).
+
+---
+

@@ -133,6 +133,30 @@ class AuthRepo {
     return row?['password_hash'] as String?;
   }
 
+  /// RV5-04: cờ "tài khoản chưa đồng bộ lên máy chủ" (đăng ký/đổi MK
+  /// offline). DB cũ chưa migrate (thiếu cột) → coi như không pending.
+  Future<bool> needsServerSync(int userId) async {
+    final row = await userRowById(userId);
+    if (row == null) return false;
+    return ((row['needs_server_sync'] as int?) ?? 0) == 1;
+  }
+
+  /// RV5-04: bật/tắt cờ đồng bộ. Best-effort (DB cũ thiếu cột → bỏ qua
+  /// để không chặn luồng chính).
+  Future<void> setNeedsServerSync(int userId, bool value) async {
+    try {
+      final d = await _db.db;
+      await d.update(
+        'users',
+        {'needs_server_sync': value ? 1 : 0},
+        where: 'id = ?',
+        whereArgs: [userId],
+      );
+    } catch (_) {
+      // DB cũ thiếu cột — lần mở sau migrate xong sẽ đúng.
+    }
+  }
+
   Future<AppUser> updateProfileName(int userId, String fullName) async {
     final err = Validators.fullName(fullName);
     if (err != null) throw AuthException('INVALID_NAME', err);

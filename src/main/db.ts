@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
+import { localNowStr } from './localtime';
 
 export type AppDb = Database.Database;
 
@@ -88,6 +89,9 @@ const MIGRATION_010_BACKUP_SUFFIX = '.bak-010';
 
 const MIGRATION_011_FILE = 'migration-011-pass-cancel-reason.sql';
 const MIGRATION_011_BACKUP_SUFFIX = '.bak-011';
+
+const MIGRATION_012_FILE = 'migration-012-reservation-active.sql';
+const MIGRATION_012_BACKUP_SUFFIX = '.bak-012';
 
 function needsMigration011(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v011) có đủ cột + bảng → skip.
@@ -516,6 +520,42 @@ function runMigration011(db: AppDb, dbFilePath: string): void {
   if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 011');
 }
 
+/**
+ * Migration 012 — thống nhất luồng giữ chỗ pending → completed (BE-029 RV04-12).
+ * DB cũ có row status='active' (flow cũ pending→active→completed, code hiện tại
+ * không còn sinh 'active' — check-in consume pending → completed trực tiếp)
+ * → chuyển về 'completed' để quota/filter pending-only nhất quán.
+ * Idempotent: chạy N lần OK (lần 2 không còn row → skip, không backup).
+ * Backup file-level `.bak-012` chỉ khi có row cần migrate. Sau exec: foreign_key_check.
+ */
+function needsMigration012(db: AppDb): boolean {
+  try {
+    const n = (db.prepare(`SELECT COUNT(*) AS c FROM reservations WHERE status = 'active'`).get() as { c: number }).c;
+    return n > 0;
+  } catch {
+    // Bảng chưa có (DB rất cũ) → runMigration004 lo tạo trước, skip ở đây.
+    return false;
+  }
+}
+
+function runMigration012(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration012(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_012_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_012_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_012_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  db.exec(sql);
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 012');
+}
+
 export function openDatabase(dbFilePath: string): AppDb {
   const dir = path.dirname(dbFilePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -544,6 +584,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration009(db, dbFilePath);
     runMigration010(db, dbFilePath);
     runMigration011(db, dbFilePath);
+    runMigration012(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list
@@ -564,19 +605,23 @@ function sweepExpiredPasses(db: AppDb): void {
 }
 
 /**
- * P4 sweep (BE-011, BE-019 24/24): `pending` quá `expires_at` (= giờ kết thúc + 20p,
- * datetime đầy đủ, qua đêm tràn ngày) → `expired`, đồng thời trả spot đã giữ
- * (`reserved` của chính row đó) về `available` trong CÙNG 1 transaction.
- * Idempotent; gọi khi mở app + trước mỗi check-in. Guard `status = 'reserved'`
- * lúc trả spot để không đụng ô đã được consume (reserved → occupied lúc
- * check-in bằng mã) hay tái sử dụng. KHÔNG giới hạn khung giờ — sweep thuần
- * theo `expires_at` nên đúng cả đặt qua đêm.
+ * P4 sweep (BE-011, BE-019 24/24; BE-029 RV04-04/05/08: GIỜ TƯỜNG LOCAL):
+ * `pending` quá `expires_at` (= giờ kết thúc + 20p, datetime tường local đầy đủ,
+ * qua đêm tràn ngày) → `expired`, đồng thời trả spot đã giữ (`reserved` của
+ * chính row đó) về `available` trong CÙNG 1 transaction.
+ * So sánh `expires_at < <giờ tường local hiện tại>` (param, default = giờ quầy
+ * lúc gọi) — KHÔNG dùng `datetime('now')` UTC nữa (lệch ~7h giờ VN).
+ * Idempotent; gọi khi mở app + đầu handler `customer:reservations` + trước
+ * mỗi check-in. Guard `status = 'reserved'` lúc trả spot để không đụng ô đã
+ * được consume (reserved → occupied lúc check-in bằng mã) hay tái sử dụng.
+ * KHÔNG giới hạn khung giờ — sweep thuần theo `expires_at` nên đúng cả đặt qua đêm.
  */
-export function sweepExpiredReservations(db: AppDb): number {
+export function sweepExpiredReservations(db: AppDb, nowLocal?: string): number {
+  const cmp = nowLocal ?? localNowStr();
   const tx = db.transaction(() => {
     const stale = db
-      .prepare(`SELECT id, spot_id FROM reservations WHERE status = 'pending' AND expires_at < datetime('now')`)
-      .all() as Array<{ id: number; spot_id: number | null }>;
+      .prepare(`SELECT id, spot_id FROM reservations WHERE status = 'pending' AND expires_at < ?`)
+      .all(cmp) as Array<{ id: number; spot_id: number | null }>;
     if (stale.length === 0) return 0;
     const mark = db.prepare(`UPDATE reservations SET status = 'expired' WHERE id = ?`);
     const free = db.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`);

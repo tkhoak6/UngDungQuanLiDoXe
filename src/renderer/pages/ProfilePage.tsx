@@ -179,7 +179,7 @@ export function ProfilePage({ onDirtyChange }: ProfilePageProps = {}): JSX.Eleme
     setNewPw('');
     setConfirmPw('');
     setPwErrors({});
-    pushToast('success', 'Đổi mật khẩu thành công — phiên khác đã đăng xuất.');
+    pushToast('success', 'Đã đổi mật khẩu — các máy khác đã đăng xuất.');
   }
 
   if (status === 'loading') {

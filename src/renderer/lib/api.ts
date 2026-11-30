@@ -6,7 +6,7 @@
 // IMPORTANT: this file must NOT `declare global Window.api` — preload already
 // declares it as ParkingApi. We access it structurally to avoid conflicts.
 
-import type { ApiMap, IpcChannel, ReservationTodayRow, VehicleType } from '../../shared/types';
+import type { ApiMap, CustomerTicketQrInput, IpcChannel, QrPayloadOutput, ReservationTodayRow, VehicleType } from '../../shared/types';
 import type {
   ActivityListInput,
   ActivityRow,
@@ -178,6 +178,12 @@ export interface RendererApi {
   reserve(input: CustomerReserveInput): Promise<ApiResult<Reservation>>;
   myReservations(input?: CustomerReservationsInput): Promise<ApiResult<CustomerReservationsOutput>>;
   cancelReservation(code: string): Promise<ApiResult<Reservation>>;
+  // FE-038 NEW-QA-D1 (nối BE-030): QR vé nhận đúng field backend —
+  // `{ticket_code}` cho vé lượt (Lịch sử), `{pass_code}` cho vé tháng
+  // (Vé của tôi). Trước đây Vé của tôi nhét pass_code vào ticket_code nên
+  // backend rẽ nhầm nhánh vé lượt → "Không tìm thấy vé", không bao giờ tới
+  // nhánh pass_code.
+  ticketQr(input: CustomerTicketQrInput): Promise<ApiResult<QrPayloadOutput>>;
   // FE-035 NEW-QA1 (nối BE-028 `reservations:cancel`, song song): staff hủy
   // giữ chỗ hôm nay — guard staff + flag `reservation` (sweep + trả spot về
   // `available`). KHÁC `cancelReservation` (customer mine-only
@@ -702,6 +708,19 @@ const backendApi: RendererApi = {
   async cancelReservation(code: string) {
     const res = await (getBridge() as InvokeBridge).invoke('customer:reserve-cancel', { code });
     return toResult(res);
+  },
+
+  // FE-038 NEW-QA-D1: forward đúng field `{ticket_code?} | {pass_code?}`
+  // sang `customer:ticket-qr` (BE-029/BE-030 trong shared ApiMap — typed;
+  // backend cũ thiếu kênh → invoke throw → lỗi Việt thân thiện).
+  async ticketQr(input: CustomerTicketQrInput): Promise<ApiResult<QrPayloadOutput>> {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('customer:ticket-qr', { ...input });
+      if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Không lấy được QR vé' };
+      return { ok: true, data: res.data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không lấy được QR vé' };
+    }
   },
 
   // FE-036 (nối DS-019): staff hủy giữ chỗ hôm nay qua ApiMap typed.

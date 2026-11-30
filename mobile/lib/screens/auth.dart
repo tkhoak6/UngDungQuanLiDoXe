@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../core/tokens.dart';
 import '../core/auth_messages.dart';
 import '../core/validators.dart';
+import '../models/entities.dart';
 import '../repos/auth_repo.dart';
 import '../repos/hybrid_auth_repo.dart';
 import '../state/providers.dart';
@@ -46,6 +47,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       _banner = null;
     });
     if (userErr != null || passErr != null) return;
+    // RV5-03: máy dùng chung — xem trước máy đang nhớ ai để báo rõ
+    // khi login SĐT khác đè lên (best-effort, không chặn login).
+    AppUser? rememberedBefore;
+    try {
+      rememberedBefore =
+          await ref.read(hybridAuthRepoProvider).peekRememberedUser();
+    } catch (_) {
+      rememberedBefore = null;
+    }
     setState(() => _loading = true);
     try {
       final res = await ref
@@ -59,6 +69,18 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         await ref.read(hybridAuthRepoProvider).persistRememberMe(res.user.id);
       } else {
         await ref.read(hybridAuthRepoProvider).clearRemembered();
+      }
+      // RV5-03: login user khác khi máy đang nhớ user cũ → toast rõ.
+      if (rememberedBefore != null &&
+          rememberedBefore.id != res.user.id &&
+          mounted) {
+        final oldPhone =
+            rememberedBefore.phone ?? rememberedBefore.username;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text('Máy đang nhớ $oldPhone — '
+                  'tài khoản đó cần đăng nhập lại trên máy này.')),
+        );
       }
     } on AuthException catch (e) {
       setState(() => _banner = _friendly(e));

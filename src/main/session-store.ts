@@ -180,6 +180,30 @@ export function revokeRememberToken(db: AppDb, token: string): boolean {
   return true;
 }
 
+/**
+ * Thu hồi TẤT CẢ remember sessions của 1 user (BE-029 RV04-02: tự đổi pass
+ * thành công → revoke all, phiên remember trên máy khác văng ngay ở lần
+ * `auth:resume` tiếp theo thay vì vào được bằng token cũ).
+ * Trả về số row đã xóa. Best-effort — không throw khi file mất.
+ */
+export function revokeAllUserSessions(db: AppDb, userId: number): number {
+  let rows: RememberSessionRecord[];
+  try {
+    rows = loadRememberSessions(db);
+  } catch {
+    return 0;
+  }
+  const before = rows.length;
+  const kept = rows.filter((r) => r.user_id !== userId);
+  if (kept.length === before) return 0;
+  try {
+    saveRememberSessions(db, kept);
+  } catch {
+    return 0;
+  }
+  return before - kept.length;
+}
+
 // ---- brute-force guard (in-memory) ----
 
 export function isResumeBlocked(nowMs: number = Date.now()): boolean {

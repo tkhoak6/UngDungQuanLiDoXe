@@ -28,6 +28,8 @@ class CheckinScreen extends ConsumerStatefulWidget {
 class _CheckinScreenState extends ConsumerState<CheckinScreen> {
   final _plate = TextEditingController();
   final _reservation = TextEditingController();
+  // RV5-12: SĐT chủ xe — bắt buộc để vé hiện đúng máy khách.
+  final _ownerPhone = TextEditingController();
   // MO-013: giữ Future khu qua rebuild — dropdown khu là sibling của ô biển
   // số, refire future mỗi setState gây nháy + rủi ro remount form.
   final _zonesRet = RetainedFuture<List<ParkingZone>>();
@@ -44,6 +46,7 @@ class _CheckinScreenState extends ConsumerState<CheckinScreen> {
   void dispose() {
     _plate.dispose();
     _reservation.dispose();
+    _ownerPhone.dispose();
     super.dispose();
   }
 
@@ -56,6 +59,12 @@ class _CheckinScreenState extends ConsumerState<CheckinScreen> {
       }
       return;
     }
+    // RV5-12: bắt buộc SĐT chủ xe ngay lúc check-in.
+    final ownerErr = Validators.phone(_ownerPhone.text);
+    if (ownerErr != null) {
+      setState(() => _err = 'SĐT chủ xe: $ownerErr');
+      return;
+    }
     setState(() => _saving = true);
     try {
       final row = await ref.read(parkingRepoProvider).checkIn(
@@ -66,6 +75,7 @@ class _CheckinScreenState extends ConsumerState<CheckinScreen> {
                 ? null
                 : _reservation.text.trim(),
             byUserId: me.id,
+            ownerPhone: _ownerPhone.text,
           );
       HapticFeedback.lightImpact();
       // V1a: staff device ký QR lúc check-in (có key → QR, không key →
@@ -141,6 +151,20 @@ class _CheckinScreenState extends ConsumerState<CheckinScreen> {
                   helperText:
                       'Tự viết hoa. Xe đang đỗ sẽ báo chuyển sang Thu phí.',
                   textInputAction: TextInputAction.next,
+                ),
+                const SizedBox(height: AppGaps.s12),
+                // RV5-12: SĐT chủ xe bắt buộc — vé lọc theo owner_phone.
+                TextField(
+                  controller: _ownerPhone,
+                  keyboardType: TextInputType.phone,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textInputAction: TextInputAction.next,
+                  decoration: const InputDecoration(
+                    labelText: 'SĐT chủ xe *',
+                    helperText:
+                        'Vé hiện trên máy khách nhập đúng SĐT này (cùng máy).',
+                  ),
                 ),
                 const SizedBox(height: AppGaps.s12),
                 FutureBuilder<List<ParkingZone>>(

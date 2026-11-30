@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../core/qr_ticket.dart';
 import '../core/retained_future.dart';
 import '../core/tokens.dart';
+import '../core/auth_messages.dart';
 import '../core/validators.dart';
 import '../models/entities.dart';
 import '../notifications/notifications.dart';
@@ -31,6 +32,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   bool _saving = false;
   String? _msg;
 
+  /// RV5-04: cờ pending đồng bộ tài khoản (null = đang tải).
+  bool? _needsSync;
+  bool _syncing = false;
+
   @override
   void dispose() {
     _name.dispose();
@@ -49,6 +54,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     if (_name.text.isEmpty && !_dirty) _name.text = me.fullName;
     final highContrast = ref.watch(highContrastProvider);
     final source = ref.watch(authSourceProvider);
+    _loadSyncFlag(me);
 
     return Scaffold(
       appBar: AppBar(
@@ -95,6 +101,51 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   const Text(
                     'Muốn đổi số điện thoại — vui lòng ra quầy.',
                     style: AppText.helper,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: AppGaps.s24),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(AppGaps.s16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text('Đồng bộ máy chủ',
+                      style: AppText.cardTitle),
+                  const SizedBox(height: AppGaps.s8),
+                  Row(
+                    children: [
+                      const Text('Trạng thái: ',
+                          style: AppText.helper),
+                      if (_needsSync == null)
+                        const Text('Đang kiểm tra…',
+                            style: AppText.helper)
+                      else if (_needsSync!)
+                        AppBadge.warning('Chưa đồng bộ')
+                      else
+                        AppBadge.success('Đã đồng bộ'),
+                    ],
+                  ),
+                  // RV5-04: tài khoản tạo offline cần nút đẩy thật (nhập
+                  // lại MK vì app KHÔNG lưu password). Retry tự động lúc
+                  // mở app không thể thiếu MK nên banner này giữ tới khi
+                  // user đồng bộ tay (ghi rõ giới hạn trong summary).
+                  if (_needsSync == true) ...[
+                    const SizedBox(height: AppGaps.s8),
+                    const Text(
+                      'Tài khoản mới tạo/đổi mật khẩu offline nên chỉ nằm '
+                      'trên máy này. Mất/cài lại máy là mất tài khoản.',
+                      style: AppText.helper,
+                    ),
+                  ],
+                  const SizedBox(height: AppGaps.s12),
+                  PrimaryButton(
+                    label: _syncing ? 'Đang đồng bộ…' : 'Đồng bộ ngay',
+                    loading: _syncing,
+                    onPressed: () => _syncNow(me),
                   ),
                 ],
               ),
@@ -207,18 +258,84 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       return;
     }
     try {
-      await ref.read(authRepoProvider).changePassword(
-            userId: me.id,
-            current: _cur.text,
-            fresh: _fresh.text,
-          );
-      // MO-018: fingerprint remember token giờ đã lệch → lần mở app sau
-      // resume fail với message "đã đổi mật khẩu", bắt login lại.
-      setState(() => _msg = 'Đổi mật khẩu thành công. '
-          'Lần mở app sau vui lòng đăng nhập lại.');
+      // RV5-15: thử đẩy lên server TRƯỚC — server từ chối thì local
+      // giữ nguyên + báo rõ; offline thì đổi local + gắn cờ.
+      final outcome =
+          await ref.read(hybridAuthRepoProvider).changePassword(
+                userId: me.id,
+                current: _cur.text,
+                fresh: _fresh.text,
+              );
+      if (!mounted) return;
+      final note = outcome == PasswordChangeOutcome.pushed
+          ? 'Đổi mật khẩu thành công (đã đồng bộ máy chủ). Vui lòng đăng nhập lại.'
+          : 'Đã đổi trên máy này — sẽ đồng bộ khi có mạng. Vui lòng đăng nhập lại.';
+      // RV5-15: bắt login lại phiên hiện tại (thu hồi remember).
+      await signOut(ref);
+      if (!mounted) return;
+      context.go('/login');
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(note)));
     } on AuthException catch (e) {
-      setState(() => _msg = e.message);
+      setState(() => _msg = friendlyAuthMessage(e));
     }
+  }
+
+  /// RV5-04: đồng bộ tay tài khoản còn cờ pending (hỏi lại MK, KHÔNG lưu).
+  Future<void> _syncNow(AppUser me) async {
+    final pw = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        final c = TextEditingController();
+        return AlertDialog(
+          title: const Text('Đồng bộ tài khoản'),
+          content: TextField(
+            controller: c,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(
+                labelText: 'Nhập mật khẩu để xác thực'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Hủy'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(c.text),
+              child: const Text('Đồng bộ'),
+            ),
+          ],
+        );
+      },
+    );
+    if (pw == null || pw.isEmpty) return;
+    if (!context.mounted) return;
+    setState(() => _syncing = true);
+    try {
+      await ref
+          .read(hybridAuthRepoProvider)
+          .syncAccountNow(userId: me.id, password: pw);
+      if (!mounted) return;
+      setState(() {
+        _needsSync = false;
+        _msg = 'Đã đồng bộ tài khoản lên máy chủ.';
+      });
+    } on AuthException catch (e) {
+      if (!mounted) return;
+      setState(() => _msg = friendlyAuthMessage(e));
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  /// RV5-04: tải cờ pending 1 lần (refresh sau mỗi lần đồng bộ tay).
+  void _loadSyncFlag(AppUser me) {
+    if (_needsSync != null) return;
+    ref.read(authRepoProvider).needsServerSync(me.id).then((v) {
+      if (mounted) setState(() => _needsSync = v);
+    }).catchError((_) {});
   }
 }
 
@@ -446,12 +563,31 @@ class _StaffMeScreenState extends ConsumerState<StaffMeScreen> {
             future: sync.pending(),
             builder: (context, snap) {
               final q = snap.data ?? 0;
-              return PrimaryButton(
-                label: 'Đồng bộ ngay ($q)',
-                onPressed: () async {
-                  await sync.pushNow();
-                  if (mounted) setState(() => _reload++);
-                },
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // RV5-05: nhãn trung thực — V1 chỉ "ghi nhận kiểm tra",
+                  // KHÔNG đẩy pending nào lên server (sync thật là P2).
+                  PrimaryButton(
+                    label: 'Ghi nhận kiểm tra ($q)',
+                    onPressed: () async {
+                      await sync.pushNow();
+                      if (!context.mounted) return;
+                      setState(() => _reload++);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                            content: Text('Đã ghi nhận kiểm tra — '
+                                'số liệu vẫn chờ đồng bộ máy chủ (P2).')),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: AppGaps.s4),
+                  const Text(
+                    'Chưa đẩy lên máy chủ — đồng bộ thật ở P2.',
+                    style: AppText.helper,
+                    textAlign: TextAlign.center,
+                  ),
+                ],
               );
             },
           ),

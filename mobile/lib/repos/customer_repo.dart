@@ -282,11 +282,42 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
         .toList();
   }
 
-  Future<void> sweepExpired(dynamic d) async {
-    await d.rawUpdate(
-        "UPDATE reservations SET status = 'expired' "
-        "WHERE status = 'pending' AND expires_at < datetime('now')",
-        []);
+  /// RV5-08: hết hạn → trả ô về `available` trong CÙNG transaction
+  /// (trước đây chỉ đổi status → "ma giữ chỗ" làm đầy khu dần).
+  /// Trả về danh sách mã vừa hết hạn để caller hủy alarm E2 (RV5-10).
+  /// Chạy được cả trong transaction cha lẫn DB trực tiếp.
+  ///
+  /// NEW-QA-M1 (MO-021): so bằng giờ tường LOCAL từ Dart (`stampOf(now)`),
+  /// KHÔNG dùng `datetime('now')` của SQLite (UTC → trễ ~7h ở VN).
+  /// `expires_at` ghi bằng `stampOf(DateTime.now())` (local) nên predicate
+  /// phải local–local mới nổ đúng giờ. `nowLocal` inject được cho test;
+  /// mặc định = giờ máy hiện tại.
+  Future<List<String>> sweepExpired(dynamic d, {String? nowLocal}) async {
+    final now = nowLocal ?? stampOf(DateTime.now());
+    final rows = await d.rawQuery(
+        "SELECT code, spot_id FROM reservations "
+        "WHERE status = 'pending' AND expires_at < ?",
+        [now]);
+    final codes = <String>[];
+    for (final r in rows) {
+      codes.add(r['code'] as String);
+      final spotId = r['spot_id'] as int?;
+      if (spotId != null) {
+        await d.update(
+          'parking_spots',
+          {'status': 'available'},
+          where: 'id = ? AND status = ?',
+          whereArgs: [spotId, 'reserved'],
+        );
+      }
+    }
+    if (codes.isNotEmpty) {
+      await d.rawUpdate(
+          "UPDATE reservations SET status = 'expired' "
+          "WHERE status = 'pending' AND expires_at < ?",
+          [now]);
+    }
+    return codes;
   }
 
   /// Đặt chỗ 24/24 + qua đêm (BE-019): `toMin <= fromMin` = sang hôm sau,
@@ -318,8 +349,10 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
       final date =
           '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
       final quota = await txn.rawQuery(
+          // RV5-09: chỉ đếm `pending` — vé `active` đã check-in (ô chuyển
+          // sang session) không ăn quota oan nữa.
           "SELECT COUNT(*) AS c FROM reservations WHERE user_id = ? "
-          "AND status IN ('pending','active') AND date = ?",
+          "AND status = 'pending' AND date = ?",
           [userId, date]);
       if (((quota.first['c'] as int?) ?? 0) >= 2) {
         throw const RepoException(
@@ -381,18 +414,40 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
 
   String _two2(int v) => v.toString().padLeft(2, '0');
 
+  /// RV5-09: cho hủy `pending` như cũ + `active` CHƯA check-in (ô vẫn
+  /// `reserved` → trả ô, khớp rule desktop tương đương). `active` đã
+  /// check-in (ô đã `occupied` theo session) → từ chối, ra quầy xử lý.
   Future<void> cancelReservation(String code, int userId) async {
     final d = await _db.db;
     await d.transaction((txn) async {
       final rows = await txn.query(
         'reservations',
-        where: 'code = ? AND user_id = ? AND status = ?',
-        whereArgs: [code, userId, 'pending'],
+        where: 'code = ? AND user_id = ?',
+        whereArgs: [code, userId],
         limit: 1,
       );
       if (rows.isEmpty) {
         throw const RepoException(
             'CANNOT_CANCEL', 'Chỉ hủy được chỗ đang giữ của bạn.');
+      }
+      final status = rows.first['status'] as String;
+      if (status != 'pending' && status != 'active') {
+        throw const RepoException(
+            'CANNOT_CANCEL', 'Chỉ hủy được chỗ đang giữ của bạn.');
+      }
+      final spotId = rows.first['spot_id'] as int?;
+      if (status == 'active' && spotId != null) {
+        final spot = await txn.query(
+          'parking_spots',
+          where: 'id = ?',
+          whereArgs: [spotId],
+          limit: 1,
+        );
+        // Ô đã occupied = đã check-in theo mã → không tự hủy.
+        if (spot.isNotEmpty && spot.first['status'] != 'reserved') {
+          throw const RepoException('ALREADY_CONSUMED',
+              'Mã đã check-in — ra quầy để xử lý.');
+        }
       }
       await txn.update(
         'reservations',
@@ -400,7 +455,6 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
         where: 'id = ?',
         whereArgs: [rows.first['id']],
       );
-      final spotId = rows.first['spot_id'] as int?;
       if (spotId != null) {
         await txn.update(
           'parking_spots',

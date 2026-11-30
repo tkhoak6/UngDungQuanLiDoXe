@@ -287,6 +287,10 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
   int? _sweptForUser;
   bool _initialConsumed = false;
 
+  /// RV5-01: link tap khi chưa login — giữ lại để login xong mới `go`
+  /// (trước đây `_goLink` return im lặng + link bị xóa nên tap lại cũng mất).
+  String? _pendingLink;
+
   @override
   void initState() {
     super.initState();
@@ -309,13 +313,13 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     initialNotifLink = null;
     final action = initialNotifAction;
     initialNotifAction = null;
-    _goLink(_withAction(link, action));
+    _goOrHold(_withAction(link, action));
   }
 
   void _onTap(NotifTap tap) {
     final p = tap.payload;
     if (p == null || !mounted) return;
-    _goLink(_withAction(p.deepLink, tap.actionId));
+    _goOrHold(_withAction(p.deepLink, tap.actionId));
   }
 
   /// E2 action "Hủy giữ chỗ" → mở màn confirm hủy (không hủy trực tiếp).
@@ -324,6 +328,24 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
       return '$link${link.contains('?') ? '&' : '?'}confirm_cancel=1';
     }
     return link;
+  }
+
+  /// RV5-01: chưa login → giữ link + toast "Đăng nhập để xem mã"
+  /// (guest vẫn ở map, không nuốt link); đã login → `go` ngay.
+  void _goOrHold(String link) {
+    final session = ref.read(sessionProvider);
+    if (session == null) {
+      _pendingLink = link;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Đăng nhập để xem mã.')),
+        );
+      });
+      return;
+    }
+    _pendingLink = null;
+    ref.read(routerProvider).go(resolveTapLink(link, role: roleOf(session)));
   }
 
   void _goLink(String link) {
@@ -358,6 +380,12 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     ref.listen<AppUser?>(sessionProvider, (_, next) {
       _maybeLaunchSweep(next);
       if (initialNotifLink != null) _consumeInitial();
+      // RV5-01: login xong → đi nốt link đã giữ lúc chưa login.
+      final pend = _pendingLink;
+      if (next != null && pend != null) {
+        _pendingLink = null;
+        _goLink(pend);
+      }
     });
     final base = ThemeData(
       useMaterial3: true,

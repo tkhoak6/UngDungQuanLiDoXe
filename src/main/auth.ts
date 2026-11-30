@@ -226,11 +226,24 @@ export function requireRole(which: ActorRole): UserDTO {
  * Customer guard (spec ./specs/customer-area.md §P2.2 — mine-only server-side).
  * Kênh customer:* chỉ dành cho role 'customer'; admin/staff dùng kênh nghiệp vụ
  * riêng (vehicles:find, sessions:history). Không nhận phone từ client.
+ *
+ * RV04-01 (BE-029): đọc fresh `is_active` từ DB như `requirePerm()` đã làm
+ * cho staff — tài khoản vừa bị khóa văng ngay ở customer:* tiếp theo,
+ * không dùng được tới khi tự logout. DB lỗi (DB rất cũ) → giữ session cũ.
  */
-export function requireCustomer(): UserDTO {
+export function requireCustomer(db?: AppDb): UserDTO {
   const u = getCurrentUser();
   if (!u) throw new AppError('Chưa đăng nhập');
   if (u.role_name !== 'customer') throw new AppError('Kênh này chỉ dành cho khách hàng');
+  if (db) {
+    try {
+      const row = db.prepare(`SELECT is_active AS f FROM users WHERE id = ?`).get(u.id) as { f: 0 | 1 } | undefined;
+      if (!row || row.f !== 1) throw new AppError('Tài khoản bị khóa — liên hệ Admin.');
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      // ignore — giữ session cũ, không brick app quầy vì lỗi DB
+    }
+  }
   return u;
 }
 
@@ -292,6 +305,23 @@ export function registerCustomer(
       return toUserDTO(row);
     } catch (e) {
       if (e instanceof AppError) throw e;
+      // RV04-09 (BE-029): SĐT đụng tài khoản STAFF/ADMIN (username trống nhưng
+      // phone trùng) → lỗi riêng chỉ ra quầy, tránh vòng lặp đăng ký→login
+      // (login ra tài khoản staff hoặc sai pass mãi).
+      try {
+        const clash = db
+          .prepare(
+            `SELECT r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id
+             WHERE u.username = ? OR u.phone = ? LIMIT 1`,
+          )
+          .get(phone, phone) as { role_name: RoleName } | undefined;
+        if (clash && clash.role_name !== 'customer') {
+          throw new AppError('SĐT này đang gắn với tài khoản nhân viên — vui lòng ra quầy để được hỗ trợ');
+        }
+      } catch (inner) {
+        if (inner instanceof AppError && inner.message.includes('nhân viên')) throw inner;
+        // lookup lỗi → rớt xuống message trùng chung bên dưới
+      }
       // username và phone đều UNIQUE → message chung, không lộ cột nào trùng.
       throw new AppError('Số điện thoại này đã được đăng ký — vui lòng đăng nhập');
     }

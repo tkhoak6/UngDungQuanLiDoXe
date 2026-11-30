@@ -188,6 +188,10 @@ class RememberSessionStore {
   /// Cấp (hoặc xoay) token cho user: prune hết hạn → trần 5 → INSERT →
   /// ghi secure storage. Gọi sau login/register (remember ON) và sau mỗi
   /// resume thành công (single-use rotation như BE-023).
+  ///
+  /// RV5-02: thu hồi token cũ (đang nằm trong secure storage của máy) trong
+  /// CÙNG transaction với INSERT token mới — token cũ chết ngay, không
+  /// còn dùng lại được sau khi xoay vòng.
   Future<void> saveSession({
     required int userId,
     required String passwordHash,
@@ -197,32 +201,48 @@ class RememberSessionStore {
     final token = generateToken();
     final expiresAtMs =
         at.millisecondsSinceEpoch + ttlDays * 24 * 3600 * 1000;
+    // Token cũ của máy (nếu có) — thu hồi trong cùng txn bên dưới.
+    String? previous;
+    try {
+      previous = await _backend.read(_kToken);
+    } catch (_) {
+      previous = null;
+    }
     final d = await _db.db;
     final nowS = _fmt(at);
-    await d.delete(
-      'remember_tokens',
-      where: 'expires_at <= ?',
-      whereArgs: [at.millisecondsSinceEpoch],
-    );
-    final mine = await d.query(
-      'remember_tokens',
-      where: 'user_id = ?',
-      whereArgs: [userId],
-      orderBy: 'expires_at ASC',
-    );
-    final overflow = mine.length - (maxTokensPerUser - 1);
-    for (var i = 0; i < overflow; i++) {
-      await d.delete(
+    await d.transaction((txn) async {
+      await txn.delete(
         'remember_tokens',
-        where: 'token_hash = ?',
-        whereArgs: [mine[i]['token_hash']],
+        where: 'expires_at <= ?',
+        whereArgs: [at.millisecondsSinceEpoch],
       );
-    }
-    await d.insert('remember_tokens', {
-      'token_hash': tokenHash(token),
-      'user_id': userId,
-      'expires_at': expiresAtMs,
-      'created_at': nowS,
+      if (previous != null && previous.isNotEmpty) {
+        await txn.delete(
+          'remember_tokens',
+          where: 'token_hash = ?',
+          whereArgs: [tokenHash(previous)],
+        );
+      }
+      final mine = await txn.query(
+        'remember_tokens',
+        where: 'user_id = ?',
+        whereArgs: [userId],
+        orderBy: 'expires_at ASC',
+      );
+      final overflow = mine.length - (maxTokensPerUser - 1);
+      for (var i = 0; i < overflow; i++) {
+        await txn.delete(
+          'remember_tokens',
+          where: 'token_hash = ?',
+          whereArgs: [mine[i]['token_hash']],
+        );
+      }
+      await txn.insert('remember_tokens', {
+        'token_hash': tokenHash(token),
+        'user_id': userId,
+        'expires_at': expiresAtMs,
+        'created_at': nowS,
+      });
     });
     await _backend.write(_kUserId, '$userId');
     await _backend.write(_kToken, token);

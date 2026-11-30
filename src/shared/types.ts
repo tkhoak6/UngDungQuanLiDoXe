@@ -407,13 +407,18 @@ export interface CustomerPassesOutput {
   total: number; // COUNT cùng filter (cho pagination)
 }
 
-// ---- Customer area P4 (spec ./specs/customer-area.md §P4 — BE-011, BE-019 24/24) ----
+// ---- Customer area P4 (spec ./specs/customer-area.md §P4 — BE-011, BE-019 24/24,
+// ---- BE-029 RV04-04/12: giờ tường LOCAL + luồng pending → completed) ----
 // Đặt chỗ mọi giờ + qua đêm được (end <= start = sang hôm sau, datetime đầy đủ).
-// Luồng status:
+// Luồng status (canonical):
 // pending (giữ chỗ ≡ spec 'held') ──check-in bằng mã──▶ completed (≡ used);
-// quá expires_at (giờ kết thúc + 20p) ──sweep──▶ expired (+ spot → 'available');
-// khách hủy ──▶ cancelled. Quota ≤ 2 pending|active/customer/ngày bắt đầu (backend COUNT).
-// Sweep chạy khi mở app + trước mỗi check-in (cùng transaction với trả spot).
+// quá expires_at ──sweep──▶ expired (+ spot → 'available');
+// khách hủy ──▶ cancelled. 'active' chỉ còn trong CHECK/legacy — DB cũ
+// migrate-012 về 'completed'; quota/filter dùng 'pending'.
+// Quota ≤ 2 pending/customer/ngày bắt đầu (backend COUNT trước INSERT — race nhỏ
+// chấp nhận được ở app single-writer). date backend ép = today LOCAL (giờ tường
+// quầy — bỏ qua client). expires_at = giờ KẾT THÚC + 20p (wall local đầy đủ,
+// tự tràn ngày). Check-in bằng mã ở sessions:check-in.
 
 export interface Reservation {
   id: number;
@@ -424,11 +429,11 @@ export interface Reservation {
   customer_phone: string; // snapshot SĐT lúc đặt (pattern monthly_passes)
   zone_id: number;
   spot_id: number | null; // ô auto-pick đã giữ (NULL = chỉ giữ theo khu)
-  date: string; // YYYY-MM-DD (= ngày bắt đầu, backend ép = today; end có thể sang hôm sau)
-  start_time: string; // HH:mm, mọi giờ trong ngày (24/24, không giới hạn khung)
-  end_time: string; // HH:mm, end <= start = qua đêm (sang hôm sau), duration 15p–4h
-  status: ReservationStatus; // pending ≡ đang giữ
-  expires_at: string; // ISO8601 = giờ kết thúc + 20p (datetime đầy đủ, sweep job dùng)
+  date: string; // YYYY-MM-DD GIỜ TƯỜNG LOCAL (= ngày bắt đầu, backend ép = today local; end có thể sang hôm sau)
+  start_time: string; // HH:mm local, mọi giờ trong ngày (24/24, không giới hạn khung)
+  end_time: string; // HH:mm local, end <= start = qua đêm (sang hôm sau), duration 15p–4h
+  status: ReservationStatus; // pending ≡ đang giữ; completed ≡ đã dùng (check-in); 'active' legacy (migrate-012)
+  expires_at: string; // GIỜ TƯỜNG LOCAL 'YYYY-MM-DD HH:MM:SS' = giờ kết thúc + 20p (sweep/E2 so chuỗi local)
   created_at: string;
   updated_at: string;
 }
@@ -463,6 +468,16 @@ export interface CustomerReservationsOutput {
 
 export interface CustomerReserveCancelInput {
   code: string; // mã R-… của chính mình, chỉ khi status 'pending'
+}
+
+// RV04-07 (BE-029): khách tự lấy QR vé lượt của mình (mine-only qua
+// vehicles.owner_phone = me.phone — cùng pattern P2, backend verify).
+// BE-030: nút "Vé của tôi" gửi `pass_code` (vé tháng) — input chấp nhận 1
+// trong 2 (ticket_code vé lượt như cũ, hoặc pass_code vé tháng → trả QR của
+// session đang `parked` dùng vé đó). KHÔNG ký QR giả khi xe chưa vào bãi.
+export interface CustomerTicketQrInput {
+  ticket_code?: string; // vé lượt của chính mình (verify owner_phone = me.phone)
+  pass_code?: string; // BE-030: vé tháng của chính mình → QR session đang đỗ dùng vé
 }
 
 // ---- Staff quầy tra giữ chỗ hôm nay (RV-003 H4 — BE-027) ----
@@ -894,6 +909,7 @@ export interface ApiMap {
   'customer:reserve': { input: CustomerReserveInput; output: IpcResult<Reservation> };
   'customer:reservations': { input: CustomerReservationsInput; output: IpcResult<CustomerReservationsOutput> };
   'customer:reserve-cancel': { input: CustomerReserveCancelInput; output: IpcResult<Reservation> };
+  'customer:ticket-qr': { input: CustomerTicketQrInput; output: IpcResult<QrPayloadOutput> };
   'reservations:today': { input: ReservationsTodayInput; output: IpcResult<ReservationsTodayOutput> };
   'reservations:cancel': { input: ReservationsCancelInput; output: IpcResult<Reservation> };
   'shifts:list': { input: void; output: IpcResult<Shift[]> };

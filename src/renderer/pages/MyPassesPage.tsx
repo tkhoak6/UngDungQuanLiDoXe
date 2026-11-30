@@ -9,6 +9,7 @@ import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { formatDateShort, formatVND, todayLocal } from '../lib/format';
 import { BuyPassDialog } from './BuyPassDialog';
+import { TicketQrDialog } from '../components/TicketQrDialog';
 import { NotifyFallbackBanner, NotifyRationaleDialog } from '../components/NotifyBanner';
 import { shouldShowNotifyRationale } from '../lib/notify';
 import type { CustomerVehicle, MonthlyPass, ParkingZone } from '../types';
@@ -47,6 +48,8 @@ export function MyPassesPage({ highlightPassCode = null }: { highlightPassCode?:
   const [buyTarget, setBuyTarget] = useState<CustomerVehicle | null>(null);
   const [cancelTarget, setCancelTarget] = useState<MonthlyPass | null>(null);
   const [cancelBusy, setCancelBusy] = useState(false);
+  // FE-037 RV04-07-view: mã vé đang mở dialog QR (null = đóng).
+  const [qrCode, setQrCode] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [rationale, setRationale] = useState(false);
 
@@ -171,8 +174,29 @@ export function MyPassesPage({ highlightPassCode = null }: { highlightPassCode?:
                     <td className="mono">{plateOf(p.vehicle_id)}</td>
                     <td>{zoneOf(p.zone_id)}</td>
                     <td className="mono" style={{ fontSize: 12 }}>{formatDateShort(p.start_date)} → {formatDateShort(p.end_date)}</td>
-                    <td><Badge tone={passTone(p, d)}>{passLabel(p, d)}</Badge></td>
+                    <td><Badge tone={passTone(p, d)}>{passLabel(p, d)}</Badge>
+                      {/* FE-037 RV04-06: vé cancelled hiện lý do staff từ chối
+                          (backend persist cancel_reason; thiếu field → ẩn). */}
+                      {p.status === 'cancelled' && p.cancel_reason && (
+                        <div
+                          title={p.cancel_reason}
+                          style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 4, maxWidth: 220 }}
+                        >
+                          Lý do: {p.cancel_reason}
+                        </div>
+                      )}
+                    </td>
                     <td>
+                      {/* FE-037 RV04-07-view: QR vé của chính mình (mine-only). */}
+                      <span className="row-actions">
+                        <button
+                          type="button"
+                          className="btn btn-neutral btn-sm"
+                          onClick={() => setQrCode(p.pass_code)}
+                          aria-label={`Hiện QR vé ${p.pass_code}`}
+                        >
+                          QR vé
+                        </button>
                       {p.status === 'pending' && (
                         <span className="row-actions">
                           <button
@@ -185,6 +209,7 @@ export function MyPassesPage({ highlightPassCode = null }: { highlightPassCode?:
                           </button>
                         </span>
                       )}
+                      </span>
                     </td>
                   </tr>
                 );
@@ -253,6 +278,11 @@ export function MyPassesPage({ highlightPassCode = null }: { highlightPassCode?:
       )}
 
       <Toasts items={toasts} />
+      {/* FE-038 NEW-QA-D1: Vé của tôi gửi `{pass_code}` (vé tháng) —
+          đúng nhánh pass BE-030, không nhét vào `ticket_code` nữa. */}
+      {qrCode !== null && (
+        <TicketQrDialog passCode={qrCode} onClose={() => setQrCode(null)} />
+      )}
       {rationale && (
         <NotifyRationaleDialog
           trigger="pass"

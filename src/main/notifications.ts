@@ -443,7 +443,11 @@ export function fireE2(db: AppDb, code: string, now: Date): NotifyFireItem | nul
   return { event: 'E2', title: c.title, entity: r.code, mode: quiet ? 'silent' : 'toast' };
 }
 
-/** Quét E2 tới hạn (sweep 60s + check bù lúc mở app): fireAt <= now < expires_at. */
+/** Quét E2 tới hạn (sweep 60s + check bù lúc mở app): fireAt <= now < expires_at.
+ * BE-029 RV04-04/08 CONTRACT CHUNG: `r.expires_at` là GIỜ TƯỜNG LOCAL quầy
+ * ('YYYY-MM-DD HH:MM:SS') — so với `localDateTime(now)` (local), fireTime từ
+ * reservationStart (local). KHÔNG dùng UTC ở luồng này nữa.
+ */
 export function scanE2Due(db: AppDb, now: Date): NotifyFireItem[] {
   const fired: NotifyFireItem[] = [];
   if (!eligibleCustomer()) return fired;
@@ -471,7 +475,10 @@ export function scanE2Due(db: AppDb, now: Date): NotifyFireItem[] {
   return fired;
 }
 
-/** Đặt lịch nhắc cho 1 mã (gọi sau customer:reserve + rebuild lúc mở app). */
+/** Đặt lịch nhắc cho 1 mã (gọi sau customer:reserve + rebuild lúc mở app).
+ * fireTime tính từ reservationStart (GIỜ TƯỜNG LOCAL) — cùng đồng hồ với
+ * validate customer:reserve + scanE2Due (BE-029 RV04-04/08).
+ */
 export function scheduleReservationReminder(db: AppDb, code: string, late = false): void {
   const key = `e2:${code}`;
   clearTimer(key);
@@ -529,6 +536,8 @@ export function refreshReservationTimers(db: AppDb): void {
       scheduleReservationReminder(db, r.code);
     } else if (r.expires_at > nowStr && !state.e2[r.code]) {
       // Bỏ lỡ lúc tắt máy: bắn bù ngay (E2 time-critical; quiet → silent).
+      // created_at là UTC (default datetime('now')) nên parse với 'Z' — ĐÚNG,
+      // đừng đổi sang local (chỉ expires_at/date mới là wall local — BE-029).
       const createdMs = Date.parse(`${r.created_at.replace(' ', 'T')}Z`);
       if (Number.isFinite(createdMs) && now.getTime() - createdMs < 10 * 60_000) {
         // Vừa đặt muộn xong (<10p) → giữ đúng 30s sau giữ (§2.1).

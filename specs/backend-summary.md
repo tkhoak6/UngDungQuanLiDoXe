@@ -1160,3 +1160,117 @@ DB packaged app nằm ở `<userData>/parking.db`.
   (mirror `reservations:today` đã verify BE-027).
 - **Status: partially_verified** (chưa click-through Electron thật: bấm Hủy ở
   card giữ chỗ hôm nay sau khi FE chuyển sang kênh mới).
+
+## BE-029 — Fix review-customer RV-004 phía main (RV04-01/02/04/05/07/09–14)
+
+- CONTRACT CHUNG GIỜ GIẤC: mọi giờ đặt/giữ chỗ là **giờ tường local của quầy**,
+  so chuỗi `YYYY-MM-DD HH:MM:SS` local ở validate, sweep, E2. KHÔNG dùng UTC
+  cho luồng reservation nữa. Module pure mới `src/main/localtime.ts`
+  (`localNowStr/localTodayStr/localAddDays/parseLocalDateTime/localDayOf/localDateTimeOf`
+  — không chạm better-sqlite3/Electron nên vitest được). Hàm giờ đã đổi:
+  `customer:reserve` (today/nowTime local), `sessions:check-in` (today + so
+  `expires_at` local; `check_in_at` insert giữ UTC), `reservations:today`
+  (today/yday local), `sweepExpiredReservations(db, nowLocal?)` (so param local
+  thay `datetime('now')` UTC; default = giờ quầy lúc gọi); E2 giữ nguyên
+  (`localDateTime()` + `reservationStart` local — nay đã khớp vì `expires_at`
+  là wall local). `created_at` audit giữ UTC (parse `+ 'Z'` trong
+  `refreshReservationTimers` là ĐÚNG — có comment chống "fix" nhầm).
+- RV04-01: `requireCustomer(db?)` (`src/main/auth.ts`) đọc fresh `is_active`
+  như `requirePerm()` — khóa là văng ngay ở customer:* tiếp theo (row mất →
+  cũng văng; lỗi DB → giữ session cũ, không brick quầy). 7 call-site
+  customer:* truyền `d`.
+- RV04-02: `revokeAllUserSessions()` mới (`src/main/session-store.ts`) + hook
+  trong `users:update` khi TỰ đổi pass thành công (best-effort, không phá kết
+  quả) + message `'Đã đổi mật khẩu — các phiên khác đã đăng xuất.'` làm flag
+  để FE hiện toast (toast copy sửa ở frontend).
+- RV04-05: `customer:reservations` gọi `sweepExpiredReservations` đầu handler
+  (như `reservations:today`) — không treo `pending` khi chỉ poll kênh này.
+- RV04-07: IPC mới `customer:ticket-qr {ticket_code}` → `{QrPayloadOutput}`
+  (`src/shared/types.ts` `CustomerTicketQrInput` + `ApiMap`): guard none +
+  mine-only qua `vehicles.owner_phone = me.phone`, ký y hệt staff
+  (`signTicket` + `ensureQrHmacKey`); FE render QR ở Lịch sử/Vé của tôi.
+- RV04-09: `registerCustomer` khi dính UNIQUE → lookup role: SĐT của staff/admin
+  → lỗi riêng `'SĐT này đang gắn với tài khoản nhân viên — vui lòng ra quầy
+  để được hỗ trợ'`; SĐT customer → message trùng chung như cũ.
+- RV04-10: `customer:pass-request` ép `start_date` trong `[today, today+60]`
+  theo wall local (default cũng đổi sang `localTodayStr()`).
+- RV04-11: `findValidPass` thêm đối soát `vehicle_type` lúc check-in — vé
+  NULL-zone vẫn khóa `vehicle_id` + trả null khi loại xe hiện tại không được
+  khu nhận (VD vé xe máy đem check-in khu ô-tô → mất ưu đãi, thu phí thường).
+- RV04-12: thống nhất `pending → completed` (quota `customer:reserve` còn
+  `status = 'pending'`; contract + comment types/schema sửa flow). DB cũ:
+  `specs/migration-012-reservation-active.sql` (`UPDATE ... WHERE status =
+  'active'`) + runner idempotent `runMigration012` (chỉ backup + chạy khi còn
+  row `active`; CHECK giữ `active` để tương thích ngược).
+- RV04-13: `spots:list` khi caller guest ẩn danh (`getCurrentUser() === null`)
+  → map `occupying_plate: null` (chỉ thấy trạng thái ô); staff/customer giữ nguyên.
+- RV04-14: `customer:sessions` chặn `from > to` (`'Khoảng ngày không hợp lệ
+  (từ > đến)'`) như kênh staff `activity:list`.
+- Contract: `api-contract.md` §13 (flow/quota/sweep local-wall + `customer:ticket-qr`),
+  §12 (lỗi SĐT staff), §10 (`SpotMapCell` guest ẩn danh), §3 (revoke flag),
+  §17 (`customer:ticket-qr`); `specs/schema.sql` comment flow + local-wall.
+- Out-of-scope giữ nguyên: RV04-03/06/13-UI/14-UI/15 (frontend song song);
+  không đụng renderer/mobile; không restart app.
+
+### Verification (BE-029)
+
+- `npx tsc --noEmit` → **pass**.
+- `npx vitest run` → **58/58 pass** (6 files), gồm spec mới
+  `src/main/be029-localwall.spec.ts` 10/10: format wall local, `localAddDays`
+  tràn tháng/năm + nhuận, round-trip parse local (không ép UTC), thứ tự chuỗi
+  local + grace 15p, predicate sweep, `revokeAllUserSessions` (xóa hết user đó,
+  giữ user khác, idempotent), `requireCustomer` fresh-lock (khóa/mất row → văng,
+  active → qua, compat không-db).
+- SQL-level 19/19 **pass** (`node:sqlite` standalone, script tạm đã xóa):
+  migration-012 convert + idempotent; fresh-lock SELECT; clash lookup (staff/
+  customer/mới); sweep predicate local; quota pending-only; ticket-qr mine-only
+  SELECT + miss; bounds `[today, +60]`; cross-check vehicle_type (bike/car-zone
+  từ chối, bike/bike-zone qua).
+- IPC-level qua better-sqlite3 KHÔNG chạy được (native module biên dịch cho
+  Electron NODE_MODULE_VERSION 130, Node hệ thống cần 137 — như BE-027/028).
+- Guard logic (`spots:list` strip, `customer:sessions` from>to, bounds,
+  `findValidPass` null-branch, revoke hook) review bằng đọc code.
+- **Status: partially_verified** (chưa click-through Electron thật: khóa tài
+  khoản lúc khách đang dùng, đổi pass rồi resume máy khác, đặt giờ đã qua,
+  QR vé khách, guest ẩn danh xem sơ đồ).
+
+## BE-030 — `customer:ticket-qr` nhận `pass_code` (nối FE-037)
+
+- Root cause: nút "Vé của tôi" gửi `pass_code` (vé tháng) trong khi handler
+  (BE-029) chỉ lookup `parking_sessions.ticket_code` → luôn rớt
+  "Không tìm thấy vé".
+- Input (`src/shared/types.ts` `CustomerTicketQrInput`): `ticket_code?` +
+  `pass_code?` (1 trong 2 bắt buộc; cả hai trống → "Mã vé là bắt buộc";
+  gửi cả hai → ưu tiên `ticket_code`, nhánh cũ BE-029 giữ nguyên từng dòng).
+- Nhánh pass (`src/main/ipc-handlers.ts` `customer:ticket-qr`): lookup
+  `monthly_passes JOIN vehicles WHERE pass_code` → miss "Không tìm thấy vé
+  tháng"; mine-only `normalizePhone(owner_phone) = me.phone` (kể cả SĐT lưu
+  format khác dấu cách/ngoặc) → "Vé không thuộc tài khoản của bạn"; tìm
+  session `monthly_pass_id = ? AND status = 'parked' ORDER BY check_in_at
+  DESC LIMIT 1` → ký QR Y HỆT staff (`signTicket` + `ensureQrHmacKey`) trên
+  session thật, kèm guard owner lần 2. Check session TRƯỚC trạng thái vé:
+  xe vào lúc vé còn hiệu lực nhưng vé hết hạn giữa chừng vẫn cần QR qua cổng.
+- Không session đỗ → message theo trạng thái vé, KHÔNG ký QR giả:
+  cancelled/suspended/pending/expired-qua-date/chưa-tới-start_date riêng;
+  active còn hạn → "Vé chưa vào bãi — QR hiện khi xe đang đỗ".
+- Không đụng renderer/mobile; không restart app.
+
+### Verification (BE-030)
+
+- `npx tsc --noEmit` → **pass**.
+- `npx vitest run` → **58/58 pass** (6 files, không regression).
+- SQL-level 15/15 **pass** (`node:sqlite`, script tạm đã xóa, SQL y hệt
+  handler): pass có xe đỗ → đúng ticket session; active chưa vào → message
+  "chưa vào bãi"; pass người khác → chặn; pending/cancelled/suspended/
+  expired/future/miss → message riêng đúng; SĐT format khác vẫn mine-only;
+  ticket_code cũ (mình/người khác/miss/trống/cả-hai) giữ nguyên hành vi.
+- IPC-level qua better-sqlite3 KHÔNG chạy được (native module cho Electron
+  NODE_MODULE_VERSION 130 như BE-027/028/029); nhánh ký QR dùng code-path
+  `signTicket` đã verify (`qr-ticket.spec.ts`).
+- **Status: partially_verified** (chưa click-through Electron thật: bấm "Vé
+  của tôi" với vé tháng có/không xe đang đỗ + vé người khác).
+
+## BE-031 — `passes:cancel` nhánh customer dùng fresh-lock (nối DS-020 NEW-QA-D2)
+
+- `src/main/ipc-handlers.ts` (`passes:cancel` nhánh customer): gọi `requireCustomer(d)` đầu nhánh (guard `none` giữ nguyên) để đọc fresh `is_active` (RV04-01) — tài khoản vừa bị khóa văng ngay, không hủy được vé `pending` tới khi tự logout; nhánh staff giữ nguyên.
+- ### Verification (BE-031): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through: khóa tài khoản giữa chừng rồi hủy vé pending).

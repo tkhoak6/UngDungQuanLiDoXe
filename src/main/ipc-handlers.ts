@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppDb } from './db';
 import { sweepExpiredReservations } from './db';
+import { localAddDays, localNowStr, localTodayStr } from './localtime';
 import { loadParkingSettings, recordLastBackup, saveParkingSettings, type ConfigPatch } from './app-config';
 import { checkpointWithRetry, dbFilePath, stampLong, stampShort, validateRestoreFile } from './backup-restore';
 import { AppError, establishSessionFromUserId, getCurrentUser, hashPassword, loginOnlineFirst, logout, refreshCurrentUser, registerCustomerOnlineFirst, requireCustomer, requirePerm, requireRole, resolvePerms, toUserDTO } from './auth';
@@ -17,6 +18,7 @@ import {
   issueRememberToken,
   noteResumeFailure,
   resetResumeFailures,
+  revokeAllUserSessions,
   revokeRememberToken,
   RESUME_FAIL_DELAY_MS,
 } from './session-store';
@@ -65,6 +67,7 @@ import {
   type CustomerReserveInput,
   type CustomerSessionRow,
   type CustomerSessionsOutput,
+  type CustomerTicketQrInput,
   type CustomerPassRequestInput,
   type CustomerVehicle,
   type FeePreview,
@@ -108,6 +111,7 @@ import {
   type Vehicle,
   type VehicleType,
   type ZoneAvailability,
+  type ZoneVehicleAllowed,
 } from '../shared/types';
 import { DiscountReasonError, normalizeDiscountReason } from '../shared/discount-reason';
 
@@ -314,10 +318,14 @@ function addMinutesToDateTime(date: string, hhmm: string, mins: number): string 
   return `${d} ${hh}:${mm}:00`;
 }
 
-/** Active pass valid right now for vehicle (+zone scope). Returns null when none. */
+/** Active pass valid right now for vehicle (+zone scope). Returns null when none.
+ * RV04-11 (BE-029): vé NULL-zone KHÓA vào vehicle_id (query đã ép) + đối soát
+ * vehicle_type lúc check-in — xe đổi loại sang loại khu không nhận (VD vé mua
+ * cho xe máy đem check-in khu ô-tô) → trả null (mất ưu đãi, thu phí như thường).
+ */
 function findValidPass(db: AppDb, vehicleId: number, zoneId: number, nowUtc: string): MonthlyPass | null {
   const today = nowUtc.slice(0, 10);
-  return (
+  const pass =
     db
       .prepare(
         `SELECT * FROM monthly_passes
@@ -326,8 +334,18 @@ function findValidPass(db: AppDb, vehicleId: number, zoneId: number, nowUtc: str
            AND (zone_id IS NULL OR zone_id = ?)
          ORDER BY end_date DESC LIMIT 1`,
       )
-      .get(vehicleId, today, today, zoneId) as MonthlyPass | null | undefined
-  ) ?? null;
+      .get(vehicleId, today, today, zoneId) as MonthlyPass | null | undefined;
+  if (!pass) return null;
+  const veh = db.prepare(`SELECT vehicle_type FROM vehicles WHERE id = ?`).get(vehicleId) as
+    | { vehicle_type: VehicleType }
+    | undefined;
+  const zone = db.prepare(`SELECT vehicle_type_allowed FROM parking_zones WHERE id = ?`).get(zoneId) as
+    | { vehicle_type_allowed: ZoneVehicleAllowed }
+    | undefined;
+  if (veh && zone && zone.vehicle_type_allowed !== 'both' && zone.vehicle_type_allowed !== veh.vehicle_type) {
+    return null;
+  }
+  return pass;
 }
 
 // ---------------------------------------------------------------- helpers (BE-026) ---
@@ -571,9 +589,13 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(rows);
   });
   register(db, 'spots:list', 'none', (d, input) => {
-    return ok(
-      d.prepare(`SELECT * FROM v_spot_map WHERE zone_id = ? ORDER BY spot_number`).all(input.zone_id) as SpotMapCell[],
-    );
+    // RV04-13 (BE-029): guest ẨN DANH (chưa login) chỉ thấy trạng thái ô —
+    // ẩn occupying_plate (biển số xe đang đỗ); staff/customer đã login giữ nguyên.
+    const rows = d.prepare(`SELECT * FROM v_spot_map WHERE zone_id = ? ORDER BY spot_number`).all(input.zone_id) as SpotMapCell[];
+    if (!getCurrentUser()) {
+      return ok(rows.map((c) => ({ ...c, occupying_plate: null })));
+    }
+    return ok(rows);
   });
   register(db, 'spots:set-status', 'admin', (d, input) => {
     const allowed: SpotStatus[] = ['available', 'occupied', 'reserved', 'maintenance'];
@@ -638,7 +660,9 @@ export function registerIpcHandlers(db: AppDb): void {
           throw new AppError(`Mã ${r.code} không thuộc xe này — vui lòng đối soát tại quầy`);
         }
       }
-      const today = sqliteNow(d).slice(0, 10);
+      // BE-029 RV04-04: ngày hiệu lực + so expires_at theo GIỜ TƯỜNG LOCAL
+      // (r.date/expires_at là wall-clock) — check_in_at insert vẫn UTC như cũ.
+      const today = localTodayStr();
       if (r.date !== today) {
         // BE-019 24/24 qua đêm: end <= start = kết thúc sang hôm sau
         // → mã hiệu lực 2 ngày (ngày bắt đầu + ngày kết thúc).
@@ -647,8 +671,8 @@ export function registerIpcHandlers(db: AppDb): void {
           throw new AppError(`Mã ${r.code} không hiệu lực hôm nay (đặt ${r.date} ${r.start_time}→${r.end_time})`);
         }
       }
-      const nowStr = sqliteNow(d);
-      if (nowStr > r.expires_at) {
+      // BE-029 RV04-04: so expires_at (wall local) với GIỜ TƯỜNG LOCAL.
+      if (localNowStr() > r.expires_at) {
         // Quá expires_at (= giờ kết thúc + 20p) mà sweep chưa kịp đánh → đánh expired ngay.
         d.prepare(`UPDATE reservations SET status = 'expired' WHERE id = ?`).run(r.id);
         if (r.spot_id !== null) {
@@ -1154,6 +1178,8 @@ export function registerIpcHandlers(db: AppDb): void {
     const reason = input.reason?.trim() ?? '';
     if (reason.length > 500) throw new ValidationError({ reason: ['Lý do tối đa 500 ký tự.'] });
     if (me.role_name === 'customer') {
+      // BE-031 (NEW-QA-D2): fresh-lock — requireCustomer(d) đọc fresh is_active (RV04-01), khóa là văng ngay.
+      requireCustomer(d);
       const norm = (p: string | null | undefined): string => (p ?? '').trim().replace(/[\s.\-()]/g, '');
       const mePhone = norm(me.phone);
       if (!mePhone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
@@ -1517,6 +1543,18 @@ export function registerIpcHandlers(db: AppDb): void {
     if (!row) throw new AppError('Không tìm thấy user');
     // P1: tự đổi hồ sơ → refresh session memory để auth:me trả DTO mới ngay.
     if (isSelf) refreshCurrentUser(d, input.id);
+    // RV04-02 (BE-029): TỰ đổi pass thành công → thu hồi HẾT remember sessions
+    // của mình (phiên remember trên máy khác văng ở lần resume tiếp theo).
+    // Best-effort, không phá kết quả. Message đóng vai trò flag để frontend
+    // hiện toast "các phiên khác đã đăng xuất" (toast copy sửa ở frontend).
+    if (hasPassword && isSelf) {
+      try {
+        revokeAllUserSessions(d, input.id);
+      } catch {
+        // ignore — pass đã đổi xong, phiên khác hết hạn tự văng
+      }
+      return ok(withPerms(row), 'Đã đổi mật khẩu — các phiên khác đã đăng xuất.');
+    }
     return ok(withPerms(row));
   });
   register(db, 'users:toggle-active', 'admin', (d, input) => {
@@ -1623,7 +1661,7 @@ export function registerIpcHandlers(db: AppDb): void {
   const PHONE_NORM_SQL = `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(owner_phone), ' ', ''), '.', ''), '-', ''), '(', ''), ')', '')`;
 
   register(db, 'customer:vehicles', 'none', (d) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const phone = normalizePhone(me.phone);
     if (!phone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     const vehicles = d
@@ -1650,7 +1688,7 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   register(db, 'customer:sessions', 'none', (d, input) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const phone = normalizePhone(me.phone);
     if (!phone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     if (input.from !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.from)) {
@@ -1658,6 +1696,11 @@ export function registerIpcHandlers(db: AppDb): void {
     }
     if (input.to !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.to)) {
       throw new AppError('Ngày kết thúc không hợp lệ (YYYY-MM-DD)');
+    }
+    // RV04-14 (BE-029 phía BE): chặn from>to như kênh staff (activity:list) —
+    // thay vì trả 0 dòng im lặng.
+    if (input.from && input.to && input.from > input.to) {
+      throw new AppError('Khoảng ngày không hợp lệ (từ > đến)');
     }
     const limit = Math.min(100, Math.max(1, input.limit ?? 20));
     const offset = Math.max(0, input.offset ?? 0);
@@ -1708,7 +1751,7 @@ export function registerIpcHandlers(db: AppDb): void {
   // nhận qua `passes:confirm` (pending → active + INSERT payments cùng
   // transaction) hoặc từ chối (pending → cancelled). KHÔNG thanh toán online.
   register(db, 'customer:pass-request', 'none', (d, input: CustomerPassRequestInput) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const mePhone = normalizePhone(me.phone);
     if (!mePhone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     if (!Number.isInteger(input.vehicle_id) || input.vehicle_id < 1) {
@@ -1717,9 +1760,19 @@ export function registerIpcHandlers(db: AppDb): void {
     if (![1, 3, 6, 12].includes(input.package_months)) {
       throw new AppError('Gói vé tháng không hợp lệ');
     }
-    const startDate = input.start_date ?? sqliteNow(d).slice(0, 10);
+    const startDate = input.start_date ?? localTodayStr();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
       throw new AppError('Ngày bắt đầu không hợp lệ (YYYY-MM-DD)');
+    }
+    // RV04-10 (BE-029): chặn backdate lọt vào duyệt + tương lai xa —
+    // start_date trong [today, today+60] theo GIỜ TƯỜNG LOCAL quầy
+    // (thống nhất RV04-04/08, khớp todayLocal() frontend).
+    const todayLocal = localTodayStr();
+    if (startDate < todayLocal) {
+      throw new AppError('Ngày bắt đầu không thể là quá khứ — vui lòng chọn từ hôm nay.');
+    }
+    if (startDate > localAddDays(todayLocal, 60)) {
+      throw new AppError('Ngày bắt đầu tối đa 60 ngày tới — vui lòng chọn gần hơn.');
     }
     const zoneId = input.zone_id ?? null;
 
@@ -1782,7 +1835,7 @@ export function registerIpcHandlers(db: AppDb): void {
   // để frontend bỏ workaround localStorage. Filter status optional, sort
   // mới nhất (created_at DESC, id DESC), pagination {limit,offset}.
   register(db, 'customer:passes', 'none', (d, input: CustomerPassesInput) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const phone = normalizePhone(me.phone);
     if (!phone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     const allowed: PassStatus[] = ['pending', 'active', 'expired', 'cancelled', 'suspended'];
@@ -1813,7 +1866,7 @@ export function registerIpcHandlers(db: AppDb): void {
   // expires_at = giờ KẾT THÚC + 20p (datetime đầy đủ, tự tràn ngày). Check-in
   // bằng mã ở sessions:check-in.
   register(db, 'customer:reserve', 'none', (d, input: CustomerReserveInput) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const mePhone = (me.phone ?? '').trim().replace(/[\s.\-()]/g, '');
     if (!mePhone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     const zone = d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(input.zone_id) as ParkingZone | undefined;
@@ -1839,17 +1892,22 @@ export function registerIpcHandlers(db: AppDb): void {
     if (start === end) throw new AppError('Giờ kết thúc phải sau giờ bắt đầu.');
     const durMin = reservationDurationMin(start, end);
     if (durMin < 15 || durMin > 240) throw new AppError('Mỗi lượt giữ chỗ từ 15 phút đến 4 giờ.');
-    const nowTime = sqliteNow(d).slice(11, 16);
+    // RV04-04/08 (BE-029 CONTRACT CHUNG): mọi giờ đặt/giữ là GIỜ TƯỜNG LOCAL
+    // quầy — so chuỗi local, KHÔNG dùng sqliteNow()/datetime('now') UTC nữa
+    // (lệch ~7h giờ VN: đặt được giờ đã qua, gapMin/E2 sai nhánh).
+    const nowLocal = localNowStr();
+    const nowTime = nowLocal.slice(11, 16);
     // Giờ bắt đầu không được quá khứ > 15p (spec P4.4) — so bằng phút cùng ngày bắt đầu (= today).
     if (toMinutes(start) < toMinutes(nowTime) - 15) {
       throw new AppError('Giờ bắt đầu đã qua — vui lòng chọn khung giờ khác.');
     }
-    const today = sqliteNow(d).slice(0, 10);
+    const today = nowLocal.slice(0, 10);
 
     const tx = d.transaction(() => {
-      // Quota mine-only: pending|active của chính mình trong hôm nay.
+      // Quota mine-only: pending của chính mình trong hôm nay (RV04-12: flow
+      // thống nhất pending → completed; 'active' legacy đã migrate-012).
       const mine = (
-        d.prepare(`SELECT COUNT(*) AS c FROM reservations WHERE user_id = ? AND status IN ('pending','active') AND date = ?`).get(me.id, today) as { c: number }
+        d.prepare(`SELECT COUNT(*) AS c FROM reservations WHERE user_id = ? AND status = 'pending' AND date = ?`).get(me.id, today) as { c: number }
       ).c;
       if (mine >= 2) throw new AppError('Bạn đã có 2 chỗ đang giữ.');
       // Capacity + auto-pick ô trống (hết → từ chối, không giữ theo khu suông).
@@ -1874,6 +1932,7 @@ export function registerIpcHandlers(db: AppDb): void {
     const row = runWithCodeRetry(() => tx(), 'Trùng mã giữ chỗ — vui lòng thử lại');
     const overnightNote = row.end_time > row.start_time ? '' : ' (qua đêm)';
     // BE-021 (E2): đặt lịch nhắc start − 20p; đặt muộn (<20p) → bắn 30s sau giữ.
+    // gapMin tính trên nowTime TƯỜNG LOCAL (đồng hồ với scheduleReservationReminder/scanE2Due).
     try {
       const gapMin = (toMinutes(start) - toMinutes(nowTime) + 1440) % 1440;
       scheduleReservationReminder(d, row.code, gapMin < E2_LEAD_MINUTES);
@@ -1884,7 +1943,10 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   register(db, 'customer:reservations', 'none', (d, input: CustomerReservationsInput) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
+    // RV04-05 (BE-029): sweep hết hạn ĐẦU handler (như reservations:today) —
+    // vé quá expires_at không treo `pending` khi khách chỉ poll kênh này.
+    sweepExpiredReservations(d);
     const allowed: ReservationStatus[] = ['pending', 'active', 'completed', 'cancelled', 'expired'];
     if (input.status !== undefined && !allowed.includes(input.status)) {
       throw new AppError('Trạng thái đặt chỗ không hợp lệ');
@@ -1912,7 +1974,7 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   register(db, 'customer:reserve-cancel', 'none', (d, input: CustomerReserveCancelInput) => {
-    const me = requireCustomer();
+    const me = requireCustomer(d);
     const code = (input.code ?? '').trim().toUpperCase();
     if (!code) throw new AppError('Mã đặt chỗ là bắt buộc');
     const tx = d.transaction(() => {
@@ -1937,6 +1999,110 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(out, `Đã hủy giữ chỗ ${code}.`);
   });
 
+  // RV04-07 (BE-029): khách tự lấy QR vé của mình (mine-only qua owner_phone).
+  // Ký Y HỆT `tickets:qr-payload` (staff) — frontend render QR ở Lịch sử/Vé của tôi.
+  // BE-030 (nối FE-037): nút "Vé của tôi" gửi `pass_code` (vé tháng) trong khi
+  // handler cũ chỉ lookup `parking_sessions.ticket_code` → luôn rớt "Không tìm
+  // thấy vé". Input chấp nhận 1 trong 2: `ticket_code` (vé lượt, như cũ) hoặc
+  // `pass_code` (vé tháng → lookup `monthly_passes` mine-only qua vehicle
+  // owner_phone = mình, rồi tìm session đang `parked` dùng vé đó → trả QR của
+  // session). Chưa vào bãi → lỗi Việt thân thiện, KHÔNG ký QR giả.
+  register(db, 'customer:ticket-qr', 'none', (d, input: CustomerTicketQrInput) => {
+    const me = requireCustomer(d);
+    const mePhone = normalizePhone(me.phone);
+    if (!mePhone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
+    const ticketCode = (input.ticket_code ?? '').trim();
+    const passCode = (input.pass_code ?? '').trim();
+    if (!ticketCode && !passCode) throw new AppError('Mã vé là bắt buộc');
+    // Nhánh vé lượt (BE-029 giữ nguyên) — ưu tiên khi gửi cả hai.
+    if (ticketCode) {
+      const row = d
+        .prepare(
+          `SELECT ps.ticket_code AS ticket_code, ps.check_in_at AS check_in_at,
+                  v.license_plate AS license_plate, v.owner_phone AS owner_phone
+           FROM parking_sessions ps JOIN vehicles v ON v.id = ps.vehicle_id
+           WHERE ps.ticket_code = ?`,
+        )
+        .get(ticketCode) as
+        | { ticket_code: string; check_in_at: string; license_plate: string; owner_phone: string }
+        | undefined;
+      if (!row) throw new AppError('Không tìm thấy vé');
+      if (normalizePhone(row.owner_phone) !== mePhone) {
+        throw new AppError('Vé không thuộc tài khoản của bạn');
+      }
+      const { keyB64 } = ensureQrHmacKey(d);
+      const qrText = signTicket({
+        ticketCode: row.ticket_code,
+        licensePlate: row.license_plate,
+        checkInAt: row.check_in_at,
+        keyB64,
+      });
+      return ok({
+        qr_text: qrText,
+        ticket_code: row.ticket_code,
+        license_plate: normalizePlateForQr(row.license_plate),
+        check_in_at: row.check_in_at,
+      } satisfies QrPayloadOutput);
+    }
+    // Nhánh vé tháng (BE-030): pass của mình + xe đang đỗ dùng vé → QR session.
+    const pass = d
+      .prepare(
+        `SELECT mp.*, v.owner_phone AS owner_phone FROM monthly_passes mp
+         JOIN vehicles v ON v.id = mp.vehicle_id WHERE mp.pass_code = ?`,
+      )
+      .get(passCode) as (MonthlyPass & { owner_phone: string }) | undefined;
+    if (!pass) throw new AppError('Không tìm thấy vé tháng');
+    if (normalizePhone(pass.owner_phone) !== mePhone) {
+      throw new AppError('Vé không thuộc tài khoản của bạn');
+    }
+    // Xe đang đỗ dùng vé này → trả QR của session đó (ký trên session thật,
+    // không ký QR giả). Check session TRƯỚC trạng thái vé: xe vào đúng lúc vé
+    // còn hiệu lực nhưng vé hết hạn giữa chừng lúc chưa ra vẫn cần QR để qua cổng.
+    const parked = d
+      .prepare(
+        `SELECT ps.ticket_code AS ticket_code, ps.check_in_at AS check_in_at,
+                v.license_plate AS license_plate, v.owner_phone AS owner_phone
+         FROM parking_sessions ps JOIN vehicles v ON v.id = ps.vehicle_id
+         WHERE ps.monthly_pass_id = ? AND ps.status = 'parked'
+         ORDER BY ps.check_in_at DESC LIMIT 1`,
+      )
+      .get(pass.id) as
+      | { ticket_code: string; check_in_at: string; license_plate: string; owner_phone: string }
+      | undefined;
+    if (parked) {
+      if (normalizePhone(parked.owner_phone) !== mePhone) {
+        throw new AppError('Vé không thuộc tài khoản của bạn');
+      }
+      const { keyB64 } = ensureQrHmacKey(d);
+      const qrText = signTicket({
+        ticketCode: parked.ticket_code,
+        licensePlate: parked.license_plate,
+        checkInAt: parked.check_in_at,
+        keyB64,
+      });
+      return ok({
+        qr_text: qrText,
+        ticket_code: parked.ticket_code,
+        license_plate: normalizePlateForQr(parked.license_plate),
+        check_in_at: parked.check_in_at,
+      } satisfies QrPayloadOutput);
+    }
+    // Không có session đang đỗ → message theo trạng thái vé (không ký QR giả).
+    if (pass.status === 'cancelled') throw new AppError(`Vé ${pass.pass_code} đã bị hủy — không còn hiệu lực`);
+    if (pass.status === 'suspended') throw new AppError(`Vé ${pass.pass_code} đang bị khóa — vui lòng liên hệ quầy`);
+    if (pass.status === 'pending') {
+      throw new AppError(`Vé ${pass.pass_code} đang chờ xác nhận — QR hiện khi vé được duyệt và xe đang đỗ`);
+    }
+    const today = toUtcInput(new Date()).slice(0, 10);
+    if (pass.status === 'expired' || pass.end_date < today) {
+      throw new AppError(`Vé ${pass.pass_code} đã hết hạn — QR chỉ hiện khi vé còn hiệu lực và xe đang đỗ`);
+    }
+    if (pass.start_date > today) {
+      throw new AppError(`Vé ${pass.pass_code} chưa có hiệu lực (từ ${pass.start_date}) — QR hiện khi xe đang đỗ`);
+    }
+    throw new AppError('Vé chưa vào bãi — QR hiện khi xe đang đỗ');
+  });
+
   // ---- reservations:today — staff tra giữ chỗ hôm nay (RV-003 H4, BE-027) ----
   // Quầy đối soát khi khách quên mã: code/phone/plate/status + khu/chỗ.
   // Sweep hết hạn trước khi đọc (ca ít check-in không treo `reserved`).
@@ -1945,10 +2111,9 @@ export function registerIpcHandlers(db: AppDb): void {
     requireRole('staff');
     requirePerm(d, 'reservation');
     sweepExpiredReservations(d);
-    const today = sqliteNow(d).slice(0, 10);
-    const ydt = new Date(`${today}T00:00:00Z`);
-    ydt.setUTCDate(ydt.getUTCDate() - 1);
-    const yday = ydt.toISOString().slice(0, 10);
+    // BE-029 RV04-04: ngày giữ chỗ là wall local (backend ép date = today local).
+    const today = localTodayStr();
+    const yday = localAddDays(today, -1);
     const allowed: ReservationStatus[] = ['pending', 'active', 'completed', 'cancelled', 'expired'];
     if (input.status !== undefined && !allowed.includes(input.status)) {
       throw new AppError('Trạng thái đặt chỗ không hợp lệ');

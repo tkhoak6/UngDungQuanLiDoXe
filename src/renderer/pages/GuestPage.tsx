@@ -37,7 +37,7 @@ interface GuestPageProps {
   /** Shell gọi khi bấm "Trở lại" (admin/staff xem Sơ đồ → về trang trước đó). */
   onBack?: () => void;
   // FE-025 (nối BE-021): deep-link từ Toast scheduler — customer map sang tab
-  // con (passes→Xe của tôi, reservations→Đặt chỗ, map→Sơ đồ + preselect zone);
+  // con (passes→Vé tháng, reservations→Đặt chỗ, map→Sơ đồ + preselect zone);
   // guest ẩn danh + shell preview chỉ nhận map/preselect.
   deepLink?: NotifyDeepLink | null;
 }
@@ -77,7 +77,7 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
     };
   }, [isCustomer]);
 
-  // FE-025: deep-link → tab con customer (E1 vé → Xe của tôi, E2 → Đặt chỗ,
+  // FE-025: deep-link → tab con customer (E1 vé → Vé tháng, E2 → Đặt chỗ,
   // E3/E4 map). E4 (attendance) không có màn customer → bỏ qua.
   // FE-030 B7/B8: E1 vé → tab "Vé tháng" mới (không còn nhét trong "Xe của tôi").
   useEffect(() => {
@@ -193,6 +193,11 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
   }, [onBack, role, logout]);
 
   // FE-016 P4: 'reserved' = ô đang giữ chỗ (Warning) — KHÔNG lẫn 'maintenance'.
+  // FE-037 RV04-13-UI: guest ẩn danh không thấy biển số (backend strip
+  // occupying_plate; UI render điều kiện — thiếu plate → số ô, không vỡ layout).
+  const showPlate = role !== 'guest';
+  const plateOf = (c: SpotMapCell): string | null =>
+    showPlate && c.occupying_plate ? c.occupying_plate : null;
   const slotLabel = (c: SpotMapCell): string =>
     c.status === 'available'
       ? `${c.spot_number}: trống`
@@ -355,7 +360,7 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
                       style={kiosk ? { borderWidth: 3, fontSize: 13 } : undefined}
                       title={slotLabel(c)}
                     >
-                      {c.status === 'maintenance' ? <Wrench size={14} strokeWidth={2} aria-hidden="true" /> : (c.occupying_plate ?? c.spot_number)}
+                      {c.status === 'maintenance' ? <Wrench size={14} strokeWidth={2} aria-hidden="true" /> : (plateOf(c) ?? c.spot_number)}
                     </div>
                   ))}
                 </div>

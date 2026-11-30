@@ -54,7 +54,8 @@ class AppDb {
       p.join(dir, 'parking_mobile.db'),
       // v3 (MO-009): thêm `qr_text` cho vé QR V1a.
       // v4 (MO-018): thêm `remember_tokens` (hash-only, mirror BE-023).
-      version: 4,
+      // v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync`.
+      version: 5,
       onCreate: _create,
       onUpgrade: _upgrade,
     );
@@ -84,6 +85,7 @@ CREATE TABLE users (
   permissions TEXT,
   role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE RESTRICT,
   is_active INTEGER NOT NULL DEFAULT 1,
+  needs_server_sync INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )''');
@@ -238,6 +240,7 @@ CREATE INDEX idx_remember_user ON remember_tokens(user_id)''');
   /// đã có (giữ password_hash hiện tại nếu username trùng).
   /// v2 → v3 (MO-009): thêm `qr_text` cho vé QR V1a (idempotent).
   /// v3 → v4 (MO-018): tạo `remember_tokens` (hash-only, mirror BE-023).
+  /// v4 → v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync` (idempotent).
   Future<void> _upgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
       await _ensureDemoStaff(db);
@@ -261,6 +264,15 @@ CREATE TABLE IF NOT EXISTS remember_tokens (
       await db.execute('''
 CREATE INDEX IF NOT EXISTS idx_remember_user
 ON remember_tokens(user_id)''');
+    }
+    if (oldVersion < 5) {
+      final cols = await db.rawQuery('PRAGMA table_info(users)');
+      final hasFlag =
+          cols.any((c) => (c['name'] as String?) == 'needs_server_sync');
+      if (!hasFlag) {
+        await db.execute(
+            'ALTER TABLE users ADD COLUMN needs_server_sync INTEGER NOT NULL DEFAULT 0');
+      }
     }
   }
 

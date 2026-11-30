@@ -760,3 +760,158 @@ Không đụng main/DB/shared/mobile, không restart app.
 - Chưa chạy: click-through Electron với backend BE-028 thật (hủy giữ chỗ quầy
   + mã đã check-in báo Việt; preview local ≤grace 0đ khớp server; hóa đơn
   0đ-nhờ-vé có dòng M1 + in giấy) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-037 — Sửa 7 issue UI khách-desktop (nối RV-004, song song BE-029)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `specs/review-customer-desktop.md`
+TRỰC TIẾP. Tin tưởng BE-029 song song theo CONTRACT: giờ local wall-clock,
+`customer:ticket-qr {ticket_code}` mine-only, `spots:list` guest không còn
+`occupying_plate`, đổi pass trả flag revoke-all. Không đụng main/DB/mobile,
+không restart app.
+
+### RV04-02-toast — Toast đổi pass (ProfilePage)
+
+- Một dòng: `"Đổi mật khẩu thành công — phiên khác đã đăng xuất."` →
+  `"Đã đổi mật khẩu — các máy khác đã đăng xuất."` (khớp flag revoke-all BE-029).
+
+### RV04-03 — Remember-me máy dùng chung (auth + LoginPage)
+
+- `store/auth.tsx`: mới `forgetThisDevice()` (xóa token local + thu hồi
+  server-side best-effort qua `logout(token)`, dùng được cả khi chưa login)
+  + export `hasRememberToken()` (hiện nút Quên khi còn token trên máy).
+- `LoginPage.tsx`: tick remember → cảnh báo inline "Máy dùng chung/quầy:
+  đừng tick — người mở app sau sẽ vào thẳng tài khoản của bạn.";
+  còn token trên máy → nút ghost "Quên thiết bị này" (gọi `forgetThisDevice`,
+  xóa cờ remember, toast-inline "Đã quên thiết bị này…"). Login remember
+  thành công → nút Quên hiện ngay. Default OFF giữ nguyên.
+
+### RV04-06 — Lý do staff từ chối vé (MyPassesPage + MyVehiclesPage)
+
+- `MyPassesPage.tsx`: hàng vé `cancelled` có `cancel_reason` → dòng
+  "Lý do: …" dưới badge + `title` tooltip (backend cũ thiếu field → ẩn).
+- `MyVehiclesPage.tsx`: load thêm `myPasses()` best-effort → banner danger
+  "Vé {code} đã bị từ chối — lý do: …" cho mỗi vé cancelled có lý do
+  (kèm `title` tooltip). Dọn comment cũ "backend chưa có IPC list".
+- `mockApi.ts`: seed vé cancelled demo `MT-2026-0003` (khách 0912345678,
+  `cancel_reason` "Khu B đã hết chỗ…") để QA luồng từ chối ngay trên web.
+
+### RV04-07-view — Nút "Hiện QR vé" (MyPassesPage + MyHistoryPage)
+
+- Mới `components/TicketQrDialog.tsx` (~90 dòng): gọi `ticketQr` + mock
+  fallback; states loading (skeleton) / error (Alert + Thử lại) / ready
+  (qr_text mono + Sao chép + Đóng). Không thêm lib QR.
+- `lib/api.ts`: `RendererApi.ticketQr(ticketCode)` → IPC
+  `customer:ticket-qr {ticket_code}` typed qua shared ApiMap (BE-029 đã
+  land `CustomerTicketQrInput` trong working tree — FE chỉ consume, không
+  sửa shared). Backend cũ thiếu kênh → throw → lỗi Việt thân thiện.
+- `mockApi.ts`: `ticketQr` mine-only theo SĐT — khớp `ticket_code` (Lịch sử)
+  lẫn `pass_code` (Vé của tôi) của chính mình → qr_text demo
+  `P1.{code}.{PLATE}.MOCK-SIG-DEMO`; vé lạ → "Không tìm thấy vé của bạn".
+  LƯU Ý CHO BE-029/designer QA: nút ở Vé của tôi gửi `pass_code` vào field
+  `ticket_code` — nếu backend strict chỉ nhận ticket lượt, backend sẽ báo
+  lỗi inline (đúng hành vi mine-only); xác nhận contract khi QA.
+- Hai bảng có thêm cột/btn "QR vé"/"QR" mở dialog (aria-label từng mã).
+
+### RV04-13-UI — Guest ẩn danh không thấy biển số (GuestPage)
+
+- `showPlate = role !== 'guest'` + helper `plateOf(c)`: có plate + được
+  phép → biển số, ngược lại → số ô (backend mới strip plate, backend cũ
+  vẫn che ở UI — không vỡ layout, `?? spot_number` giữ nguyên fallback).
+  `aria-label`/`title` theo `slotLabel` (không lộ biển số).
+
+### RV04-14-UI — Footer Lịch sử + chặn from>to (MyHistoryPage)
+
+- Footer: `"Tổng cộng: {total - parked} lượt đã xong · {tiền}
+  (chưa tính {parked} xe đang đỗ)"` (`parked` = dòng chưa check-out trên
+  trang hiện tại, best-effort vì total server-side đếm mọi status).
+- `rangeInvalid = from && to && from > to` → `load()` early-return (không gọi
+  backend) + Alert danger "Ngày bắt đầu phải ≤ ngày kết thúc"; ẩn
+  empty-state/table khi invalid (không còn "0 dòng im lặng").
+
+### RV04-15 — Countdown chạm 0 refetch ngay (MyReservationsPage + comments)
+
+- Mới effect: tick 30s phát hiện vé pending `expires_at <= now` → gọi
+  `loadMine(true)` ngay (mỗi mã 1 lần qua ref `expiredFired`, không lặp).
+- Dọn comment cũ: GuestPage "E1 vé → Xe của tôi" → "E1 vé → Vé tháng" (2 chỗ);
+  MyVehiclesPage "backend chưa có IPC list" → "đọc server customer:passes".
+
+### Files
+
+- `src/renderer/pages/ProfilePage.tsx` (RV04-02-toast: 1 dòng).
+- `src/renderer/store/auth.tsx` (RV04-03: `forgetThisDevice` + `hasRememberToken`).
+- `src/renderer/pages/LoginPage.tsx` (RV04-03: cảnh báo + nút Quên).
+- `src/renderer/components/TicketQrDialog.tsx` (mới, RV04-07-view).
+- `src/renderer/lib/api.ts` (RV04-07-view: `ticketQr` typed).
+- `src/renderer/lib/mockApi.ts` (seed cancelled + mock `ticketQr`).
+- `src/renderer/pages/MyPassesPage.tsx` (RV04-06 reason + RV04-07-view QR).
+- `src/renderer/pages/MyHistoryPage.tsx` (RV04-07-view QR + RV04-14-UI).
+- `src/renderer/pages/MyVehiclesPage.tsx` (RV04-06 banner + comment).
+- `src/renderer/pages/GuestPage.tsx` (RV04-13-UI + comments).
+- `src/renderer/pages/MyReservationsPage.tsx` (RV04-15 refetch).
+
+### Verification (FE-037)
+
+- `npx tsc --noEmit` (project, cover main/preload/shared) → **pass**.
+- Ad-hoc renderer strict tsc → 12 lỗi **y hệt baseline, đều pre-existing**
+  ngoài dòng FE-037 đụng (mockApi duplicate imports, `cancelPass` 1-arg,
+  `activeZone?.name`, `refreshMe` narrowing, `setAppConfig` fields,
+  `meFull/myProfile` toResult, createPass `dup.end_date`); file mới
+  `TicketQrDialog.tsx` + các dòng FE-037 **0 lỗi**; vite build không typecheck
+  renderer nên không ảnh hưởng (cùng trạng thái FE-032 đã ghi nhận).
+- Không `console.log` (grep pages + store + component mới).
+- `npm run build:renderer` (vite) → **built in 7.08s**, không restart app
+  (chunk >500kB warning có sẵn từ trước).
+- Chưa chạy: click-through Electron (resume sau Quên thiết bị, QR vé với
+  backend BE-029 thật, guest map ẩn biển số, footer Lịch sử, countdown chạm 0)
+  — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-038 — Gửi đúng field QR vé + nhãn active (nối DS-020 NEW-QA-D1/D3)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `./specs/review-customer-desktop.md`
+§QA TRỰC TIẾP. Không đụng main/DB/mobile, không restart app. Rebuild renderer.
+
+### NEW-QA-D1 [High] — nút "QR vé" ở Vé-của-tôi gửi `{pass_code}`
+
+- Nguyên nhân: `MyPassesPage` gửi `p.pass_code` vào prop `ticketCode` →
+  `api.ticketQr` chỉ gửi `{ticket_code: <pass_code>}` → backend rẽ nhánh vé
+  lượt → lookup `parking_sessions.ticket_code = 'MT-…'` miss → "Không tìm
+  thấy vé", không bao giờ tới nhánh `pass_code` (BE-030).
+- Fix: `RendererApi.ticketQr` đổi signature string →
+  `CustomerTicketQrInput` (`{ticket_code?} | {pass_code?}`, import từ
+  `shared/types`), forward nguyên object sang `customer:ticket-qr`.
+- `TicketQrDialog` nhận `{ticketCode?; passCode?}` (đúng 1 cái được set):
+  `passCode` → gửi `{pass_code}`, ngược lại `{ticket_code}`; title/label
+  dùng `displayCode = passCode ?? ticketCode`.
+- `MyPassesPage` → `<TicketQrDialog passCode={qrCode}>`; `MyHistoryPage`
+  giữ `<TicketQrDialog ticketCode={qrCode}>` (nhánh vé lượt BE-029, không đổi).
+- `mockApi.ticketQr` mirror backend: ưu tiên `ticket_code` khi gửi cả hai;
+  thiếu cả hai → "Mã vé là bắt buộc" (y hệt `AppError` backend).
+
+### NEW-QA-D3 [Low] — nhãn `active` mồ côi
+
+- `MyReservationsPage.tsx`: `active` → `"Đã dùng"` (cùng nhóm `completed`)
+  thay vì rơi vào `"Đã hủy"`; `ReservationStatus` type vẫn giữ `active` nên
+  DB cũ chưa migrate-012 không hiện sai. Dead code sau migration, vô hại.
+
+### Files
+
+- `src/renderer/lib/api.ts` (signature + forward `CustomerTicketQrInput`).
+- `src/renderer/lib/mockApi.ts` (`ticketQr` nhận object, 2 nhánh + guard rỗng).
+- `src/renderer/components/TicketQrDialog.tsx` (props 2-kind + input builder).
+- `src/renderer/pages/MyPassesPage.tsx` (`passCode={qrCode}`).
+- `src/renderer/pages/MyReservationsPage.tsx` (nhãn `active` → "Đã dùng").
+- `src/renderer/pages/MyHistoryPage.tsx` (không đổi — đã đúng `{ticket_code}`).
+
+### Verification (FE-038)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Không `console.log` trong `src/renderer` (grep 0 match).
+- `npm run build:renderer` (vite) → **built in 10.61s** (chunk >500kB
+  warning có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron (bấm QR từ Vé của tôi với vé tháng
+  có/không xe đang đỗ + vé người khác → lỗi mine-only; nhãn active trên DB
+  cũ) — chờ designer QA tay (Phase 3).

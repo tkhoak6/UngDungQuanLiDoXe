@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react';
 import { Eye, EyeOff, TriangleAlert } from 'lucide-react';
-import { useAuth, consumeLogoutFlash } from '../store/auth';
+import { useAuth, consumeLogoutFlash, hasRememberToken } from '../store/auth';
 import { Button, Alert } from '../components/ui';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
@@ -38,7 +38,7 @@ function isPhoneTakenError(message: string): boolean {
 }
 
 export function LoginPage(): JSX.Element {
-  const { loginAs, enterAsGuest } = useAuth();
+  const { loginAs, enterAsGuest, forgetThisDevice } = useAuth();
   const [mode, setMode] = useState<Mode>('login');
   const [announce, setAnnounce] = useState('');
 
@@ -56,9 +56,14 @@ export function LoginPage(): JSX.Element {
   // FE-026: flash 1 lần "Đã đăng xuất." sau logout (KHÔNG confirm lúc bấm —
   // quyết định 1 click + toast xác nhận, đăng nhập lại rẻ).
   const [loggedOut, setLoggedOut] = useState(false);
+  // FE-037 RV04-03: máy dùng chung — hiện nút "Quên thiết bị này" khi còn
+  // token remember trên máy + cảnh báo khi tick remember.
+  const [savedDevice, setSavedDevice] = useState(false);
+  const [forgotDone, setForgotDone] = useState(false);
 
   useEffect(() => {
     if (consumeLogoutFlash()) setLoggedOut(true);
+    setSavedDevice(hasRememberToken());
   }, []);
 
   // ---- register state ----
@@ -125,9 +130,11 @@ export function LoginPage(): JSX.Element {
     setLoginBusy(true);
     setLoginServer(null);
     setLoggedOut(false);
+    setForgotDone(false);
     const res = await loginAs(id, password, remember);
     setLoginBusy(false);
     if (!res.ok) setLoginServer(classifyServerError(res.error ?? ''));
+    else if (remember) setSavedDevice(true);
   }
 
   async function handleLoginSubmit(e: FormEvent): Promise<void> {
@@ -333,17 +340,47 @@ export function LoginPage(): JSX.Element {
               </div>
               {/* FE-026: Ghi nhớ đăng nhập — default OFF (máy quầy dùng chung).
                   Tick → `auth:login {remember:true}` + cất token; mở app sau
-                  tự `auth:resume` (xoay token) vào thẳng app. */}
+                  tự `auth:resume` (xoay token) vào thẳng app.
+                  FE-037 RV04-03: cảnh báo máy dùng chung khi tick. */}
               {/* FE-030 A4: nhãn 14px (đồng nhất .field > label), không 12px field-hint. */}
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', margin: '0 0 12px', fontSize: 14 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', margin: '0 0 4px', fontSize: 14 }}>
                 <input
                   type="checkbox"
                   checked={remember}
                   onChange={(e) => setRemember(e.target.checked)}
                   aria-label="Ghi nhớ đăng nhập trên máy này"
+                  aria-describedby={remember ? 'remember-shared-warn' : undefined}
                 />
                 Ghi nhớ đăng nhập trên máy này
               </label>
+              {remember && (
+                <span id="remember-shared-warn" className="field-hint" role="note" style={{ display: 'block', margin: '0 0 8px', color: 'var(--color-warning-text, #8a5a00)' }}>
+                  Máy dùng chung/quầy: đừng tick — người mở app sau sẽ vào thẳng tài khoản của bạn.
+                </span>
+              )}
+              {savedDevice && (
+                <div style={{ margin: '0 0 12px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      void forgetThisDevice().then(() => {
+                        setSavedDevice(false);
+                        setRemember(false);
+                        setForgotDone(true);
+                      });
+                    }}
+                    aria-label="Quên thiết bị này — xóa phiên ghi nhớ trên máy này"
+                  >
+                    Quên thiết bị này
+                  </button>
+                  {forgotDone && (
+                    <span className="field-hint" role="status" style={{ display: 'block', marginTop: 4 }}>
+                      Đã quên thiết bị này — lần sau phải đăng nhập lại.
+                    </span>
+                  )}
+                </div>
+              )}
               <Button type="submit" block disabled={loginBusy} aria-busy={loginBusy}>
                 {loginBusy ? 'Đang đăng nhập…' : 'Đăng nhập'}
               </Button>

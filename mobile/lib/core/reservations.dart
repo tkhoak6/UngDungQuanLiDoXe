@@ -48,3 +48,22 @@ int? minutesToExpiry(String expiresAt, DateTime now) {
   if (t == null) return null;
   return t.difference(now).inMinutes;
 }
+
+/// RV5-10: phút còn lại tới giờ BẮT ĐẦU giữ chỗ (`date` + `startTime`
+/// 'HH:mm'). Countdown card đếm tới mốc này (không phải `expires_at` =
+/// giờ kết thúc + 20p). Âm = đã tới/quá giờ → ra quầy check-in.
+int? minutesToStart({
+  required String date,
+  required String startTime,
+  required DateTime now,
+}) {
+  try {
+    final d = date.split('-').map(int.parse).toList();
+    final t = startTime.split(':').map(int.parse).toList();
+    if (d.length != 3 || t.length < 2) return null;
+    final start = DateTime(d[0], d[1], d[2], t[0], t[1]);
+    return start.difference(now).inMinutes;
+  } catch (_) {
+    return null;
+  }
+}

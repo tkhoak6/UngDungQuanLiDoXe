@@ -37,6 +37,8 @@ export function MyVehiclesPage({ phone, onGoMap, highlightPassCode = null }: MyV
   // FE-014 (customer P3): zones cho dialog mua vé + vé pending ("Chờ xác nhận").
   const [zones, setZones] = useState<ParkingZone[]>([]);
   const [pending, setPending] = useState<MonthlyPass[]>([]);
+  // FE-037 RV04-06: vé cancelled (kèm cancel_reason) để banner "bị từ chối".
+  const [rejected, setRejected] = useState<MonthlyPass[]>([]);
   const [buyTarget, setBuyTarget] = useState<CustomerVehicle | null>(null);
   const [cancelTarget, setCancelTarget] = useState<MonthlyPass | null>(null);
   const [cancelBusy, setCancelBusy] = useState(false);
@@ -56,11 +58,13 @@ export function MyVehiclesPage({ phone, onGoMap, highlightPassCode = null }: MyV
   const load = useCallback(async (): Promise<void> => {
     setStatus('loading');
     setForbidden(false);
-    const [vRes, sRes, zRes, pRes] = await Promise.all([
+    const [vRes, sRes, zRes, pRes, allRes] = await Promise.all([
       callApi((a) => a.customerVehicles(), () => mockApi.customerVehicles()),
       callApi((a) => a.customerSessions({ limit: 100 }), () => mockApi.customerSessions({ limit: 100 })),
       callApi((a) => a.listZones(), () => mockApi.listZones()),
       callApi((a) => a.myPendingPasses(), () => mockApi.myPendingPasses()),
+      // FE-037 RV04-06: vé cancelled để banner "bị từ chối" (best-effort).
+      callApi((a) => a.myPasses(), () => mockApi.myPasses()),
     ]);
     if (!vRes.ok) {
       if (/quyền|forbidden|đăng nhập|liên kết/i.test(vRes.error ?? '')) setForbidden(true);
@@ -79,9 +83,11 @@ export function MyVehiclesPage({ phone, onGoMap, highlightPassCode = null }: MyV
     }
     setLatestZone(zones);
     if (zRes.ok) setZones((zRes.data ?? []).filter((z) => z.is_active === 1));
-    // Vé pending: backend chưa có IPC list (đọc store local) nên lỗi ở đây
-    // không chặn màn hình — chỉ ẩn badge, vẫn cho đăng ký mới.
+    // Vé pending: đọc server `customer:passes` (BE-010) — lỗi ở đây không
+    // chặn màn hình, chỉ ẩn badge, vẫn cho đăng ký mới.
     if (pRes.ok) setPending(pRes.data ?? []);
+    // FE-037 RV04-06: vé cancelled kèm lý do (backend persist cancel_reason).
+    if (allRes.ok) setRejected((allRes.data ?? []).filter((p) => p.status === 'cancelled' && p.cancel_reason));
     setStatus('ready');
   }, []);
 
@@ -203,6 +209,19 @@ export function MyVehiclesPage({ phone, onGoMap, highlightPassCode = null }: MyV
     <div>
       {/* FE-025 (spec §5.2): banner fallback khi toast bị chặn/tắt (E1 vé sắp hết). */}
       <NotifyFallbackBanner surface="passes" />
+      {/* FE-037 RV04-06: vé bị staff từ chối — banner kèm lý do + tooltip. */}
+      {rejected.length > 0 && (
+        <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {rejected.map((p) => (
+            <Alert key={p.pass_code} tone="danger">
+              <span title={p.cancel_reason ?? ''}>
+                Vé <strong className="mono">{p.pass_code}</strong> đã bị từ chối
+                {p.cancel_reason ? ` — lý do: ${p.cancel_reason}` : '.'}
+              </span>
+            </Alert>
+          ))}
+        </div>
+      )}
       {/* FE-014: vé đang chờ xác nhận — banner info + nút Hủy đăng ký. */}
       {pending.length > 0 && (
         <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>

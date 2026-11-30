@@ -59,6 +59,11 @@ class _ReservationsScreenState extends ConsumerState<ReservationsScreen> {
   bool _saving = false;
   String? _formErr;
   int _pendingCount = 0;
+  // RV5-07: toast fallback khu hết chỗ 1 lần cho mỗi zoneId được yêu cầu.
+  bool _zoneFallbackDone = false;
+  // RV5-10: mã pending đã biết — mã vừa rớt khỏi pending (sweep hết hạn)
+  // thì hủy alarm E2 (sweep repo không chạm scheduler được).
+  final Set<String> _knownPending = {};
   // MO-013: giữ Future qua rebuild — ô biển số nằm trong FutureBuilder, tạo
   // future mới mỗi build + setState khi gõ = mất focus sau 1 ký tự.
   final _reservationsRet = RetainedFuture<List<ReservationRow>>();
@@ -87,6 +92,16 @@ class _ReservationsScreenState extends ConsumerState<ReservationsScreen> {
       setState(() => _now = DateTime.now());
       if (polls % 2 == 0) _refreshLists();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant ReservationsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Deep-link zone mới → cho fallback/toast lại từ đầu.
+    if (oldWidget.zoneId != widget.zoneId) {
+      _zoneId = widget.zoneId;
+      _zoneFallbackDone = false;
+    }
   }
 
   @override
@@ -378,6 +393,24 @@ class _ReservationsScreenState extends ConsumerState<ReservationsScreen> {
           _pendingCount =
               rows.where((r) => r.status == 'pending').length;
           final quotaReached = _pendingCount >= 2;
+          // RV5-10: mã vừa rớt khỏi pending (sweep hết hạn) → hủy alarm E2
+          // (sweep ở repo không chạm scheduler được — so diff ở UI).
+          final pendingCodes = <String>{
+            for (final r in rows)
+              if (r.status == 'pending') r.code,
+          };
+          final gone = _knownPending.difference(pendingCodes);
+          _knownPending
+            ..clear()
+            ..addAll(pendingCodes);
+          if (gone.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              for (final c in gone) {
+                unawaited(NotificationScheduler.cancelReservation(c)
+                    .catchError((Object _) {}));
+              }
+            });
+          }
           // MO-015 E2 deep-link: mở sheet mã / confirm hủy 1 lần.
           if (!_focusHandled &&
               _focusedCode != null &&
@@ -431,13 +464,36 @@ class _ReservationsScreenState extends ConsumerState<ReservationsScreen> {
                               _zonesRet.value ??
                               <ZoneAvailability>[];
                           _zones = zones;
-                          if (_zoneId == null && zones.isNotEmpty) {
-                            final withFree = zones.where(
-                                (z) => z.freeSpots > 0);
-                            _zoneId = (withFree.isEmpty
-                                    ? zones.first
-                                    : withFree.first)
-                                .zoneId;
+                          // RV5-07: deep-link zone vừa hết chỗ → fallback khu
+                          // còn chỗ đầu tiên + toast (trước đây dropdown giữ
+                          // value vô hiệu → đỏ/trống, debug còn assert).
+                          final withFree = zones
+                              .where((z) => z.freeSpots > 0)
+                              .toList();
+                          final requestedOk = _zoneId != null &&
+                              withFree.any((z) => z.zoneId == _zoneId);
+                          if (!requestedOk && zones.isNotEmpty) {
+                            final prevReq = _zoneId;
+                            _zoneId = withFree.isEmpty
+                                ? null
+                                : withFree.first.zoneId;
+                            if (prevReq != null &&
+                                prevReq != _zoneId &&
+                                !_zoneFallbackDone) {
+                              _zoneFallbackDone = true;
+                              final allFull = withFree.isEmpty;
+                              WidgetsBinding.instance
+                                  .addPostFrameCallback((_) {
+                                if (!mounted) return;
+                                ScaffoldMessenger.of(context)
+                                    .showSnackBar(
+                                  SnackBar(
+                                      content: Text(allFull
+                                          ? 'Các khu đều đã hết chỗ giữ — quay lại sau.'
+                                          : 'Khu vừa hết chỗ — đã chuyển sang khu còn chỗ.')),
+                                );
+                              });
+                            }
                           }
                           return DropdownButtonFormField<int>(
                             key: ValueKey(_zoneId),
@@ -720,9 +776,13 @@ class _ReservationCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isPending = row.status == 'pending';
-    final mins =
-        isPending ? minutesToExpiry(row.expiresAt, now) : null;
-    final soon = mins != null && mins <= 15;
+    // RV5-10: countdown đếm tới giờ BẮT ĐẦU (không phải expires_at =
+    // giờ kết thúc + 20p — card cũ luôn ghi thừa ~80p).
+    final startIn = isPending
+        ? minutesToStart(
+            date: row.date, startTime: row.startTime, now: now)
+        : null;
+    final soon = startIn != null && startIn <= 15;
     final expHint = row.expiresAt.length >= 16
         ? row.expiresAt.substring(11, 16)
         : row.expiresAt;
@@ -745,7 +805,7 @@ class _ReservationCard extends StatelessWidget {
                     child: PlateText(row.code, size: 14)),
                 if (isPending)
                   soon
-                      ? AppBadge.warning('Sắp hết')
+                      ? AppBadge.warning('Sắp tới giờ')
                       : AppBadge.success('Giữ chỗ')
                 else
                   _statusBadge(row.status),
@@ -758,12 +818,16 @@ class _ReservationCard extends StatelessWidget {
               '${row.licensePlate.isNotEmpty ? ' · ${row.licensePlate}' : ''}',
               style: AppText.body,
             ),
-            if (isPending && mins != null) ...[
+            if (isPending && startIn != null) ...[
               const SizedBox(height: AppGaps.s4),
               Text(
-                mins > 0
-                    ? 'Hết hạn sau ${mins}p · Hết hạn lúc $expHint'
-                    : 'Đã quá giờ hẹn — hệ thống sẽ tự hủy',
+                startIn > 0
+                    ? 'Bắt đầu sau $startIn p · Bắt đầu lúc ${row.startTime}'
+                    : 'Đã tới giờ — ra quầy check-in',
+                style: AppText.helper,
+              ),
+              Text(
+                'Tự hủy lúc $expHint nếu chưa check-in',
                 style: AppText.helper,
               ),
             ],

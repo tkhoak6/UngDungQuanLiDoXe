@@ -76,15 +76,19 @@ class E2Copy {
   final String actionCancel;
 }
 
+/// RV5-13: hạn tới = giờ kết thúc + 20p ([deadlineHm], khớp `expires_at`
+/// sweep thật) — KHÔNG phải giờ bắt đầu. Copy cũ ghi "Tới trước start"
+/// khiến khách tới đúng giờ vẫn mất chỗ mà không hiểu vì sao.
 E2Copy e2Copy({
   required String code,
   required String zoneCode,
   required String startHm,
+  required String deadlineHm,
 }) {
   return E2Copy(
     title: 'Sắp tới giờ giữ chỗ',
     body: 'Mã $code tại khu $zoneCode từ $startHm. '
-        'Tới trước $startHm nếu không chỗ sẽ tự hủy.',
+        'Tới trước $deadlineHm nếu không chỗ sẽ tự hủy.',
     actionView: 'Xem mã',
     actionCancel: 'Hủy giữ chỗ',
   );
@@ -160,7 +164,7 @@ class PermissionDeniedCopy {
       'Vé $passCode hết hạn $endDateYmd — thông báo đang tắt.';
 
   static const String fallbackReservation =
-      'Thông báo tắt — hãy tự canh giờ tới trước 20 phút.';
+      'Thông báo tắt — tới quầy trước 20 phút sau giờ bắt đầu giữ chỗ.';
 
   static const String fallbackAttendance = 'Thông báo tắt — nhớ chốt ca.';
 }

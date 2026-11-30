@@ -159,7 +159,7 @@ class _VehiclesScreenState extends ConsumerState<VehiclesScreen> {
               EmptyView(
                 title: 'Bạn chưa có xe nào',
                 hint:
-                    'Xe do quầy nhập với đúng SĐT ${me.phone} sẽ tự hiện ở đây.',
+                    'Quầy cần nhập đúng SĐT ${me.phone} lúc check-in thì vé mới hiện ở đây (cùng máy). Đồng bộ khác máy là P2.',
                 actionLabel: 'Xem Sơ đồ',
                 onAction: () => context.go('/c/map'),
               )
