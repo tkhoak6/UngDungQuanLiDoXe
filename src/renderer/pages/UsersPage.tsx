@@ -6,12 +6,14 @@ import { mockApi } from '../lib/mockApi';
 import { formatDateShort, isValidVNPhone, todayLocal } from '../lib/format';
 import { PERM_KEYS, PERM_META, PRESET_CASHIER, PRESET_FULL, PRESET_VIEWER, parsePermRaw } from '../lib/perms';
 import { useAuth } from '../store/auth';
-import type { StaffPermissions, UserDTO } from '../types';
+import type { StaffPermissions, StaffPermissionsInput, UserDTO } from '../types';
 import { StaffDrawer } from './StaffDrawer';
 
 type Status = 'loading' | 'error' | 'ready';
 type SortKey = 'username' | 'created_at';
 type SortDir = 'asc' | 'desc';
+
+let toastSeq = 100;
 
 interface CreateForm {
   username: string;
@@ -30,13 +32,15 @@ interface EditForm {
   full_name: string;
   newPw: string;
   confirm: string;
+  // FE-032 H1: backend bắt `current_password` khi tự đổi pass chính mình.
+  currentPw: string;
   phone: string;
   address: string;
   start_date: string;
   notes: string;
 }
 
-const EMPTY_EDIT: EditForm = { username: '', full_name: '', newPw: '', confirm: '', phone: '', address: '', start_date: '', notes: '' };
+const EMPTY_EDIT: EditForm = { username: '', full_name: '', newPw: '', confirm: '', currentPw: '', phone: '', address: '', start_date: '', notes: '' };
 
 function usernameIssue(raw: string): string | null {
   const v = raw.trim();
@@ -82,6 +86,8 @@ export function UsersPage(): JSX.Element {
   const [editForm, setEditForm] = useState<EditForm>(EMPTY_EDIT);
   const [editDup, setEditDup] = useState<string | null>(null);
   const [editPhoneDup, setEditPhoneDup] = useState<string | null>(null);
+  // FE-032 H1: lỗi inline cho ô Mật khẩu hiện tại (tự sửa chính mình).
+  const [editCurrentErr, setEditCurrentErr] = useState<string | null>(null);
   const [editSaving, setEditSaving] = useState(false);
   const [editTouched, setEditTouched] = useState(false); // FE-010: show required-error only after blur/submit attempt
   const [showEditPw, setShowEditPw] = useState(false);
@@ -275,6 +281,7 @@ export function UsersPage(): JSX.Element {
       full_name: u.full_name,
       newPw: '',
       confirm: '',
+      currentPw: '',
       phone: u.phone ?? '',
       address: u.address ?? '',
       start_date: u.start_date ?? '',
@@ -287,6 +294,7 @@ export function UsersPage(): JSX.Element {
     setPermError(null);
     setEditDup(null);
     setEditPhoneDup(null);
+    setEditCurrentErr(null);
     setEditTouched(false);
     setShowEditPw(false);
   }
@@ -310,13 +318,17 @@ export function UsersPage(): JSX.Element {
 
   // Only send fields that actually changed (BE-005 requires ≥1 field).
   // FE-020 S4: `permissions` — null = reset về Mặc định full (DB NULL).
-  const editPatch: { username?: string; full_name?: string; new_password?: string; phone?: string | null; address?: string | null; start_date?: string | null; notes?: string | null; permissions?: StaffPermissions | null } = {};
+  // FE-032 H1: tự sửa + nhập pass mới → gửi kèm `current_password` (backend bắt
+  // buộc, thiếu là ValidationError — đúng bế tắc RV-002 H1).
+  const editPatch: { username?: string; full_name?: string; new_password?: string; current_password?: string; phone?: string | null; address?: string | null; start_date?: string | null; notes?: string | null; permissions?: StaffPermissionsInput | null } = {};
   // FE-020 S4: so sánh object (JSON) vì null ≡ full nhưng raw khác nhau.
   const permsDirty = JSON.stringify(editPerms) !== JSON.stringify(editPermsOrig);
+  const editIsSelf = editing !== null && editing.id === userId;
   if (editing) {
     if (editForm.username.trim() !== editing.username) editPatch.username = editForm.username.trim();
     if (editForm.full_name.trim() !== editing.full_name) editPatch.full_name = editForm.full_name.trim();
     if (editForm.newPw.length > 0) editPatch.new_password = editForm.newPw;
+    if (editIsSelf && editForm.newPw.length > 0 && editForm.currentPw.length > 0) editPatch.current_password = editForm.currentPw;
     const phoneNext = editPhoneTrim === '' ? null : editPhoneTrim;
     if (phoneNext !== (editing.phone ?? null)) editPatch.phone = phoneNext;
     const addrNext = editAddrTrim === '' ? null : editAddrTrim;
@@ -331,6 +343,8 @@ export function UsersPage(): JSX.Element {
     }
   }
   const editDirty = Object.keys(editPatch).length > 0;
+  // FE-032 H1: tự sửa + nhập pass mới → bắt nhập mật khẩu hiện tại.
+  const editNeedCurrent = editIsSelf && editForm.newPw.length > 0;
   const canEditSave =
     editing !== null &&
     !editSaving &&
@@ -342,6 +356,7 @@ export function UsersPage(): JSX.Element {
     !editPwShort &&
     !editConfirmMismatch &&
     !editPwIncomplete &&
+    (!editNeedCurrent || editForm.currentPw.length > 0) &&
     editPhoneIssue === null &&
     !editAddrLong &&
     !editStartFuture &&
@@ -379,6 +394,8 @@ export function UsersPage(): JSX.Element {
       }
       // Field-level errors từ backend (ValidationError) → inline nếu map được.
       if (res.fields?.phone) { setEditPhoneDup(res.fields.phone); return; }
+      // FE-032 H1: sai mật khẩu hiện tại (tự sửa) → inline dưới ô tương ứng.
+      if (res.fields?.current_password) { setEditCurrentErr(res.fields.current_password); return; }
       // FE-020 S4: lỗi whitelist quyền → inline dưới section Quyền hạn.
       if (res.fields?.permissions) { setPermError(res.fields.permissions); return; }
       pushToast('danger', msg);
@@ -389,6 +406,7 @@ export function UsersPage(): JSX.Element {
     setEditing(null);
     setEditForm(EMPTY_EDIT); // clear password from memory — never shown again
     setEditDup(null);
+    setEditCurrentErr(null);
     setPermError(null);
     if (wasSelf) {
       // Sidebar shows full_name; username change takes effect at next login.
@@ -876,6 +894,27 @@ export function UsersPage(): JSX.Element {
           <div className="field">
             <span id="edit-pw-heading" style={{ fontSize: 14, fontWeight: 500, display: 'block', marginBottom: 8 }}>Đặt lại mật khẩu</span>
             <span className="field-hint" style={{ display: 'block', marginBottom: 8 }}>Bỏ trống nếu không đổi — không thể xem lại mật khẩu cũ.</span>
+            {/* FE-032 H1: tự sửa chính mình → bắt nhập mật khẩu hiện tại
+                (backend verify, sai báo inline — hết bế tắc RV-002 H1). */}
+            {editing.id === userId && (
+              <div style={{ marginBottom: 8 }}>
+                <label htmlFor="edit-user-current">Mật khẩu hiện tại *</label>
+                <input
+                  id="edit-user-current"
+                  className="input"
+                  type={showEditPw ? 'text' : 'password'}
+                  value={editForm.currentPw}
+                  autoComplete="current-password"
+                  placeholder="Bắt buộc khi đổi mật khẩu của chính bạn"
+                  aria-invalid={editCurrentErr !== null}
+                  aria-describedby={editCurrentErr ? 'edit-current-desc' : 'edit-current-hint'}
+                  onChange={(e) => { setEditForm((f) => ({ ...f, currentPw: e.target.value })); setEditCurrentErr(null); }}
+                />
+                {editCurrentErr
+                  ? <span id="edit-current-desc" className="field-error">{editCurrentErr}</span>
+                  : <span id="edit-current-hint" className="field-hint">Xác thực bạn chính là chủ tài khoản.</span>}
+              </div>
+            )}
             <label htmlFor="edit-user-pw">Mật khẩu mới</label>
             <div style={{ display: 'flex', gap: 8 }}>
               <input

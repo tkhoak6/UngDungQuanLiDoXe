@@ -974,3 +974,70 @@ DB packaged app nằm ở `<userData>/parking.db`.
   `discount_reason` đúng. **pass 5/5**.
 - **Status: partially_verified** (logic + types + unit + IPC-level đều chạy thật;
   chỉ chưa test GUI click-through end-to-end).
+
+## BE-026 — Review admin RV-002 phía main (C1, H2, H3, H4, H6, L2)
+
+- QUYẾT ĐỊNH LƯU TRỮ C1: **cột DB `users.must_change_password`** (NOT NULL
+  DEFAULT 0, CHECK 0/1 — không phải file cạnh DB): per-user, survive reinstall
+  config, đi cùng backup/restore `.db`, query được bằng SQL. File cạnh DB đã
+  loại (lệch user, mất khi restore DB).
+- DB (`specs/schema.sql` v010 + `specs/migration-010-must-change-password.sql`
+  mới): `users` + cột `must_change_password`; STEP 2 backfill placeholder → 1.
+  `src/main/db.ts` → `runMigration010()` sau 009 (detect cột → skip, không
+  backup; strip block + bỏ qua `duplicate column` khi chạy dở — idempotent 2
+  lớp, `.bak-010`, `foreign_key_check`). `seedBcryptPlaceholders` bật cờ 1 cho
+  mọi tài khoản seed (pass mặc định công khai `Admin@123`/`Staff@123`).
+- `src/shared/types.ts`: `UserDTO.must_change_password: 0|1` (login/me/resume/
+  list/update đều trả — renderer ép màn đổi khi = 1); `ParkingSettings.
+  last_backup_at: string|null` (ISO, null = chưa sao lưu) + `AppConfigSetInput`
+  nhận `last_backup_at`.
+- `src/main/auth.ts`: `UserRow`/`USER_COLUMNS`/`findUserByUsername`/`toUserDTO`
+  mang cờ (DB cũ thiếu cột → NULL → coi như 0). Mirror PB giữ cờ local
+  (update không đụng; insert mới default 0 — login PB là pass thật, không ép).
+- C1 gate (`src/main/ipc-handlers.ts` `register()`): `mustChangeFresh()` đọc
+  FRESH từ DB (admin reset là ép ngay) + whitelist `auth:login/resume/logout/
+  me` + `users:update`; còn lại → fail `'Vui lòng đổi mật khẩu mặc định
+  trước.'`. `users:update` ép tiếp: đang cờ → chỉ cho TỰ đổi pass
+  (`isSelf + new_password`), field khác vẫn chặn. Tự đổi xong → SET 0;
+  admin reset cho NGƯỜI KHÁC → SET 1. `users:create` → INSERT cờ 1.
+- H2: `users:list` guard `'staff'` → `'admin'` (+ `requireRole('admin')`;
+  nhánh strip-notes staff giữ làm phòng thủ). Ma trận §11 giữ nguyên.
+- H3: `users:toggle-active` (admin) chặn (1) `input.id === me.id` → `"Không
+  thể khóa tài khoản của chính mình — nhờ admin khác thực hiện."`; (2) target
+  là admin active duy nhất còn lại (COUNT trừ target = 0) → `"Không thể khóa
+  admin cuối cùng còn hoạt động — tạo admin khác trước."` (bắt cả case session
+  stale bị khóa bởi admin khác). Validate `is_active` 0/1.
+- H4 CONTRACT CHUNG (main đã đúng, chỉ chốt chữ): `restore:from-file` có
+  `source_path` hợp lệ → dùng thẳng, KHÔNG mở dialog; vắng → `showOpenDialog`
+  như cũ + validate như hiện tại. Frontend gửi path renderer đã chọn.
+- H6 CONTRACT CHUNG: `recordLastBackup()` (mới, `app-config.ts`, không throw)
+  ghi ISO vào `app-config.json`; `backup:now` gọi sau copy tay thành công;
+  auto-job 03:00 (`backup-restore.ts`) gọi sau copy (giữ 7 bản như cũ).
+  `withDefaults`/`validateParkingPatch` validate ISO (hỏng → null/lỗi
+  field-level). Renderer đọc qua `app-config:get` (frontend đấu dây, bỏ
+  localStorage).
+- L2: `escapeLike()` (`\`→`\\`, `%`→`\%`, `_`→`\_`) + `ESCAPE '\\'` cho search
+  `reports:transactions` (ticket/pass/biển số). Tìm `%` chỉ ra row chứa `%`.
+- KHÔNG migration ngoài 010, KHÔNG đụng renderer/mobile, KHÔNG restart app,
+  envelope `ok/fail` giữ nguyên.
+
+### Verification (BE-026)
+
+- `npx tsc --noEmit` → **pass** (đã chạy; `npm run build` cũng pass khi smoke).
+- Logic 16/16 **pass** (script ngoài repo, Electron-as-Node): schema mới có
+  cột + seed default 0; migration-010 trên DB cũ → cột + backfill placeholder
+  = 1 + rerun `duplicate column` (runner skip); `LIKE…ESCAPE` tìm `%`/`_` đúng
+  literal (unescaped cũ trả cả bảng — demo bug); đếm last-admin; chuyển cờ
+  self→0/admin-reset→1; bcrypt roundtrip; ISO validate.
+- DB-level 9/9 **pass** (DB file tạm): fresh bootstrap seed admin/staff cờ 1;
+  `recordLastBackup` ghi ISO + persist file; DB cũ (schema thiếu cột) → migrate
+  + `.bak-010` + reopen idempotent.
+- IPC-level 21/21 **pass** (handlers thật đã capture, stub electron, DB tạm):
+  staff `users:list` → chặn Admin-only; flagged admin cũng bị chặn mọi kênh;
+  unflag → admin list ok + rows có cờ; H3 self/last-admin (stale) chặn + disable
+  thường/re-enable ok; C1 flagged chặn `zones:list` + `users:update` đổi tên
+  nhưng cho `auth:me` và tự đổi pass (`Staff@123`→mới) → hết chặn; backup tay
+  → `last_backup_at` ISO trong file; search `%` → total 0; restore có path →
+  `needRestart` + mọi IPC sau đó yêu cầu restart.
+- **Status: verified** (logic + types + DB + IPC runtime đều chạy thật; chỉ
+  chưa test GUI click-through end-to-end).

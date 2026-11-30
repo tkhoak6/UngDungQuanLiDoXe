@@ -83,6 +83,16 @@ const MIGRATION_008_BACKUP_SUFFIX = '.bak-008';
 const MIGRATION_009_FILE = 'migration-009-discount-reason.sql';
 const MIGRATION_009_BACKUP_SUFFIX = '.bak-009';
 
+const MIGRATION_010_FILE = 'migration-010-must-change-password.sql';
+const MIGRATION_010_BACKUP_SUFFIX = '.bak-010';
+
+function needsMigration010(db: AppDb): boolean {
+  // DB mới (bootstrap schema.sql đã gộp v010) có sẵn cột → skip.
+  // DB cũ thiếu cột → migrate (1 ALTER + backfill placeholder).
+  const cols = db.prepare(`SELECT name FROM pragma_table_info('users')`).all() as Array<{ name: string }>;
+  return !cols.some((c) => c.name === 'must_change_password');
+}
+
 function needsMigration009(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v009) có sẵn cột → skip.
   // DB cũ thiếu cột → migrate (1 câu ALTER, không cần strip như 002/005/007).
@@ -390,10 +400,62 @@ function seedBcryptPlaceholders(db: AppDb): void {
     .all() as Array<{ id: number; username: string }>;
   const defaults: Record<string, string> = { admin: 'Admin@123', staff01: 'Staff@123' };
   const update = db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`);
+  // v010 C1 (BE-026): tài khoản seed dùng mật khẩu mặc định công khai →
+  // ép đổi ở lần đăng nhập đầu (must_change_password = 1).
+  const flag = db.prepare(`UPDATE users SET must_change_password = 1 WHERE id = ?`);
   for (const u of placeholders) {
     const plain = defaults[u.username] ?? 'ChangeMe@123';
     update.run(bcrypt.hashSync(plain, 10), u.id);
+    try {
+      flag.run(u.id);
+    } catch {
+      // DB rất cũ chưa migrate 010 (đường bootstrap lạ) — openDatabase sẽ
+      // migrate ở lần mở sau; không chặn seed lần này.
+    }
   }
+}
+
+/**
+ * Migration 010 — cờ bắt buộc đổi mật khẩu mặc định (RV-002 C1 / BE-026).
+ * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v010).
+ * Idempotent 2 lớp: runner detect cột must_change_password thì skip (chính);
+ * exec bọc try/catch bỏ qua `duplicate column name` khi cột đã tồn tại
+ * (phụ — SQLite không có ADD COLUMN IF NOT EXISTS).
+ * Backup file-level `.bak-010` trước khi chạy. Sau exec: foreign_key_check.
+ */
+function runMigration010(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration010(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_010_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_010_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_010_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  const cols = new Set(
+    (db.prepare(`SELECT name FROM pragma_table_info('users')`).all() as Array<{ name: string }>).map((r) => r.name),
+  );
+  const strip = (s: string, b: string, e: string): string => {
+    const B = '\n-- <' + b + '>';
+    const E = '\n-- <' + e + '>';
+    const i = s.indexOf(B);
+    const j = s.indexOf(E);
+    return i < 0 || j < 0 ? s : s.slice(0, i) + s.slice(j + E.length);
+  };
+  let run = sql;
+  if (cols.has('must_change_password')) run = strip(run, 'STEP1-MUST-CHANGE-BEGIN', 'STEP1-MUST-CHANGE-END');
+  try {
+    db.exec(run);
+  } catch (e) {
+    if (e instanceof Error && /duplicate column name/i.test(e.message)) return;
+    throw e;
+  }
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 010');
 }
 
 export function openDatabase(dbFilePath: string): AppDb {
@@ -422,6 +484,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration007(db, dbFilePath);
     runMigration008(db, dbFilePath);
     runMigration009(db, dbFilePath);
+    runMigration010(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list

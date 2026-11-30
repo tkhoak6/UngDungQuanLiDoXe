@@ -38,6 +38,10 @@
 --       `discount_reason` TEXT (lý do giảm giá lúc check-out, FE-030 C4/BE-025;
 --       NULL = không giảm; giảm >0 bắt buộc non-empty ≤200 ký tự ở app;
 --       DB giữ TEXT thuần như `address`/`notes`, không CHECK).
+--     - v010 (migration-010-must-change-password): users + 1 cột NOT NULL
+--       DEFAULT 0 `must_change_password` INTEGER CHECK 0/1 (RV-002 C1/BE-026:
+--       seed/admin reset → 1, tự đổi pass → 0; khi = 1 mọi IPC trừ đổi pass
+--       đều bị chặn ở tầng register).
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -69,6 +73,8 @@ ON CONFLICT DO NOTHING;
 --    v007: + permissions TEXT NULL (JSON 5 flags S4: checkin/pass_sale/
 --      report_self/profile_self/reservation 0|1; NULL = full staff cũ;
 --      parse + whitelist + normalize ở app, DB giữ TEXT thuần).
+--    v010: + must_change_password INTEGER NOT NULL DEFAULT 0 CHECK 0/1
+--      (RV-002 C1/BE-026: seed/admin reset → 1, tự đổi pass → 0).
 --    Quy ước customer: username = SĐT (login-by-username hiện có, không sửa login),
 --    full_name = họ tên, role_id -> roles('customer').
 -- ----------------------------------------------------------------------------
@@ -82,6 +88,8 @@ CREATE TABLE IF NOT EXISTS users (
   start_date    TEXT, -- v005 S1: ngày vào làm 'YYYY-MM-DD', optional, <= today ở app
   notes         TEXT, -- v005 S1: ghi chú nội bộ, optional, max 500 ở app, admin-only
   permissions   TEXT, -- v007 S4: JSON 5 flags per-user, NULL = full staff cũ
+  must_change_password INTEGER NOT NULL DEFAULT 0 -- v010 C1: 1 = phải đổi pass mặc định
+                      CHECK (must_change_password IN (0, 1)),
   role_id       INTEGER NOT NULL REFERENCES roles(id) ON DELETE RESTRICT ON UPDATE CASCADE,
   is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),

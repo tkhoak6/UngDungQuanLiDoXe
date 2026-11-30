@@ -1,7 +1,7 @@
 import { useEffect, useState, type JSX } from 'react';
 import { AuthProvider, useAuth } from './store/auth';
 import { AppShell, type PageKey } from './layout/AppShell';
-import { LoginPage } from './pages/LoginPage';import { DashboardPage } from './pages/DashboardPage';
+import { LoginPage } from './pages/LoginPage';import { MustChangeDialog } from './pages/MustChangeDialog';import { DashboardPage } from './pages/DashboardPage';
 import { ZonesPage } from './pages/ZonesPage';
 import { SessionsPage } from './pages/SessionsPage';
 import { PassesPage } from './pages/PassesPage';
@@ -34,7 +34,7 @@ const PAGE_PERM: Record<PageKey, StaffPermissionKey | null> = {
 };
 
 function Root(): JSX.Element {
-  const { role, perms, ready } = useAuth();
+  const { role, perms, ready, mustChange } = useAuth();
   const [page, setPage] = useState<PageKey>('dashboard');
   const [denied, setDenied] = useState(false);
   const [deniedPerm, setDeniedPerm] = useState<StaffPermissionKey | null>(null);
@@ -128,6 +128,10 @@ function Root(): JSX.Element {
   }
 
   if (role === null) return <LoginPage />;
+
+  // FE-032 C1: pass còn là seed mặc định → chặn toàn bộ app bằng dialog đổi
+  // pass full-screen (không Esc, không đóng) tới khi đổi xong.
+  if (mustChange) return <MustChangeDialog />;
 
   // Staff lands on Check-in/out; guest + logged-in customer get the
   // chromeless map (spec auth-flow.md §6: customer has no shell, header

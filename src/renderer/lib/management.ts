@@ -88,6 +88,35 @@ export function summarizeAgg(rows: DayAgg[]): { revenue: number; entries: number
   return { revenue, entries, avg: entries === 0 ? 0 : revenue / entries, casual, monthly };
 }
 
+// FE-032 M2 (RV-002): gom aggregate theo granularity trước khi vẽ chart/bảng
+// (trước đây seg Tuần/Tháng/Năm là placebo — chart luôn vẽ theo ngày).
+// Tuần = thứ Hai đầu tuần (YYYY-MM-DD), Tháng/Năm = ngày đầu kỳ.
+export function bucketLabel(day: string, g: Granularity): string {
+  if (g === 'month') return `${day.slice(0, 7)}-01`;
+  if (g === 'year') return `${day.slice(0, 4)}-01-01`;
+  if (g === 'week') {
+    const dow = (new Date(`${day}T00:00:00`).getDay() + 6) % 7; // Mon=0
+    return shiftDate(day, -dow);
+  }
+  return day;
+}
+
+export function bucketAggregate(rows: DayAgg[], g: Granularity): DayAgg[] {
+  if (g === 'day') return rows;
+  const byKey = new Map<string, DayAgg>();
+  for (const r of rows) {
+    const key = bucketLabel(r.day, g);
+    const cur = byKey.get(key) ?? { day: key, entries: 0, exits: 0, casual: 0, monthly: 0, total: 0 };
+    cur.entries += r.entries;
+    cur.exits += r.exits;
+    cur.casual += r.casual;
+    cur.monthly += r.monthly;
+    byKey.set(key, cur);
+  }
+  for (const cur of byKey.values()) cur.total = cur.casual + cur.monthly;
+  return [...byKey.values()].sort((a, b) => (a.day < b.day ? -1 : 1));
+}
+
 // ---- settings cache (M2.2: localStorage 'parking.settings.v1', offline fallback) ----
 
 export const SETTINGS_KEY = 'parking.settings.v1';

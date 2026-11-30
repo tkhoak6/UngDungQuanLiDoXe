@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppDb } from './db';
 import { sweepExpiredReservations } from './db';
-import { loadParkingSettings, saveParkingSettings, type ConfigPatch } from './app-config';
+import { loadParkingSettings, recordLastBackup, saveParkingSettings, type ConfigPatch } from './app-config';
 import { checkpointWithRetry, dbFilePath, stampLong, stampShort, validateRestoreFile } from './backup-restore';
 import { AppError, establishSessionFromUserId, getCurrentUser, hashPassword, loginOnlineFirst, logout, refreshCurrentUser, registerCustomerOnlineFirst, requireCustomer, requirePerm, requireRole, resolvePerms, toUserDTO } from './auth';
 import {
@@ -204,8 +204,8 @@ function normalizeProfileNotes(v: string | null | undefined): string | null | un
   return t;
 }
 
-/** SELECT chuẩn cho UserDTO (v005 S1: + address/start_date/notes; v007 S4: + permissions — xem api-contract.md §3). */
-const USER_DTO_SELECT = `u.id, u.username, u.full_name, u.phone, u.address, u.start_date, u.notes, u.permissions,
+/** SELECT chuẩn cho UserDTO (v005 S1: + address/start_date/notes; v007 S4: + permissions; v010 C1: + must_change_password — xem api-contract.md §3). */
+const USER_DTO_SELECT = `u.id, u.username, u.full_name, u.phone, u.address, u.start_date, u.notes, u.permissions, u.must_change_password,
          u.role_id, r.name AS role_name, u.is_active, u.created_at, u.updated_at`;
 
 /**
@@ -324,6 +324,37 @@ function findValidPass(db: AppDb, vehicleId: number, zoneId: number, nowUtc: str
   ) ?? null;
 }
 
+// ---------------------------------------------------------------- helpers (BE-026) ---
+
+/**
+ * Escape ký tự đặc biệt LIKE (`%`, `_`, `\`) — RV-002 L2.
+ * Dùng kèm `ESCAPE '\\'` ở SQL để tìm `%` ra đúng giao dịch chứa `%`,
+ * không trả về toàn bộ bảng.
+ */
+function escapeLike(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+/**
+ * Cờ bắt buộc đổi pass mặc định — RV-002 C1 (BE-026), đọc FRESH từ DB
+ * (không dùng session cache để admin reset là ép ngay ở thao tác tiếp theo).
+ * DB rất cũ chưa migrate 010 (thiếu cột) → coi như 0 (không chặn).
+ */
+function mustChangeFresh(db: AppDb, userId: number): boolean {
+  try {
+    const row = db.prepare(`SELECT must_change_password AS f FROM users WHERE id = ?`).get(userId) as { f: number } | undefined;
+    return row?.f === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** Kênh được phép khi cờ must_change_password = 1 (đổi pass + phiên cơ bản). */
+const MUST_CHANGE_ALLOW = new Set(['auth:login', 'auth:resume', 'auth:logout', 'auth:me', 'users:update']);
+
+/** Message chặn IPC khi chưa đổi pass mặc định (renderer hiện màn ép đổi). */
+const MUST_CHANGE_MSG = 'Vui lòng đổi mật khẩu mặc định trước.';
+
 // ---------------------------------------------------------------- handlers ---
 
 function register<K extends IpcChannel>(
@@ -338,6 +369,14 @@ function register<K extends IpcChannel>(
       if (restartRequired) return fail('Dữ liệu mới đã sẵn sàng — khởi động lại app để tiếp tục');
       if (guard === 'admin') requireRole('admin');
       if (guard === 'staff') requireRole('staff');
+      // C1 (BE-026): cờ must_change_password = 1 → chặn mọi IPC trừ đổi pass.
+      // Đọc fresh từ DB (admin vừa reset là ép ngay). Whitelist: phiên cơ bản
+      // (login/resume/logout/me) + users:update (handler bên trong ép tiếp:
+      // chỉ cho TỰ đổi pass — đổi field khác vẫn bị chặn với cùng message).
+      if (MUST_CHANGE_ALLOW.has(channel as string) === false) {
+        const u = getCurrentUser();
+        if (u && mustChangeFresh(db, u.id)) return fail(MUST_CHANGE_MSG);
+      }
       return await fn(db, input);
     } catch (e) {
       if (e instanceof ValidationError) return fail(e.message, e.errors);
@@ -1146,10 +1185,11 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   // ---- users (S1: SELECT mở rộng address/start_date/notes; staff gọi vẫn strip notes) ----
-  // Quyết định S1.4: frontend staff KHÔNG gọi list, nhưng nếu gọi thì backend loại
-  // notes khỏi mọi row (kể cả của chính mình) thay vì chặn — admin giữ full.
-  register(db, 'users:list', 'staff', (d) => {
-    const me = requireRole('staff');
+  // Quyết định H2 (RV-002/BE-026): ma trận quyền api-contract.md §11 chốt
+  // "Quản lý users = admin-only" — guard IPC là 'admin' (trước đây 'staff'
+  // để lộ toàn bộ danh sách qua devtools). Frontend chỉ gọi khi role admin.
+  register(db, 'users:list', 'admin', (d) => {
+    const me = requireRole('admin');
     const rows = d
       .prepare(
         `SELECT ${USER_DTO_SELECT}
@@ -1169,7 +1209,7 @@ export function registerIpcHandlers(db: AppDb): void {
     const roleId = input.role === 'admin' ? 1 : 2;
     try {
       const r = d
-        .prepare(`INSERT INTO users (username, password_hash, full_name, role_id) VALUES (?, ?, ?, ?)`)
+        .prepare(`INSERT INTO users (username, password_hash, full_name, role_id, must_change_password) VALUES (?, ?, ?, ?, 1)`)
         .run(input.username.trim(), hashPassword(input.password), input.full_name.trim(), roleId);
       const row = d
         .prepare(
@@ -1196,6 +1236,12 @@ export function registerIpcHandlers(db: AppDb): void {
     const me = getCurrentUser();
     if (!me) throw new AppError('Chưa đăng nhập');
     const isSelf = input.id === me.id;
+    // C1 (BE-026): đang bị ép đổi pass mặc định → chỉ cho TỰ đổi pass
+    // (kênh này đã qua whitelist ở register; field khác vẫn chặn tại đây).
+    if (mustChangeFresh(d, me.id)) {
+      const selfPwChange = isSelf && input.new_password !== undefined && input.new_password !== '';
+      if (!selfPwChange) throw new AppError(MUST_CHANGE_MSG);
+    }
     const isCustomer = me.role_name === 'customer';
     if (isCustomer && !isSelf) throw new AppError('Bạn chỉ được cập nhật hồ sơ của chính mình');
     if (!isCustomer && me.role_name !== 'admin') throw new AppError('Chỉ Admin được thực hiện thao tác này');
@@ -1296,6 +1342,13 @@ export function registerIpcHandlers(db: AppDb): void {
       sets.push('password_hash = ?');
       vals.push(newHash);
     }
+    // C1 (BE-026): tự đổi pass thành công → tắt cờ ép đổi; admin reset pass
+    // cho NGƯỜI KHÁC → bật cờ để họ phải đổi ở lần đăng nhập sau.
+    if (hasPassword && isSelf) {
+      sets.push('must_change_password = 0');
+    } else if (hasPassword && !isSelf && isAdmin) {
+      sets.push('must_change_password = 1');
+    }
     try {
       d.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, input.id);
     } catch (e) {
@@ -1317,6 +1370,30 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(withPerms(row));
   });
   register(db, 'users:toggle-active', 'admin', (d, input) => {
+    const me = requireRole('admin');
+    // H3 (RV-002/BE-026): chặn backend (UI đã có guard nhưng devtools qua được):
+    // (1) tự khóa chính mình → lockout ngay; (2) khóa admin active cuối cùng
+    // → không còn ai mở khóa được, chỉ cứu bằng sửa DB tay.
+    if (input.id === me.id) {
+      throw new AppError('Không thể khóa tài khoản của chính mình — nhờ admin khác thực hiện.');
+    }
+    if (input.is_active !== 0 && input.is_active !== 1) {
+      throw new AppError('Trạng thái tài khoản không hợp lệ');
+    }
+    if (input.is_active === 0) {
+      const target = d
+        .prepare(`SELECT r.name AS role_name, u.is_active AS is_active FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?`)
+        .get(input.id) as { role_name: RoleName; is_active: number } | undefined;
+      if (!target) throw new AppError('Không tìm thấy user');
+      if (target.role_name === 'admin' && target.is_active === 1) {
+        const remaining = (d.prepare(
+          `SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'admin' AND u.is_active = 1 AND u.id != ?`,
+        ).get(input.id) as { c: number }).c;
+        if (remaining < 1) {
+          throw new AppError('Không thể khóa admin cuối cùng còn hoạt động — tạo admin khác trước.');
+        }
+      }
+    }
     d.prepare(`UPDATE users SET is_active = ? WHERE id = ?`).run(input.is_active, input.id);
     const row = d
       .prepare(
@@ -2205,9 +2282,11 @@ export function registerIpcHandlers(db: AppDb): void {
       vals.push(input.payment_method);
     }
     if (search) {
-      const like = `%${search}%`;
+      // L2 (RV-002/BE-026): escape `%`/`_`/`\` + ESCAPE để tìm `%` ra đúng
+      // giao dịch chứa `%`, không trả về toàn bộ bảng.
+      const like = `%${escapeLike(search)}%`;
       conds.push(
-        `(COALESCE(ps.ticket_code, mp.pass_code, '') LIKE ? OR COALESCE(vs.license_plate, vm.license_plate, '') LIKE ?)`,
+        `(COALESCE(ps.ticket_code, mp.pass_code, '') LIKE ? ESCAPE '\\' OR COALESCE(vs.license_plate, vm.license_plate, '') LIKE ? ESCAPE '\\')`,
       );
       vals.push(like, like);
     }
@@ -2289,13 +2368,23 @@ export function registerIpcHandlers(db: AppDb): void {
     } catch {
       size = 0;
     }
+    // H6 (RV-002/BE-026): backup tay thành công → ghi last_backup_at (ISO)
+    // vào app-config.json để renderer đọc qua app-config:get (không còn
+    // localStorage; auto-job 03:00 cũng ghi ở backup-restore.ts).
+    try {
+      recordLastBackup(d);
+    } catch {
+      // ignore — file backup đã xong, config sẽ ghi ở lần sau
+    }
     return ok({ path: dest, size_bytes: size, backed_up_at: sqliteNow(d) });
   });
 
-  // restore:from-file — dialog mở file ở MAIN (không nhận binary từ renderer);
-  // validate header SQLite + integrity + FK + bảng bắt buộc + user_version;
-  // chặn khi còn xe đang đỗ; auto-backup hiện tại (pre-restore-TIMESTAMP.db)
-  // trước khi chép đè; xong yêu cầu restart (needRestart: true).
+  // restore:from-file — CONTRACT CHUNG với frontend (RV-002 H4 / BE-026):
+  // renderer truyền file đã chọn ở UI qua { source_path }; main dùng THẲNG
+  // (KHÔNG mở dialog nữa). Chỉ khi vắng source_path (undefined/rỗng) main
+  // mới mở showOpenDialog như cũ. Validate file như hiện tại (NOT_SQLITE |
+  // INTEGRITY_FAIL | SCHEMA_MISMATCH + chặn HAS_PARKED_VEHICLES + auto-backup
+  // pre-restore + needRestart). Frontend đấu dây: gửi source_path đã có.
   register(db, 'restore:from-file', 'admin', async (d, input) => {
     let src = input.source_path?.trim() || '';
     if (!src) {

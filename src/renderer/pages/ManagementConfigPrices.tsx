@@ -63,7 +63,7 @@ export function ManagementConfigPrices({ zones, onSaved, notify }: Props): JSX.E
       <section className="card" aria-labelledby="cfg-price">
         <h3 id="cfg-price" style={{ margin: '0 0 8px', fontSize: 16 }}>Giá theo khu</h3>
         <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '0 0 12px' }}>
-          Bấm vào giá để sửa nhanh (Enter lưu · Esc hủy). Giá mới chỉ áp dụng vé check-in sau lúc lưu.
+          Bấm vào giá để sửa nhanh (Enter lưu · Esc hủy · click ra ngoài tự lưu). Giá mới chỉ áp dụng vé check-in sau lúc lưu.
         </p>
         <table className="grid">
           <thead>
@@ -89,7 +89,9 @@ export function ManagementConfigPrices({ zones, onSaved, notify }: Props): JSX.E
                           if (e.key === 'Enter') void commitPrice();
                           if (e.key === 'Escape') setPriceCell(null);
                         }}
-                        onBlur={() => setPriceCell(null)}
+                        // FE-032 M4: blur thì commit (không hủy im lặng) —
+                        // nhập sai → toast + giữ editor để sửa.
+                        onBlur={() => void commitPrice()}
                       />
                     ) : (
                       <button

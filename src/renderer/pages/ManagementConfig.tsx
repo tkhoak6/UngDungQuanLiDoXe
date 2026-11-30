@@ -3,7 +3,7 @@
 // Spec ./specs/management-area.md §M2 (nối BE-015). Không bảng DB mới.
 
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import { Alert, Button, Dialog, EmptyState, RetryPanel, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
+import { Alert, Button, Dialog, EmptyState, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { isValidVNPhone } from '../lib/format';
@@ -23,7 +23,11 @@ interface Props {
 
 export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Element {
   const [status, setStatus] = useState<Status>('loading');
-  const [error, setError] = useState('');
+  // FE-032 H5 (RV-002): error per-card — card nào lỗi thì card đó banner +
+  // retry, không sập cả tab (spec management-area.md §M2.4).
+  const [zoneErr, setZoneErr] = useState('');
+  const [cfgErr, setCfgErr] = useState('');
+  const [shiftsErr, setShiftsErr] = useState('');
   const [zones, setZones] = useState<ParkingZone[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
   // Quy tắc phí
@@ -72,12 +76,11 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
       callApi((a) => a.listShifts(), () => mockApi.listShifts()),
       callApi((a) => a.getAppConfig(), () => mockApi.getAppConfig()),
     ]);
-    if (!zRes.ok) {
-      setError(zRes.error ?? 'Lỗi tải cấu hình');
-      setStatus('error');
-      return;
-    }
-    setZones(zRes.data ?? []);
+    // FE-032 H5: từng card lỗi độc lập — giá fail không chặn thông tin bãi.
+    setZoneErr(zRes.ok ? '' : (zRes.error ?? 'Lỗi tải khu vực'));
+    setShiftsErr(sRes.ok ? '' : (sRes.error ?? 'Lỗi tải khung ca'));
+    setCfgErr(cRes.ok ? '' : (cRes.error ?? 'Lỗi tải cấu hình'));
+    setZones(zRes.ok ? (zRes.data ?? []) : []);
     if (sRes.ok && sRes.data) setShifts(sRes.data);
     if (cRes.ok && cRes.data) {
       const s = cRes.data;
@@ -121,15 +124,19 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
   }
 
   // ---- thông tin bãi ----
+  // FE-032 L1 (RV-002 + spec M2.3): SĐT BẮT BUỘC (label đã có dấu *) —
+  // trống → inline Danger + disable Lưu.
   const infoValid = lotName.trim().length >= 1 && lotName.trim().length <= 100
     && address.trim().length <= 255
-    && (phone.trim() === '' || isValidVNPhone(phone));
+    && isValidVNPhone(phone.trim());
 
   async function saveSiteInfo(): Promise<void> {
     const errs: Record<string, string> = {};
     if (lotName.trim().length < 1) errs.lot_name = 'Tên bãi là bắt buộc.';
     if (address.trim().length > 255) errs.address = `Địa chỉ tối đa 255 ký tự (${address.trim().length}/255).`;
-    if (phone.trim() !== '' && !isValidVNPhone(phone)) errs.phone = 'SĐT chưa đúng — VD 0901234567.';
+    // FE-032 L1: SĐT trống → inline Danger (khớp label "SĐT *").
+    if (phone.trim() === '') errs.phone = 'SĐT là bắt buộc.';
+    else if (!isValidVNPhone(phone.trim())) errs.phone = 'SĐT chưa đúng — VD 0901234567.';
     setFieldErrors(errs);
     if (Object.keys(errs).length > 0) return;
     const res = await callApi(
@@ -183,22 +190,52 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
   if (status === 'loading') {
     return <div className="card" aria-busy="true" aria-label="Đang tải cấu hình"><SkeletonRows rows={8} /></div>;
   }
-  if (status === 'error') return <div className="card"><RetryPanel message={error} onRetry={() => void load()} /></div>;
 
   return (
     <div style={{ maxWidth: 720, display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <ManagementConfigPrices zones={zones} onSaved={setZones} notify={pushToast} />
+      {/* FE-032 H5: card Giá lỗi độc lập — các card dưới vẫn dùng được. */}
+      {zoneErr !== '' ? (
+        <div className="card" role="alert">
+          <Alert tone="danger">Không tải được giá theo khu: {zoneErr}</Alert>
+          <div style={{ marginTop: 12 }}>
+            <Button variant="neutral" onClick={() => void load()}>Thử lại</Button>
+          </div>
+        </div>
+      ) : (
+        <ManagementConfigPrices zones={zones} onSaved={setZones} notify={pushToast} />
+      )}
       <ManagementConfigServer initialUrl={pbUrl} initialLot={pbLot} onDirty={markDirty} notify={pushToast} />
 
       <section className="card" aria-labelledby="cfg-shifts">
         <h3 id="cfg-shifts" style={{ margin: '0 0 8px', fontSize: 16 }}>Khung ca làm việc</h3>
-        <ul style={{ margin: '0 0 12px', paddingLeft: 20, fontSize: 14 }}>
-          {shifts.filter((s) => s.is_active === 1).map((s) => (
-            <li key={s.id}><span className="mono">{s.start_time}–{s.end_time}</span> · {s.name}</li>
-          ))}
-        </ul>
-        <button className="btn btn-neutral" onClick={onGoShifts}>Quản lý khung ca →</button>
+        {shiftsErr !== '' ? (
+          <div role="alert">
+            <Alert tone="danger">Không tải được khung ca: {shiftsErr}</Alert>
+            <div style={{ marginTop: 12 }}>
+              <Button variant="neutral" onClick={() => void load()}>Thử lại</Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <ul style={{ margin: '0 0 12px', paddingLeft: 20, fontSize: 14 }}>
+              {shifts.filter((s) => s.is_active === 1).map((s) => (
+                <li key={s.id}><span className="mono">{s.start_time}–{s.end_time}</span> · {s.name}</li>
+              ))}
+            </ul>
+            <button className="btn btn-neutral" onClick={onGoShifts}>Quản lý khung ca →</button>
+          </>
+        )}
       </section>
+
+      {/* FE-032 H5: cấu hình lỗi → vẫn sửa trên bản cache + banner + retry. */}
+      {cfgErr !== '' && (
+        <div role="alert">
+          <Alert tone="warning">
+            Không tải được cấu hình mới nhất ({cfgErr}) — đang hiện bản lưu trên máy.{' '}
+            <button type="button" className="btn btn-neutral btn-sm" style={{ marginLeft: 8 }} onClick={() => void load()}>Thử lại</button>
+          </Alert>
+        </div>
+      )}
 
       <section className="card" aria-labelledby="cfg-fee">
         <h3 id="cfg-fee" style={{ margin: '0 0 8px', fontSize: 16 }}>Quy tắc tính phí</h3>
@@ -268,9 +305,12 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
             id="site-phone" className="input" inputMode="tel" value={phone}
             placeholder="VD 0901234567"
             onChange={(e) => { setPhone(e.target.value); markDirty(); }}
-            aria-invalid={Boolean(fieldErrors.phone)}
+            aria-invalid={Boolean(fieldErrors.phone) || phone.trim() === ''}
           />
-          {fieldErrors.phone && <span className="field-error">{fieldErrors.phone}</span>}
+          {/* FE-032 L1: SĐT bắt buộc — live inline ngay khi trống (nút Lưu cũng disable). */}
+          {(fieldErrors.phone ?? (phone.trim() === '' ? 'SĐT là bắt buộc.' : null)) && (
+            <span className="field-error">{fieldErrors.phone ?? 'SĐT là bắt buộc.'}</span>
+          )}
         </div>
         <div className="field">
           <label htmlFor="site-logo">Logo (PNG/JPG ≤ 512KB)</label>
@@ -314,7 +354,7 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
         </Dialog>
       )}
 
-      {zones.length === 0 && (
+      {zoneErr === '' && zones.length === 0 && (
         <div className="card">
           <EmptyState title="Chưa có khu vực nào" hint="Tạo khu vực trước khi cấu hình giá." />
         </div>

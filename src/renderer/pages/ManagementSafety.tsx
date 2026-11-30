@@ -41,10 +41,16 @@ export function ManagementSafety(): JSX.Element {
   // Khôi phục
   const [fileName, setFileName] = useState('');
   const [fileSize, setFileSize] = useState(0);
+  // FE-032 H4: đường dẫn file renderer đã chọn (Electron `File.path`) —
+  // truyền vào `restoreFromFile({ source_path })` để main KHÔNG mở dialog
+  // khác (trước đây xác nhận file A nhưng khôi phục file B).
+  const [filePath, setFilePath] = useState('');
   const [ackOverwrite, setAckOverwrite] = useState(false);
   const [confirmName, setConfirmName] = useState('');
   const [lotName, setLotName] = useState('');
   const [parkedCount, setParkedCount] = useState(0);
+  // FE-032 M5: tổng vé tháng hiện tại → hiện trong dialog xác nhận khôi phục.
+  const [passesTotal, setPassesTotal] = useState(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [needRestart, setNeedRestart] = useState<string | null>(null);
@@ -66,16 +72,29 @@ export function ManagementSafety(): JSX.Element {
 
   const load = useCallback(async () => {
     setStatus('loading');
-    setLastBackup(readLastBackup());
-    const cached = readSettingsCache();
-    setLotName(cached.lot_name);
-    const [dRes, lRes] = await Promise.all([
+    const [dRes, lRes, cRes, pRes] = await Promise.all([
       callApi((a) => a.dashboard(), () => mockApi.dashboard()),
       callApi(
         (a) => a.listActivity({ limit: 20, offset: (page - 1) * 20 }),
         () => mockApi.listActivity({ limit: 20, offset: (page - 1) * 20 }),
       ),
+      // FE-032 H6: `last_backup_at` từ IPC config là nguồn chính (main ghi sau
+      // mỗi lần backup tay + auto-job 03:00); localStorage chỉ fallback.
+      callApi((a) => a.getAppConfig(), () => mockApi.getAppConfig()),
+      // FE-032 M5: đếm vé tháng hiện tại (best-effort, fail → 0).
+      callApi((a) => a.listPasses(), () => mockApi.listPasses()),
     ]);
+    const serverBackup = cRes.ok && cRes.data
+      ? (cRes.data as unknown as { last_backup_at?: unknown }).last_backup_at
+      : undefined;
+    if (typeof serverBackup === 'string' && serverBackup !== '') {
+      writeLastBackup(serverBackup);
+      setLastBackup(serverBackup);
+    } else {
+      setLastBackup(readLastBackup());
+    }
+    const cached = readSettingsCache();
+    setLotName(cached.lot_name);
     if (!dRes.ok) {
       if (/FORBIDDEN/i.test(dRes.error ?? '')) {
         setError('FORBIDDEN');
@@ -84,6 +103,7 @@ export function ManagementSafety(): JSX.Element {
       }
     }
     if (dRes.ok && dRes.data) setParkedCount(dRes.data.active_sessions);
+    if (pRes.ok && pRes.data) setPassesTotal(pRes.data.length);
     if (!lRes.ok || !lRes.data) {
       setError(lRes.error ?? 'Lỗi tải nhật ký hệ thống');
       setStatus('error');
@@ -118,6 +138,10 @@ export function ManagementSafety(): JSX.Element {
     }
     setFileName(file.name);
     setFileSize(file.size);
+    // Electron expose đường dẫn thật qua `File.path` (browser dev không có →
+    // rỗng = gọi restore không tham số, main tự mở dialog).
+    const realPath = (file as unknown as { path?: unknown }).path;
+    setFilePath(typeof realPath === 'string' ? realPath : '');
   }
 
   // FE-025 (nối BE-021 `notify:test`): dry-run quét thật / bắn Toast mẫu để
@@ -143,10 +167,14 @@ export function ManagementSafety(): JSX.Element {
     );
   }
 
-  async function handleRestore(): Promise<void> {    // Backend thật mở open-dialog ở main (không nhận binary từ renderer);
-    // metadata file chọn ở trên chỉ để đối soát trước khi xác nhận.
+  async function handleRestore(): Promise<void> {    // FE-032 H4: truyền đường
+    // dẫn file renderer đã chọn — backend khôi phục đúng file A đã xác nhận.
+    // Chỉ khi chưa có file (browser dev) mới gọi không tham số (main tự mở dialog).
     setRestoring(true);
-    const res = await callApi((a) => a.restoreFromFile(), () => mockApi.restoreFromFile());
+    const res = await callApi(
+      (a) => a.restoreFromFile(filePath !== '' ? { source_path: filePath } : undefined),
+      () => mockApi.restoreFromFile(),
+    );
     setRestoring(false);
     setConfirmOpen(false);
     if (!res.ok || !res.data) {
@@ -220,6 +248,7 @@ export function ManagementSafety(): JSX.Element {
         </Button>
         <p style={{ fontSize: 12, color: 'var(--color-text-60)' }}>
           File .db chứa toàn bộ vé, vé tháng, ca trực. Lưu ra USB/ổ rời.
+          Bản sao tự động 03:00 hằng ngày cũng hiện ở dòng trên (đọc từ máy chủ).
         </p>
       </section>
 
@@ -396,8 +425,9 @@ export function ManagementSafety(): JSX.Element {
           ) : (
             <>
               <p style={{ fontSize: 14 }}>
-                Nguồn: <span className="mono">{fileName}</span>. Dữ liệu hiện tại sẽ MẤT (auto-backup
-                trước ghi đè: <span className="mono">parking-pre-restore-TIMESTAMP.db</span>).
+                Nguồn: <span className="mono">{fileName}</span>. Dữ liệu hiện tại sẽ MẤT (
+                <strong>{parkedCount} xe đang đỗ + {passesTotal} vé tháng</strong>) — auto-backup
+                trước ghi đè: <span className="mono">parking-pre-restore-TIMESTAMP.db</span>.
               </p>
               <div className="dialog-foot">
                 <button className="btn btn-neutral" onClick={() => setConfirmOpen(false)}>Hủy</button>

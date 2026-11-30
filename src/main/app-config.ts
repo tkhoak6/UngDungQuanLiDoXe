@@ -40,6 +40,9 @@ export const DEFAULT_SETTINGS: Omit<ParkingSettings, 'updated_at'> = {
   // KHÔNG hardcode, KHÔNG log, KHÔNG trả cho client ngoài `auth:qr-key`.
   qr_hmac_key_b64: null,
   qr_key_id: 1,
+  // BE-026 (RV-002 H6): null = chưa sao lưu lần nào (renderer hiện banner).
+  // Main ghi ISO sau mỗi backup thành công (tay + auto 03:00).
+  last_backup_at: null,
 };
 
 /** Config lives next to the DB file (dev: ./data, packaged: userData). */
@@ -79,6 +82,12 @@ function withDefaults(raw: unknown): ParkingSettings {
         ? r.qr_hmac_key_b64.trim()
         : null,
     qr_key_id: r.qr_key_id === 1 ? 1 : 1, // V1: 1 key duy nhất (rotation để P2 — qr-anpr.md §1.2)
+    // BE-026 (RV-002 H6): lần sao lưu cuối (ISO). File cũ thiếu → null
+    // (renderer hiện banner "Chưa sao lưu"); chuỗi hỏng → null (không throw).
+    last_backup_at:
+      typeof r.last_backup_at === 'string' && r.last_backup_at.trim() && !Number.isNaN(Date.parse(r.last_backup_at))
+        ? r.last_backup_at
+        : null,
     updated_at: typeof r.updated_at === 'string' && r.updated_at ? r.updated_at : new Date().toISOString(),
   };
 }
@@ -104,6 +113,7 @@ export interface ConfigPatch {
   pb_url?: unknown; // BE-016: string http(s) URL hoặc null (local-only)
   pb_parking_lot?: unknown; // BE-017: string ID bãi server hoặc null (chưa cấu hình)
   qr_hmac_key_b64?: unknown; // BE-018: base64 key 256-bit (chỉ nội bộ ensureQrHmacKey dùng)
+  last_backup_at?: unknown; // BE-026: ISO lần sao lưu cuối (main tự ghi; admin patch cũng validate)
 }
 
 /**
@@ -124,6 +134,7 @@ export function validateParkingPatch(
   | 'pb_url'
   | 'pb_parking_lot'
   | 'qr_hmac_key_b64'
+  | 'last_backup_at'
 > {
   const errors: Record<string, string[]> = {};
   const out: Record<string, unknown> = {};
@@ -242,6 +253,22 @@ export function validateParkingPatch(
     }
   }
 
+  // BE-026 (RV-002 H6): last_backup_at — main tự ghi sau mỗi backup thành
+  // công; admin patch tay cũng phải là ISO hợp lệ (hoặc null để xóa).
+  if (patch.last_backup_at !== undefined) {
+    if (patch.last_backup_at === null) {
+      out.last_backup_at = null;
+    } else if (
+      typeof patch.last_backup_at !== 'string' ||
+      !patch.last_backup_at.trim() ||
+      Number.isNaN(Date.parse(patch.last_backup_at))
+    ) {
+      errors.last_backup_at = ['Thời điểm sao lưu không hợp lệ (ISO).'];
+    } else {
+      out.last_backup_at = patch.last_backup_at;
+    }
+  }
+
   if (Object.keys(errors).length > 0) {
     const err = new Error('Dữ liệu cấu hình không hợp lệ');
     (err as unknown as { errors: Record<string, string[]> }).errors = errors;
@@ -275,6 +302,19 @@ export function saveParkingSettings(db: AppDb, patch: ConfigPatch): ParkingSetti
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
   fs.renameSync(tmp, p);
   return next;
+}
+
+/**
+ * Ghi `last_backup_at` (ISO) sau mỗi lần sao lưu thành công — BE-026 H6.
+ * Dùng cho cả backup tay (`backup:now`) và auto-job 03:00. Không throw
+ * (lỗi ghi config không được phá kết quả backup); trả settings mới hoặc null.
+ */
+export function recordLastBackup(db: AppDb, at?: string): ParkingSettings | null {
+  try {
+    return saveParkingSettings(db, { last_backup_at: at ?? new Date().toISOString() });
+  } catch {
+    return null;
+  }
 }
 
 /**

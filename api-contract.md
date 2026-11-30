@@ -68,6 +68,12 @@ export interface User {
                              // admin → bỏ qua (luôn full). Xem §11 + staff-area.md S4.
   role_id: number;           // FK → roles.id (RESTRICT khi xóa role còn user)
   is_active: 0 | 1;
+  must_change_password: 0 | 1; // v010 C1 BE-026: 1 = phai doi pass mac dinh
+                               // truoc khi dung app (seed/admin reset -> 1;
+                               // tu doi pass -> 0). login/me/resume/list/update
+                               // deu tra co; co 1 -> moi IPC tru doi pass bi
+                               // chan ('Vui long doi mat khau mac dinh truoc.');
+                               // renderer ep man doi pass khi = 1.
   created_at: string;
   updated_at: string;
 }
@@ -546,9 +552,11 @@ export interface TxListOutput {
 }
 // reports:transactions {TxListInput} → {rows (paid_at DESC), total, summary}
 // Lỗi: 'Ngày bắt đầu phải ≤ ngày kết thúc' | whitelist kind/method/granularity.
-// TxRow v009 BE-025: thêm `discount_reason: string | null` (lý do giảm của
-// session, NULL = không giảm) để đối soát ca — KHÔNG ghi vào payments.note
-// (tránh chạm kind `adjust` = note LIKE 'điều chỉnh%').
+// TxRow v009 BE-025: them `discount_reason: string | null` (ly do giam cua
+// session, NULL = khong giam) de doi soat ca — KHONG ghi vao payments.note
+// (tranh cham kind `adjust` = note LIKE 'dieu chinh%').
+// BE-026 L2: search LIKE escape `%`/`_`/`\` + ESCAPE '\\' — tim `%` chi ra
+// row chua `%`, khong tra ve toan bo bang.
 
 // M2 — cấu hình (file userData/app-config.json, KHÔNG bảng DB)
 export interface ParkingSettings {
@@ -558,6 +566,10 @@ export interface ParkingSettings {
   logo_data_url: string | null;         // PNG/JPG dataURL ≤ 512KB
   fee_grace_minutes: number;            // default 30, int 0–120
   fee_day_threshold_hours: number;      // default 12, int 1–24
+  last_backup_at: string | null;        // BE-026 H6: ISO lan sao luu cuoi
+                                        // (tay + auto 03:00, main tu ghi);
+                                        // null = chua sao luu lan nao.
+                                        // Renderer doc qua app-config:get.
   updated_at: string;
 }
 // app-config:get void → {ParkingSettings} (lần đầu → defaults)
@@ -571,8 +583,11 @@ export interface ParkingSettings {
 export interface BackupNowInput { dest_path?: string }  // undefined → save-dialog ở main
 export interface BackupNowOutput { path: string; size_bytes: number; backed_up_at: string }
 // backup:now → checkpoint WAL (retry DB_BUSY 2s × 3) + copy → {path,…}
-// Auto-job main-process 03:00 hằng ngày, giữ 7 bản parking-YYYYMMDD-HHmm.db.
-export interface RestoreFromFileInput { source_path?: string }  // undefined → open-dialog ở main
+//   + ghi last_backup_at (ISO) vao app-config.json (BE-026 H6).
+// Auto-job main-process 03:00 hằng ngày, giữ 7 bản parking-YYYYMMDD-HHmm.db
+//   + cung ghi last_backup_at (renderer doc qua app-config:get).
+export interface RestoreFromFileInput { source_path?: string }  // BE-026 H4 CONTRACT:
+  // co path hop le -> main dung thang, KHONG mo dialog; vang path -> open-dialog o main
 export interface RestoreFromFileOutput { backup_path: string; restored_at: string; needRestart: true }
 // restore:from-file → validate header SQLite + integrity_check + foreign_key_check
 //   + bảng bắt buộc + user_version; chặn khi còn xe đỗ (HAS_PARKED_VEHICLES);

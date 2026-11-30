@@ -10,6 +10,7 @@ import { mockApi } from '../lib/mockApi';
 import { formatDateShort, formatVND, todayLocal } from '../lib/format';
 import { ManagementReportDetail } from './ManagementReportDetail';
 import {
+  bucketAggregate,
   composeAggregate,
   daySpanDays,
   defaultPrevPeriod,
@@ -25,6 +26,7 @@ import type { PaymentMethod, TxKind, TxRow } from '../types';
 
 type Status = 'loading' | 'error' | 'ready';
 type Mode = 'agg' | 'detail';
+type AggView = 'chart' | 'table';
 type Range = 'today' | '7d' | '30d' | 'quarter' | 'year' | 'custom';
 
 let toastSeq = 500;
@@ -35,10 +37,22 @@ function fmtDelta(d: number | null): string {
   return `${sign}${d.toFixed(1).replace('.', ',')}%`;
 }
 
+// FE-032 M1: nhãn kỳ cho bảng tổng hợp theo granularity.
+function fmtBucket(day: string, g: Granularity): string {
+  if (g === 'year') return `Năm ${day.slice(0, 4)}`;
+  if (g === 'month') return `T${day.slice(5, 7)}/${day.slice(0, 4)}`;
+  if (g === 'week') return `Tuần từ ${formatDateShort(day)}`;
+  return formatDateShort(day);
+}
+
+const GRAN_LABEL: Record<Granularity, string> = { day: 'ngày', week: 'tuần', month: 'tháng', year: 'năm' };
+
 export function ManagementReports(): JSX.Element {
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState('');
   const [mode, setMode] = useState<Mode>('agg');
+  // FE-032 M1: toggle Bảng / Biểu đồ ở chế độ Tổng hợp (spec M1.1).
+  const [aggView, setAggView] = useState<AggView>('chart');
   const [granularity, setGranularity] = useState<Granularity>('day');
   // Kỳ A
   const [range, setRange] = useState<Range>('30d');
@@ -91,10 +105,13 @@ export function ManagementReports(): JSX.Element {
 
   const invalidRange = from !== '' && to !== '' && from > to;
   const span = daySpanDays(from, to);
+  // FE-032 M3 (RV-002 + spec M1.3): granularity Năm giới hạn 5 năm — vượt → chặn.
+  const yearTooWide = granularity === 'year' && span > 5 * 365;
+  const blockedRange = invalidRange || yearTooWide;
   const overlapWarn = compare && !invalidRange && periodsOverlap(from, to, fromB, toB);
 
   const load = useCallback(async () => {
-    if (invalidRange) return;
+    if (blockedRange) return;
     setStatus('loading');
     setBFailed(false);
     const [rA, zRes, pRes] = await Promise.all([
@@ -147,23 +164,26 @@ export function ManagementReports(): JSX.Element {
     }
     setStatus('ready');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [from, to, fromB, toB, compare, mode, zoneChecks, kind, method, search, granularity, page, perPage, invalidRange]);
+  }, [from, to, fromB, toB, compare, mode, zoneChecks, kind, method, search, granularity, page, perPage, blockedRange]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { setPage(1); }, [from, to, zoneChecks, kind, method, search]);
 
   const sumA = useMemo(() => summarizeAgg(aggA), [aggA]);
   const sumB = useMemo(() => summarizeAgg(aggB), [aggB]);
+  // FE-032 M2: gom theo granularity trước khi vẽ (seg hết placebo).
+  const bucketA = useMemo(() => bucketAggregate(aggA, granularity), [aggA, granularity]);
+  const bucketB = useMemo(() => bucketAggregate(aggB, granularity), [aggB, granularity]);
   const viewDetail = useMemo(() => (asc ? [...detail].reverse() : detail), [detail, asc]);
-  const maxTotal = Math.max(1, ...aggA.map((r) => r.total), ...aggB.map((r) => r.total));
+  const maxTotal = Math.max(1, ...bucketA.map((r) => r.total), ...bucketB.map((r) => r.total));
   const mergedDays = useMemo(() => {
-    const keys = new Set([...aggA.map((r) => r.day), ...aggB.map((r) => r.day)]);
+    const keys = new Set([...bucketA.map((r) => r.day), ...bucketB.map((r) => r.day)]);
     return [...keys].sort();
-  }, [aggA, aggB]);
-  const byA = useMemo(() => new Map(aggA.map((r) => [r.day, r])), [aggA]);
-  const byB = useMemo(() => new Map(aggB.map((r) => [r.day, r])), [aggB]);
+  }, [bucketA, bucketB]);
+  const byA = useMemo(() => new Map(bucketA.map((r) => [r.day, r])), [bucketA]);
+  const byB = useMemo(() => new Map(bucketB.map((r) => [r.day, r])), [bucketB]);
 
-  const canExport = status === 'ready' && !invalidRange && sumA.revenue > 0;
+  const canExport = status === 'ready' && !blockedRange && sumA.revenue > 0;
   const txFilter = {
     from, to,
     zone_ids: zoneChecks.length > 0 ? zoneChecks : undefined,
@@ -232,6 +252,7 @@ export function ManagementReports(): JSX.Element {
         )}
       </div>
       {invalidRange && <Alert tone="danger">Ngày bắt đầu phải ≤ ngày kết thúc.</Alert>}
+      {yearTooWide && <Alert tone="danger">Granularity Năm giới hạn 5 năm — thu hẹp kỳ A (hiện tại {Math.floor(span / 365)} năm).</Alert>}
       {overlapWarn && (
         <div className="alert alert-warning" role="status" style={{ marginBottom: 12 }}>
           Hai kỳ giao nhau — Δ% có thể gây hiểu lầm.
@@ -295,6 +316,13 @@ export function ManagementReports(): JSX.Element {
           Xuất PDF
         </button>
       </div>
+      {/* FE-032 H7 (RV-002): chọn phương án "ghi rõ phạm vi" — Loại vé /
+          Phương thức / Tìm kiếm CHỈ áp dụng cho tab Chi tiết + Xuất
+          Excel/PDF; KPI và biểu đồ Tổng hợp không đổi theo 3 bộ lọc này. */}
+      <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '0 0 12px' }}>
+        Phạm vi bộ lọc: Loại vé · Phương thức · Tìm kiếm chỉ áp dụng cho tab Chi tiết + Xuất Excel/PDF —
+        KPI và biểu đồ Tổng hợp giữ nguyên theo Kỳ + Khu vực.
+      </p>
 
       <div className="seg" style={{ width: 280, marginBottom: 12 }} role="group" aria-label="Chế độ xem">
         <button type="button" aria-pressed={mode === 'agg'} onClick={() => setMode('agg')}>Tổng hợp</button>
@@ -330,7 +358,14 @@ export function ManagementReports(): JSX.Element {
           </div>
 
           <div className="card" style={{ marginBottom: 16 }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>So sánh doanh thu theo ngày</h3>
+            <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>So sánh doanh thu theo {GRAN_LABEL[granularity]}</h3>
+            {/* FE-032 M1: toggle Bảng / Biểu đồ cho aggregate (spec M1.1). */}
+            <div className="seg" style={{ width: 240, marginBottom: 12 }} role="group" aria-label="Dạng xem tổng hợp">
+              <button type="button" aria-pressed={aggView === 'chart'} onClick={() => setAggView('chart')}>Biểu đồ</button>
+              <button type="button" aria-pressed={aggView === 'table'} onClick={() => setAggView('table')}>Xem dạng bảng</button>
+            </div>
+            {aggView === 'chart' ? (
+            <>
             <div className="legend" aria-label="Chú thích so sánh">
               <span><span className="swatch" style={{ background: 'var(--color-primary)' }} />Kỳ A</span>
               <span><span className="swatch" style={{ background: 'var(--color-primary)', opacity: 0.35 }} />Kỳ B</span>
@@ -361,6 +396,42 @@ export function ManagementReports(): JSX.Element {
                 );
               })}
             </div>
+            </>
+            ) : (
+            <div className="table-wrap">
+              <table className="grid">
+                <thead>
+                  <tr>
+                    <th scope="col">Kỳ ({GRAN_LABEL[granularity]})</th>
+                    <th scope="col">Doanh thu A</th>
+                    {compare && !bFailed && <th scope="col">Doanh thu B</th>}
+                    {compare && !bFailed && <th scope="col">Δ%</th>}
+                    <th scope="col">Lượt xe A</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {mergedDays.map((day) => {
+                    const a = byA.get(day);
+                    const b = byB.get(day);
+                    const d = compare && !bFailed ? deltaPct(a?.total ?? 0, b?.total ?? 0) : null;
+                    return (
+                      <tr key={day}>
+                        <td className="mono" style={{ fontSize: 12 }}>{fmtBucket(day, granularity)}</td>
+                        <td className="mono"><strong>{formatVND(a?.total ?? 0)}</strong></td>
+                        {compare && !bFailed && <td className="mono">{formatVND(b?.total ?? 0)}</td>}
+                        {compare && !bFailed && (
+                          <td>
+                            <Badge tone={d !== null && d >= 0 ? 'success' : 'danger'}>{fmtDelta(d)}</Badge>
+                          </td>
+                        )}
+                        <td className="mono">{a?.entries ?? 0}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            )}
           </div>
 
           {mode === 'detail' && (

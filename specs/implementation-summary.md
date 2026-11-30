@@ -452,6 +452,152 @@ Chỉ `src/renderer/*`. Không sửa validation (backend đã làm ở BE-025), 
 - `npm run build:renderer` (vite) → **built in 10.51s**, không restart app.
 - Chưa chạy: click-through check-out giảm giá có lý do thật — chờ QA tay.
 
+---
 
+## FE-032 — Sửa issue frontend review-admin (nối RV-002, song song BE-026)
 
+Chỉ `src/renderer/*`. Đọc `specs/review-admin-flows.md` + file/dòng ghi trong
+đó TRỰC TIẾP. Không đụng main/DB/mobile, không restart app. BE-026 làm song
+song (C1/H2/H3/L2 backend) — FE tin tưởng BE làm đúng, code defensive
+(thiếu field mới = hành vi cũ).
 
+### H1 — Tự đổi pass chính mình (UsersPage)
+
+- `EditForm` + `currentPw`; dialog Sửa hiện ô **"Mật khẩu hiện tại *"** khi
+  `editing.id === userId` (hint "Xác thực bạn chính là chủ tài khoản").
+- `editPatch` gửi kèm `current_password` khi tự sửa + có nhập pass mới;
+  `canEditSave` bắt nhập ô này (hết bế tắc "không có ô để nhập").
+- Lỗi backend `fields.current_password` → inline dưới ô (state
+  `editCurrentErr`, clear khi gõ lại / mở dialog / lưu xong).
+- `RendererApi.updateUser` patch type += `current_password?: string`
+  (mock accept-and-drop như `new_password` — backend thật enforce).
+
+### H5 — Tab Cấu hình per-card (ManagementConfig)
+
+- Xóa early-return `if (!zRes.ok) → full-tab RetryPanel`. Thay bằng
+  `zoneErr/cfgErr/shiftsErr` độc lập: card Giá lỗi → banner danger + retry
+  trong card; card Ca lỗi → inline alert + retry; fee/thông tin lỗi →
+  warning "đang hiện bản lưu trên máy" + retry (vẫn sửa trên cache được).
+- Xóa import `RetryPanel` (không còn dùng); EmptyState "Chưa có khu vực"
+  chỉ khi `zoneErr === ''`.
+
+### H7 — Phạm vi filter (ManagementReports, chọn phương án 1: ghi rõ)
+
+- Thêm dòng 12px dưới toolbar: "Loại vé · Phương thức · Tìm kiếm chỉ áp
+  dụng cho tab Chi tiết + Xuất Excel/PDF — KPI và biểu đồ Tổng hợp giữ
+  nguyên theo Kỳ + Khu vực." Không đổi logic aggregate.
+
+### M1 — Bảng tổng hợp + toggle (ManagementReports)
+
+- State `aggView: 'chart' | 'table'` + seg "Biểu đồ | Xem dạng bảng" trong
+  card So sánh (chế độ Tổng hợp). Bảng: Kỳ (nhãn theo granularity) |
+  Doanh thu A | Doanh thu B | Δ% | Lượt xe A (dữ liệu `bucketA/bucketB` đã có).
+
+### M2 — Gom bucket theo granularity (management.ts + ManagementReports)
+
+- Mới `bucketLabel/bucketAggregate` (`lib/management.ts`): Tuần = thứ Hai
+  đầu tuần, Tháng/Năm = ngày đầu kỳ; cộng entries/exits/casual/monthly.
+- Chart + bảng tổng hợp dùng `bucketA/bucketB`; KPI tổng không đổi (cùng
+  tổng). Seg hết placebo. Tiêu đề chart động ("theo tuần/tháng/năm").
+
+### M3 — Chặn range > 5 năm ở granularity Năm (ManagementReports)
+
+- `yearTooWide = granularity === 'year' && span > 5*365`;
+  `blockedRange = invalidRange || yearTooWide` → chặn query + disable Xuất
+  + Alert danger "Granularity Năm giới hạn 5 năm — thu hẹp kỳ A".
+  Giữ warning 3–5 năm cũ.
+
+### M4 — Blur commit giá (ManagementConfigPrices)
+
+- `onBlur={() => void commitPrice()}` (trước đây hủy im lặng); nhập sai →
+  toast + giữ editor. Hint cập nhật "Enter lưu · Esc hủy · click ra ngoài
+  tự lưu". Lưu ý: blur sau Enter/Esc vô hại (cell đã null / confirm mở).
+
+### M5 — Dialog restore hiện N + M (ManagementSafety)
+
+- `load` thêm `listPasses` (best-effort) → `passesTotal`. Dialog xác nhận:
+  "Dữ liệu hiện tại sẽ mất: **N xe đang đỗ + M vé tháng**".
+
+### H4 — Restore đúng file (ManagementSafety)
+
+- `handlePickFile` giữ `File.path` (Electron) vào `filePath`;
+  `handleRestore` gọi `restoreFromFile({ source_path: filePath })`;
+  chỉ khi chưa có file (browser dev) mới gọi không tham số (main mở dialog).
+
+### H6 — last_backup_at từ IPC config (ManagementSafety)
+
+- `load` thêm `getAppConfig` (best-effort, không chặn tab): đọc defensive
+  `(data as { last_backup_at?: unknown })` — có string non-empty → nguồn
+  chính + ghi đè localStorage; thiếu → fallback `readLastBackup()`.
+  Chưa đụng `renderer/types.ts` (BE-026 sở hữu schema — tránh conflict).
+- Note dưới card: bản auto 03:00 cũng hiện ở dòng trạng thái (đọc từ máy chủ).
+
+### L1 — SĐT bắt buộc (ManagementConfig)
+
+- Chọn phía validate (khớp label `SĐT *` + spec M2.3): `infoValid` yêu cầu
+  `isValidVNPhone(phone)`; submit trống → `errs.phone = 'SĐT là bắt buộc.'`;
+  live inline "SĐT là bắt buộc." ngay khi trống (nút Lưu disable).
+
+### C1 — Ép đổi pass seed (auth + App + MustChangeDialog mới)
+
+- `AuthUser.mustChange?`; `backendApi.login` đọc defensive `must_change`;
+  `AuthState.mustChange` + `clearMustChange()`; `loginAs` trả `mustChange?`.
+- `App.Root`: `mustChange → <MustChangeDialog/>` full-screen (Dialog
+  `onClose` no-op — không Esc/không click-ngoài; nút Đăng xuất thoát).
+- `MustChangeDialog.tsx` (~110 dòng): 3 ô (hiện tại/mới/xác nhận) + show/hide
+  + validate (≥6, khớp, khác cũ) → `updateUser(id, {new_password,
+  current_password})` → `clearMustChange()` + `refreshMe()`. Lỗi field
+  backend inline. Browser-dev: mock `updateUser` accept (không check current
+  như `updateProfile` customer) — QA sai-pass admin chờ backend thật.
+
+### Fix ngoài contract (cùng file, 1 dòng)
+
+- `UsersPage.tsx` thiếu `let toastSeq` (HEAD đã thiếu — `pushToast` sẽ
+  ReferenceError lúc runtime): thêm `let toastSeq = 100;`. Không đụng logic.
+
+### Verification (FE-032)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0; config project chỉ cover
+  main/preload/shared — renderer ngoài include từ trước).
+- Ad-hoc renderer tsc (strict + bundler, ngoài contract): lỗi còn lại đều
+  pre-existing ở code không đụng (ZonesPage, mockApi duplicates, …) —
+  grep 0 hit trên mọi identifier mới (`mustChange`, `bucketAggreg`,
+  `aggView`, `blockedRange`, `filePath`, `passesTotal`, …).
+- Không `console.log` (grep 10 file đổi). Không đụng main/DB/shared/mobile.
+- `npm run build:renderer` (vite) → **built in 8.22s**, không restart app.
+- Chưa chạy: click-through Electron (dialog must-change với DB seed,
+  restore `source_path` thật, H1 sai current_password với backend thật,
+  H6 với `last_backup_at` từ BE-026) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-033 — Boot/resume tôn trọng cờ bắt đổi pass (nối DS-017 NEW-M1)
+
+Chỉ `src/renderer/lib/api.ts` + `src/renderer/store/auth.tsx`. Không đụng
+backend, dialog, file khác. Không restart app.
+
+- **Vấn đề (NEW-M1):** `login()` đã đọc defensive cờ bắt đổi pass, nhưng
+  `currentUser()` (`api.ts:568-573`) và `resume()` (`:353-365`) bỏ qua, boot
+  (`auth.tsx:149,159`) hardcode `mustChange: false`. Kịch bản: remember-token
+  + tài khoản bị admin reset pass (cờ=1) → resume OK → vào thẳng app, backend
+  vẫn chặn mọi IPC nhưng UI không hiện `MustChangeDialog` (UX cụt, không phải
+  lỗ hổng bảo mật).
+- **Phát hiện thêm khi sửa:** backend BE-026 trả `must_change_password: 0|1`
+  trong UserDTO (shared types + `auth.ts:toUserDTO`), còn `login()` FE-032 chỉ
+  đọc `must_change === true` (boolean legacy) → shape thật bị miss. Sửa bằng
+  helper chung `readMustChangeFlag(raw)` đọc defensive **cả 2 dạng**
+  (`must_change === true` HOẶC `must_change_password === 1|true`), thiếu = false.
+- `api.ts`: helper mới + `login()` dùng helper (giữ hành vi cũ, mở rộng shape
+  mới); `resume()` + `currentUser()` bóc cờ qua helper → `data.mustChange?`.
+  Comment `AuthUser.mustChange` cập nhật theo.
+- `auth.tsx`: boot `auth:me` và `auth:resume` dựng
+  `mustChange: res.data.mustChange === true` (thay hardcode `false`) →
+  `App.Root` (`mustChange → <MustChangeDialog/>`) chặn app như luồng login
+  thường. `refreshMe` giữ nguyên (spread `...s` nên không mất cờ).
+
+### Verification (FE-033)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0). Không `console.log` (grep 2 file đổi).
+- `npm run build:renderer` (vite) → **built in 6.21s**, không restart app.
+- Chưa chạy: remember-token + reset pass thật trong Electron (cần DB seed +
+  admin reset) — chờ QA tay.

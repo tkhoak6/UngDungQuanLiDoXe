@@ -24,6 +24,7 @@ interface UserRow {
   address: string | null; // v005 S1: session cache để users:profile dùng ngay (notes KHÔNG vào session)
   start_date: string | null; // v005 S1: như trên
   permissions: string | null; // v007 S4: raw JSON 5 flags (resolve lúc toUserDTO)
+  must_change_password: number | null; // v010 C1: DB cũ chưa migrate → NULL (coi như 0)
   role_id: number;
   role_name: RoleName;
   is_active: 0 | 1;
@@ -31,7 +32,7 @@ interface UserRow {
   updated_at: string;
 }
 
-const USER_COLUMNS = `u.id, u.username, u.full_name, u.phone, u.address, u.start_date, u.permissions, u.role_id, r.name AS role_name,
+const USER_COLUMNS = `u.id, u.username, u.full_name, u.phone, u.address, u.start_date, u.permissions, u.must_change_password, u.role_id, r.name AS role_name,
         u.is_active, u.created_at, u.updated_at`;
 
 export function toUserDTO(r: UserRow): UserDTO {
@@ -45,6 +46,7 @@ export function toUserDTO(r: UserRow): UserDTO {
     // notes: KHÔNG map vào session DTO — admin-only, chỉ đọc qua users:list/update (S1.4)
     permissions: r.permissions ?? null,
     perms: resolvePerms(r.role_name, r.permissions ?? null),
+    must_change_password: r.must_change_password === 1 ? 1 : 0,
     role_id: r.role_id,
     role_name: r.role_name,
     is_active: r.is_active,
@@ -141,7 +143,7 @@ export function requirePerm(db: AppDb, key: StaffPermissionKey): UserDTO {
 export function findUserByUsername(db: AppDb, username: string): UserRow | undefined {
   return db
     .prepare(
-      `SELECT u.id, u.username, u.password_hash, u.full_name, u.phone, u.address, u.start_date, u.permissions, u.role_id, r.name AS role_name,
+      `SELECT u.id, u.username, u.password_hash, u.full_name, u.phone, u.address, u.start_date, u.permissions, u.must_change_password, u.role_id, r.name AS role_name,
               u.is_active, u.created_at, u.updated_at
        FROM users u JOIN roles r ON r.id = u.role_id
        WHERE u.username = ?`,

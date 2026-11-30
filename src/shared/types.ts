@@ -38,6 +38,9 @@ export interface UserDTO {
   permissions: string | null; // v007 S4: raw JSON 5 flags, NULL = full staff cũ (DB truth)
   perms: StaffPermissions; // v007 S4: resolved map (admin → full; NULL/lỗi → defaults)
   // Frontend ẩn menu/hành động theo `perms`, KHÔNG parse `permissions` lại.
+  must_change_password: 0 | 1; // v010 C1 (BE-026): 1 = phải đổi pass mặc định
+  // trước khi dùng app (seed/admin reset → 1; tự đổi pass → 0).
+  // auth:login/me/resume trả cờ này; renderer ép màn đổi pass khi = 1.
   role_id: number;
   role_name: RoleName;
   is_active: 0 | 1;
@@ -637,6 +640,9 @@ export interface ParkingSettings {
   // KHÔNG log, KHÔNG trả cho client ngoài `auth:qr-key`. null = chưa sinh
   // (sinh lười ở ensureQrHmacKey). Backup/restore .db + app-config.json đi cùng nhau.
   qr_key_id: number; // BE-018: V1 luôn 1 (rotation sang P2 — payload `P2.<key_id>…`)
+  last_backup_at: string | null; // BE-026 (RV-002 H6): ISO8601 lần sao lưu thành
+  // công gần nhất (tay qua backup:now + auto-job 03:00 ở main). Renderer đọc
+  // qua app-config:get (không còn localStorage) — null = chưa sao lưu lần nào.
   updated_at: string; // ISO8601 (IPC set)
 }
 
@@ -644,7 +650,7 @@ export interface AppConfigSetInput {
   patch: Partial<
     Pick<
       ParkingSettings,
-      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot'
+      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot' | 'last_backup_at'
     >
   >;
 }

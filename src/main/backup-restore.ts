@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { AppDb } from './db';
+import { recordLastBackup } from './app-config';
 
 const SQLITE_MAGIC = 'SQLite format 3\0';
 
@@ -149,6 +150,14 @@ export function startDailyBackupJob(db: AppDb): void {
       checkpointWithRetry(db);
       const dest = path.join(dir, `parking-${stampShort(now)}.db`);
       fs.copyFileSync(dbPath, dest);
+      // BE-026 (RV-002 H6): auto-backup xong → ghi last_backup_at (ISO) vào
+      // app-config.json để renderer đọc qua app-config:get (không còn
+      // localStorage). Lỗi ghi config không phá kết quả backup.
+      try {
+        recordLastBackup(db);
+      } catch {
+        // ignore — file backup đã xong, config sẽ ghi ở lần sau
+      }
       // Giữ 7 bản auto gần nhất (không đụng pre-restore / backup tay tên khác).
       const autos = fs
         .readdirSync(dir)
