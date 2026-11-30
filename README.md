@@ -18,15 +18,15 @@ Hệ quản lý đỗ xe theo kiến trúc **client-server**: **desktop (Windows
 | 📱 Mobile (Flutter, Android) | **Client** di động | ✅ V1 hoàn thành — customer 5 tabs + staff 4 tabs, SQLite local mirror, **QR + ANPR + thông báo local + ghi nhớ đăng nhập**; APK ký release đã build, **chưa đăng lên GitHub Releases**. |
 | ☁️ Server PocketBase | **Server trung tâm** | ✅ Đang chạy — `https://mqaue7.bot-keep.xyz` (schema theo `specs/pb-server-map.json`; bãi chính `BX-HCM-01`, lot id `4fxhu2zxfd7nb3k`). |
 
-> **Ghi chú trung thực:** bản installer trên GitHub Releases (`v0.1.0`) **chỉ có** app desktop phiên bản cũ — **chưa** gồm QR, ANPR, thông báo hay ghi nhớ đăng nhập. Các tính năng đó đã có trong source (build từ source để dùng, installer `v0.2.0` chưa build). Mobile V1 code xong + APK release đã build nhưng chưa có link tải công khai. Đồng bộ dữ liệu 2 chiều (sync) là P2; hiện server mới nối ở tầng đăng nhập.
+> **Ghi chú trung thực:** installer trên GitHub Releases (`v0.2.0`) **đã có đầy đủ** vé QR, ANPR, thông báo V1 và ghi nhớ đăng nhập. Bản `v0.1.0` cũ vẫn còn trên Releases nhưng **không nên dùng nữa** (thiếu các tính năng trên). Mobile V1 code xong + APK release đã build nhưng chưa có link tải công khai. Đồng bộ dữ liệu 2 chiều (sync) là P2; hiện server mới nối ở tầng đăng nhập.
 
 ## Tải & cài đặt
 
 ### Desktop Windows (khuyên dùng)
 
-1. Tải installer **`BaiXeThongMinh-Setup-0.1.0.exe`** (82.9 MB) tại
-   [GitHub Releases — Bãi xe thông minh v0.1.0](https://github.com/tkhoak6/UngDungQuanLiDoXe/releases/tag/v0.1.0).
-   Bản `v0.1.0` này **chưa có** vé QR / ANPR / thông báo / ghi nhớ đăng nhập — muốn dùng, chạy từ source (mục "Chạy dev") hoặc tự build installer mới (`v0.2.0` chưa phát hành).
+1. Tải installer **`BaiXeThongMinh-Setup-0.2.0.exe`** (82.9 MB) tại
+   [GitHub Releases — Bãi xe thông minh v0.2.0](https://github.com/tkhoak6/UngDungQuanLiDoXe/releases/tag/v0.2.0).
+   Bản `v0.2.0` này **đã có đầy đủ** vé QR / ANPR / thông báo / ghi nhớ đăng nhập.
 2. Double-click → SmartScreen hiện "Unknown publisher" (app chưa ký số) → bấm **More info → Run anyway**.
 3. Cài per-user, **không cần quyền Admin**. Không cần Node.js, không cần mạng.
 4. Lần đầu mở app: DB tự tạo + seed tài khoản demo (xem bên dưới) — đăng nhập `admin` → **đổi mật khẩu NGAY**.
