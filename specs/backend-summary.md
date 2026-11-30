@@ -898,3 +898,18 @@ DB packaged app nằm ở `<userData>/parking.db`.
 - Không `console.log`; không đổi envelope; không lộ password/token trong file.
 - **Status: verified** (logic + types + unit + IPC-level flow đều chạy thật
   với DB/auth thật; chỉ chưa test GUI click-through).
+
+## BE-024 — Sinh khóa QR sẵn lúc mở app (nối BE-018)
+
+- `src/main/main.ts`: gọi `ensureQrHmacKey(db)` 1 lần sau `openDatabase`, trước
+  `registerIpcHandlers` (idempotent — đã có key thì no-op); try/catch riêng,
+  fail chỉ `console.warn` 1 dòng (KHÔNG log key), app vẫn chạy + ký lười ở lần ký đầu.
+
+### Verification (BE-024)
+
+- `npx tsc --noEmit` → **pass**.
+- Logic thật (stub Db `{name:':memory:'}`, script ngoài repo đã xóa): xóa key →
+  ensure → key 256-bit (base64 44 ký tự) xuất hiện trong `app-config.json`;
+  ensure lần 2 trả CÙNG key (không xoay); sign/verify round-trip ok; key hỏng
+  → tự sinh lại. Không restart app.
+- **Status: verified** (logic + types chạy thật; chưa test GUI click-through).

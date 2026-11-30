@@ -7,6 +7,7 @@ import path from 'node:path';
 import { defaultDbPath, openDatabase } from './db';
 import type { AppDb } from './db';
 import { registerIpcHandlers } from './ipc-handlers';
+import { ensureQrHmacKey } from './qr-ticket';
 import { startDailyBackupJob } from './backup-restore';
 import { startNotificationScheduler, stopNotificationScheduler } from './notifications';
 
@@ -86,6 +87,15 @@ void app.whenReady().then(() => {
   try {
     const dbPath = app.isPackaged ? defaultDbPath(app.getPath('userData')) : defaultDbPath();
     db = openDatabase(dbPath);
+    // BE-024: sinh sẵn khóa HMAC ký QR lúc startup (idempotent — đã có key thì no-op).
+    try {
+      ensureQrHmacKey(db);
+    } catch (err) {
+      console.warn(
+        '[startup] chua sinh duoc khoa ky QR (se ky luoi o lan ky dau):',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
     registerIpcHandlers(db);
     // M3 (BE-015): auto-backup 03:00 hằng ngày, giữ 7 bản. Lỗi job không crash app.
     try {
