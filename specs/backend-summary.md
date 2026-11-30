@@ -1279,3 +1279,7 @@ DB packaged app nằm ở `<userData>/parking.db`.
 
 - `src/main/auth.ts` (`login()`): bọc `findUserByUsername` bằng try/catch — `SqliteError` chứa `no such column` (DB cũ thiếu cột, vd `u.must_change_password`) → throw `AppError('Dữ liệu cũ chưa được nâng cấp — hãy tắt app, cài bản mới nhất rồi mở lại')`; các lỗi khác giữ nguyên.
 - ### Verification (BE-033): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through: login trên DB cũ thiếu cột).
+
+## BE-035 — Preload tự chứa, không `require()` shared (nối login fail: asar 0.3.0 `Unable to load preload` + `module not found: ../shared/types` → `window.api` undefined → login báo sai pass oan)
+- `src/preload/index.ts`: inline literal `NOTIFY_DEEP_LINK_CHANNEL = 'notify:deep-link'` (đồng bộ tay với `src/shared/types.ts`), chỉ giữ type-only import; giữ nguyên `invoke` + `onNotifyDeepLink` + `exposeInMainWorld('api', …)`.
+- ### Verification (BE-035): `npx tsc --noEmit` → **pass**; `dist/preload/index.js` chỉ còn `require("electron")` (grep kiểm, không còn `require("../shared/types")`); **Status: partially_verified** (chưa click-through trên bản asar cài thật).
