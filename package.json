@@ -85,5 +85,16 @@
     "electron@33.4.11": true,
     "better-sqlite3@11.10.0": true,
     "esbuild@0.21.5": true
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tkhoak6/UngDungQuanLiDoXe.git"
+  },
+  "keywords": [],
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/tkhoak6/UngDungQuanLiDoXe/issues"
+  },
+  "homepage": "https://github.com/tkhoak6/UngDungQuanLiDoXe#readme"
 }

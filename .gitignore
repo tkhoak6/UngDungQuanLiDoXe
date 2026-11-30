@@ -11,6 +11,7 @@ release/
 *.db-shm
 *.bak-*
 /data/
+/luu-tru-ca-nhan/
 dev-out.log
 dev-err.log
 
