@@ -206,9 +206,35 @@ export interface MonthlyPass {
   end_date: string;                   // YYYY-MM-DD, CHECK end > start
   price: number;                      // VND
   status: PassStatus;
+  cancel_reason: string | null;       // v011 BE-027 (M4): lý do hủy/từ chối vé
+                                      // (staff nhập lúc cancel/reject, customer
+                                      // lúc tự hủy pending); NULL = hủy không
+                                      // ghi lý do (mọi vé cũ)
   created_by: number | null;          // FK → users.id
   created_at: string;
   updated_at: string;
+}
+
+// v011 BE-027 (H7): bản ghi hoàn tiền / bút toán điều chỉnh khi hủy vé active
+// đã thu. Bảng RIÊNG (không chèn payment âm) để giữ `payments` append-only +
+// `v_revenue_daily` nguyên vẹn; quầy đối soát trừ tay qua bảng này.
+export interface PassRefund {
+  id: number;
+  monthly_pass_id: number;            // FK → monthly_passes.id (RESTRICT)
+  amount: number;                     // VND hoàn (0 = bút toán điều chỉnh không hoàn tiền mặt)
+  payment_method: PaymentMethod;      // hình thức hoàn
+  reason: string;                     // copy lý do hủy lúc nhập
+  refunded_at: string;
+  created_by: number | null;
+  created_at: string;
+}
+
+// passes:cancel input (BE-027 H7)
+export interface PassCancelInput {
+  pass_code: string;
+  reason?: string;                    // bắt buộc khi hủy vé active (đối soát ca)
+  refund_method?: PaymentMethod;      // bắt buộc khi vé active ĐÃ thu tiền
+  refund_amount?: number;             // VND 0..giá vé — bắt buộc khi vé active ĐÃ thu
 }
 ```
 
@@ -216,6 +242,20 @@ export interface MonthlyPass {
   `monthly_passes 1—N parking_sessions` (xe vé tháng check-in vẫn tạo session, `total_fee = 0`).
 - Logic hết hạn: app cron/job đánh `active → expired` khi `date('now') > end_date`
   (không trigger DB để dễ test).
+- Chống vé chồng (BE-027 H6): `passes:create` (bán thẳng) chặn vé `active` **và**
+  `pending` giao nhau cùng xe + zone scope (kể cả vé chờ xác nhận khách đăng ký
+  online) — gia hạn đúng luồng (start = ngày sau expiry cũ) không giao nhau nên
+  vẫn qua được; `passes:confirm` approve kiểm tra lại active chồng trong cùng
+  transaction (trừ chính vé này). `passes:renew` từ chối vé `pending`
+  ("đang chờ xác nhận") — không đẻ vé thứ hai (M3).
+- Hủy vé (BE-027 H7/M4): staff —
+  `pending` → hủy + persist `cancel_reason` (không cần hoàn tiền);
+  `active` → BẮT BUỘC `reason` + (khi vé ĐÃ thu: `refund_method` +
+  `refund_amount` 0..giá vé → INSERT `pass_refunds` cùng transaction);
+  `expired`/`suspended`/`cancelled` → từ chối, không cho hủy khô.
+  Từ chối vé (`passes:confirm` reject) persist `cancel_reason`.
+  Customer chỉ được tự hủy vé `pending` của mình (+ persist lý do).
+  Migration: `./specs/migration-011-pass-cancel-reason.sql` (backup `.bak-011`).
 - Luồng P3 (`customer-area.md`): khách tự đăng ký → `pending`; staff xác nhận khi
   thu tiền tại quầy → `active` (+ `INSERT payments` cùng transaction), hoặc từ
   chối/khách hủy → `cancelled`. Migration: `./specs/migration-003-pass-pending.sql`.
@@ -253,6 +293,12 @@ export interface CheckInInput {
   vehicle_type: VehicleType;
   zone_id: number;
   spot_id?: number;                   // nếu không chỉ định, app auto-pick spot trống
+  owner_name?: string;                // upsert xe mới (họ tên chủ xe)
+  owner_phone?: string;               // upsert xe mới + BẮT BUỘC khớp SĐT đặt chỗ
+                                      // khi check-in bằng `reservation_code` mà xe
+                                      // chưa từng vào bãi (BE-027 M2)
+  reservation_code?: string;          // P4: mã giữ chỗ R-… — consume pending → completed
+                                      // + dùng đúng spot đã giữ
 }
 
 // Payload check-out (staff) — phí do backend tính, frontend chỉ hiển thị
@@ -266,10 +312,27 @@ export interface CheckOutInput {
 ```
 
 - Công thức phí (khớp spec `./specs/parking-app.md` §d — backend chốt, frontend preview):
-  `phút = (out - in)`; `phút <= 30 → tính 1 giờ` (làm tròn tối thiểu);
-  ngược lại `giờ = ceil(phút / 60)`; nếu qua đêm / `giờ >= 12` → áp `daily_rate_applied`,
+  `phút = (out - in)`; `phút <= grace` (settings `fee_grace_minutes`, default 30 —
+  **nguồn chuẩn duy nhất**, BE-027 H1) → **miễn phí 0đ** (`billed_hours = 0`);
+  ngược lại `giờ = ceil(phút / 60)`; nếu qua đêm / `giờ >= day_threshold`
+  (settings `fee_day_threshold_hours`, default 12) → áp `daily_rate_applied`,
   ngược lại `giờ × hourly_rate_applied`; `total = max(0, fee - discount)`;
-  vé tháng còn hiệu lực → `total = 0`.
+  vé tháng gắn lúc check-in còn hạn tại lúc vào → `total = 0` (M1 dưới).
+- Quy tắc vé tháng hết hạn giữa lượt (BE-027 M1 — chốt 1 cách): snapshot
+  `monthly_pass_id` lúc check-in được **miễn cả lượt NẾU còn hạn tại lúc vào**
+  (`start_date <= date(check_in_at) <= end_date`), kể cả vé hết hạn giữa chừng
+  lúc ra. Ngoại lệ: vé đã hủy/khóa (`cancelled`/`suspended`) → mất ưu đãi, thu
+  phí như thường. Frontend render copy miễn phí từ settings.
+- Check-in bằng mã giữ chỗ (BE-027 M2): SĐT snapshot lúc đặt phải khớp chủ xe —
+  **kể cả xe chưa từng vào bãi** (staff phải nhập đúng `owner_phone` đã đặt;
+  thiếu/lệch → từ chối + message Việt).
+- Sinh mã giờ cao điểm (BE-027 H5): mã vé/giữ chỗ sinh bằng COUNT trong
+  transaction + retry tối đa 5 lần khi dính `UNIQUE` (2 quầy bấm cùng lúc) —
+  hết retry mới báo "Trùng mã — bấm lại".
+- Phân quyền tra cứu (BE-027 M6): `sessions:active`, `sessions:history`,
+  `vehicles:find` yêu cầu flag `checkin` (staff bị thu quyền không xem được).
+- Tìm kiếm vé (BE-027 M7): `passes:list {search}` escape `%`/`_`/`\` +
+  `ESCAPE '\\'` như `reports:transactions` (tìm `%` không trả cả bảng).
 - Gói vé tháng (spec §e): 1 / 3 / 6 / 12 tháng, gói 12 tháng giảm 10% —
   app tính `price` lúc bán, DB chỉ lưu kết quả.
 - Transaction check-out (1 better-sqlite3 transaction):
@@ -429,7 +492,34 @@ export interface CustomerReserveOutput {
 }
 // customer:reservations → {rows: Reservation[]} (chỉ của mình, ORDER BY date, start_time)
 // customer:reserve-cancel {code} → chỉ của mình + status 'pending' (spot về 'available')
-// Check-in bằng mã: CheckInInput + `reservation_code?` → consume pending → active
+// Check-in bằng mã: CheckInInput + `reservation_code?` → consume pending → completed
+// reservations:today — staff tra giữ chỗ hôm nay (RV-003 H4, BE-027)
+export interface ReservationsTodayInput {
+  search?: string;                    // match code / biển số / SĐT (LIKE, escape %/_)
+  status?: ReservationStatus;         // undefined = tất cả
+  limit?: number;                     // default 100, max 200
+  offset?: number;                    // default 0
+}
+export interface ReservationTodayRow extends Reservation {
+  zone_code: string | null;
+  zone_name: string | null;
+  spot_number: string | null;
+}
+export interface ReservationsTodayOutput {
+  rows: ReservationTodayRow[];        // ORDER BY date, start_time
+  total: number;
+  date: string;                       // YYYY-MM-DD hôm nay (server ép)
+}
+// reservations:today {ReservationsTodayInput} → {ReservationsTodayOutput}
+// (staff + flag `reservation`; sweep hết hạn chạy trước khi đọc; bao gồm mã
+// qua đêm từ hôm qua còn hiệu lực hôm nay) — quầy đối soát khi khách quên mã.
+// reservations:cancel {code} → {Reservation} (BE-028 NEW-QA1: staff + flag
+// `reservation`; hủy BẤT KỲ mã nào, không mine-only; chỉ `pending` được hủy —
+// `completed` (đã check-in) → từ chối "đã được sử dụng"; `expired`/`cancelled`
+// → từ chối rõ lý do; spot giữ trả về `available`; sweep chạy trước khi hủy)
+export interface ReservationsCancelInput {
+  code: string;                     // mã R-… bất kỳ (không mine-only)
+}
 ```
 
 - Quan hệ: `reservations N—1 users`; `reservations N—1 vehicles` (nullable, `SET NULL`);
@@ -505,6 +595,10 @@ export interface Attendance {
 // attendance:check-in {shift_id?, opening_cash?} → ép user_id = me,
 //   work_date = ca hiện tại theo quy ước trên; trùng → 'ALREADY_CHECKED_IN';
 //   status do backend quyết (present/late theo giờ vào vs start_time + grace app)
+//   + bù "Vào ca" (BE-027 M5): admin gửi thêm {staff_id?, work_date quá khứ}
+//   → check_in_at = giờ bắt đầu ca ngày bù, status luôn 'late' (ghi nhận trễ),
+//   trùng ca/ngày → từ chối (không đè); staff gửi work_date → từ chối.
+//   Vào ca cũng chạy sweep giữ chỗ hết hạn (H4: ca ít check-in xe không treo chỗ).
 // attendance:check-out {closing_cash, handover_note?} → ép me, yêu cầu đã check-in
 //   (chưa → 'NOT_CHECKED_IN'); lệch đối soát → Warning kèm data, vẫn chốt
 // attendance:list {from, to, staff_id?} → staff ép me (pattern mine_only);

@@ -7,7 +7,7 @@ const HOURLY = 20000;
 const DAILY = 150000;
 
 describe('calculateFee', () => {
-  it('case 1: 30 minutes -> billed minimum 1 hour', () => {
+  it('case 1: 30 minutes (<= grace 30p) -> MIỄN PHÍ 0đ (BE-027 H1)', () => {
     const r = calculateFee({
       checkInAt: '2026-10-16 08:00:00',
       checkOutAt: '2026-10-16 08:30:00',
@@ -15,9 +15,44 @@ describe('calculateFee', () => {
       dailyRate: DAILY,
     });
     expect(r.minutes).toBe(30);
-    expect(r.billedHours).toBe(1);
+    expect(r.billedHours).toBe(0);
     expect(r.appliedDailyRate).toBe(false);
-    expect(r.grossFee).toBe(20000);
+    expect(r.grossFee).toBe(0);
+    expect(r.totalFee).toBe(0);
+  });
+
+  it('case 1b: 20 minutes -> 0đ; 31 minutes -> 1 giờ (BE-027 H1)', () => {
+    const free = calculateFee({
+      checkInAt: '2026-10-16 08:00:00',
+      checkOutAt: '2026-10-16 08:20:00',
+      hourlyRate: HOURLY,
+      dailyRate: DAILY,
+    });
+    expect(free.minutes).toBe(20);
+    expect(free.billedHours).toBe(0);
+    expect(free.totalFee).toBe(0);
+    const paid = calculateFee({
+      checkInAt: '2026-10-16 08:00:00',
+      checkOutAt: '2026-10-16 08:31:00',
+      hourlyRate: HOURLY,
+      dailyRate: DAILY,
+    });
+    expect(paid.minutes).toBe(31);
+    expect(paid.billedHours).toBe(1);
+    expect(paid.totalFee).toBe(20000);
+  });
+
+  it('case 1c: grace tôn trọng settings (grace 10p: 20p -> 1 giờ)', () => {
+    const r = calculateFee(
+      {
+        checkInAt: '2026-10-16 08:00:00',
+        checkOutAt: '2026-10-16 08:20:00',
+        hourlyRate: HOURLY,
+        dailyRate: DAILY,
+      },
+      { graceMinutes: 10 },
+    );
+    expect(r.billedHours).toBe(1);
     expect(r.totalFee).toBe(20000);
   });
 

@@ -7,6 +7,7 @@ import { formatDateTime, formatVND, normalizePlate } from '../lib/format';
 import { previewFee } from '../lib/fee';
 import { useAuth } from '../store/auth';
 import type { FeePreview, ParkingSession, ParkingZone, PaymentMethod, VehicleType, ZoneAvailability } from '../types';
+import type { ReservationTodayRow } from '../../shared/types';
 
 type Tab = 'in' | 'out';
 type Status = 'loading' | 'error' | 'ready';
@@ -14,7 +15,7 @@ type Status = 'loading' | 'error' | 'ready';
 let toastSeq = 100;
 
 export function SessionsPage(): JSX.Element {
-  const { perms } = useAuth();
+  const { perms, fullName } = useAuth();
   // FE-020 S4: staff mất `reservation` → ẩn ô mã giữ chỗ (check-in kèm mã
   // cần quyền reservation — BE-014). Admin/perms chưa tải → hiện như cũ.
   const canUseReservation = !perms || perms.reservation === 1;
@@ -30,11 +31,57 @@ export function SessionsPage(): JSX.Element {
   const [zoneId, setZoneId] = useState<number | null>(null);
   const [ownerName, setOwnerName] = useState('');
   const [ownerPhone, setOwnerPhone] = useState('');
-  const [ticketType, setTicketType] = useState<'casual' | 'monthly'>('casual');
-  const [passCode, setPassCode] = useState('');
+  // FE-034 H2: GỠ ô "Mã vé tháng" (dead field — backend check-in không đọc
+  // pass_code, chỉ auto-link vé theo biển số). Vé tháng tự áp lúc check-in
+  // và hiện trong phiếu xem trước; không gửi mã lên server nữa.
   // FE-016 P4: mã giữ chỗ R-… (optional) — truyền reservation_code cho backend
   // consume pending → completed; lỗi mã sai hiện inline từ server (inError).
   const [reservationCode, setReservationCode] = useState('');
+
+  // FE-034 H4: quầy tra giữ chỗ hôm nay (`reservations:today`, BE-027) —
+  // tìm theo mã/SĐT, nút "Dùng mã" điền vào form check-in, "Hủy" nhanh.
+  const [todayRes, setTodayRes] = useState<ReservationTodayRow[]>([]);
+  const [resStatus, setResStatus] = useState<'idle' | 'loading' | 'error' | 'ready'>('idle');
+  const [resError, setResError] = useState('');
+  const [resQuery, setResQuery] = useState('');
+  const [resBusy, setResBusy] = useState(false);
+  const [confirmCancelRes, setConfirmCancelRes] = useState<string | null>(null);
+
+  const loadTodayRes = useCallback(async (query?: string) => {
+    if (!canUseReservation) return;
+    setResStatus('loading');
+    const res = await callApi(
+      (a) => a.todayReservations(query?.trim() ? query.trim() : undefined),
+      () => mockApi.todayReservations(query?.trim() ? query.trim() : undefined),
+    );
+    if (!res.ok) {
+      setResError(res.error ?? 'Không tải được giữ chỗ hôm nay');
+      setResStatus('error');
+      return;
+    }
+    setTodayRes(res.data ?? []);
+    setResStatus('ready');
+  }, [canUseReservation]);
+
+  useEffect(() => { void loadTodayRes(); }, [loadTodayRes]);
+
+  // FE-035 NEW-QA1 (nối BE-028 `reservations:cancel`): quầy hủy giữ chỗ hôm
+  // nay qua kênh STAFF (guard staff + flag `reservation`, sweep + trả spot
+  // về `available`) — KHÔNG dùng `customer:reserve-cancel` (mine-only theo
+  // user_id NV nên luôn miss + toast "Không tìm thấy"). Backend trả message
+  // Việt khi mã đã check-in (completed) — UI hiện thẳng `res.error`.
+  async function handleCancelTodayRes(code: string): Promise<void> {
+    setResBusy(true);
+    const res = await callApi((a) => a.cancelTodayReservation(code), () => mockApi.cancelTodayReservation(code));
+    setResBusy(false);
+    setConfirmCancelRes(null);
+    if (!res.ok) {
+      pushToast('danger', res.error ?? 'Hủy giữ chỗ thất bại');
+      return;
+    }
+    pushToast('success', `Đã hủy giữ chỗ ${code}`);
+    void loadTodayRes(resQuery);
+  }
   const [note, setNote] = useState('');
   const [inError, setInError] = useState<string | null>(null);
   const [dupPlate, setDupPlate] = useState<string | null>(null);
@@ -50,7 +97,8 @@ export function SessionsPage(): JSX.Element {
   const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
   const [outBusy, setOutBusy] = useState(false);
   const [outError, setOutError] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<{ session: ParkingSession; amount: number } | null>(null);
+  // FE-034 L1: receipt giữ biển số + thu ngân để in phiếu thật (window.print).
+  const [receipt, setReceipt] = useState<{ session: ParkingSession; amount: number; plate: string } | null>(null);
 
   // A2: server fee receipt (sessions:preview-fee) — source of truth.
   // Local previewFee stays as instant fallback while this loads / on error.
@@ -84,12 +132,16 @@ export function SessionsPage(): JSX.Element {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   }, []);
 
-  // FE-030 C2: quy tắc tính phí render từ ParkingSettings (admin đổi
-  // grace/threshold trong Cấu hình → copy tự khớp), fallback chung chung.
+  // FE-030 C2 + FE-035 NEW-QA2: quy tắc tính phí render từ ParkingSettings
+  // (admin đổi grace/threshold trong Cấu hình → copy tự khớp). Công thức
+  // backend BE-027 H1: `phút <= grace → MIỄN PHÍ 0đ` (billedHours = 0) —
+  // copy + preview local phải khớp server `sessions:preview-fee` (0đ khi
+  // ≤grace), không tính 1 giờ như bản cũ.
   const [feeRules, setFeeRules] = useState<{ grace: number; threshold: number } | null>(null);
+  const [lotName, setLotName] = useState('Bãi giữ xe');
   const feeRuleText = feeRules === null
     ? 'Theo quy tắc giá của bãi.'
-    : `Miễn phí ≤${feeRules.grace} phút đầu · từ ${feeRules.threshold} giờ trở lên: áp giá ngày.`;
+    : `≤${feeRules.grace} phút miễn phí · từ ${feeRules.threshold} giờ trở lên: áp giá ngày.`;
 
   const [plates, setPlates] = useState<Record<number, string>>(mockSessionPlates());
 
@@ -117,6 +169,7 @@ export function SessionsPage(): JSX.Element {
     ]);
     if (cRes.ok && cRes.data) {
       setFeeRules({ grace: cRes.data.fee_grace_minutes, threshold: cRes.data.fee_day_threshold_hours });
+      if (cRes.data.lot_name.trim()) setLotName(cRes.data.lot_name.trim());
     }
     if (!zRes.ok) {
       setError(zRes.error ?? 'Lỗi tải dữ liệu');
@@ -148,13 +201,14 @@ export function SessionsPage(): JSX.Element {
   const selectedZone = zones.find((z) => z.id === zoneId) ?? null;
   const fee = useMemo(() => {
     if (!selected || !selectedZone) return null;
-    return previewFee(selected.check_in_at.replace(' ', 'T'), nowIso, selected.hourly_rate_applied, selected.daily_rate_applied, Number(discount) || 0, selected.monthly_pass_id !== null);
-  }, [selected, selectedZone, discount, nowIso]);
+    // FE-034 H1: truyền grace từ settings — đổi config là preview đổi theo.
+    return previewFee(selected.check_in_at.replace(' ', 'T'), nowIso, selected.hourly_rate_applied, selected.daily_rate_applied, Number(discount) || 0, selected.monthly_pass_id !== null, feeRules?.grace ?? 30);
+  }, [selected, selectedZone, discount, nowIso, feeRules]);
   // Screen-reader announcement is deferred so rapid discount typing
   // doesn't chatter (spec §d: announce total, debounced ~1s).
   const announcedTotal = useDeferredValue(fee?.total);
 
-  const inValid = plate.trim().length >= 4 && zoneId !== null && (ticketType === 'casual' || passCode.trim().length >= 3);
+  const inValid = plate.trim().length >= 4 && zoneId !== null;
 
   async function handleCheckIn(): Promise<void> {
     setInError(null);
@@ -234,11 +288,11 @@ export function SessionsPage(): JSX.Element {
       () => mockApi.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, discount_reason: discountReason.trim() || undefined, payment_method: payMethod }),
     );
     setOutBusy(false);
-    if (!res.ok) {
+    if (!res.ok || !res.data) {
       setOutError(res.error ?? 'Check-out thất bại');
       return;
     }
-    setReceipt(res.data ?? null);
+    setReceipt({ session: res.data.session, amount: res.data.amount, plate: plateOf(selected.vehicle_id) });
     pushToast('success', `Đã thu ${formatVND(res.data?.amount ?? 0)} — vé ${selected.ticket_code}`);
     setSelected(null);
     setFound([]);
@@ -257,6 +311,7 @@ export function SessionsPage(): JSX.Element {
       </div>
 
       {tab === 'in' ? (
+        <>
         <div className="two-col">
           <div className="card" role="tabpanel" aria-label="Form check-in">
             {inError && (
@@ -298,16 +353,8 @@ export function SessionsPage(): JSX.Element {
             </div>
             <Field label="Tên chủ xe (tùy chọn)" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} placeholder="Nguyễn Văn An" autoComplete="off" hint="Lưu cùng hồ sơ xe — để trống nếu khách vãng lai" />
             <Field label="SĐT chủ xe (tùy chọn)" inputMode="tel" value={ownerPhone} onChange={(e) => setOwnerPhone(e.target.value)} placeholder="0901234567" autoComplete="off" />
-            <div className="field">
-              <label id="ci-tt">Loại vé</label>
-              <div className="seg" role="group" aria-labelledby="ci-tt">
-                <button type="button" aria-pressed={ticketType === 'casual'} onClick={() => setTicketType('casual')}>Vé lượt</button>
-                <button type="button" aria-pressed={ticketType === 'monthly'} onClick={() => setTicketType('monthly')}>Vé tháng</button>
-              </div>
-            </div>
-            {ticketType === 'monthly' && (
-              <Field label="Mã vé tháng *" mono value={passCode} onChange={(e) => setPassCode(e.target.value.toUpperCase())} placeholder="MT-2026-0001" />
-            )}
+            {/* FE-034 H2: vé tháng tự áp theo biển số — không cần nhập mã. */}
+            <p className="field-hint" style={{ margin: '0 0 12px' }}>Xe có vé tháng còn hiệu lực được tự áp lúc check-in — không cần nhập mã vé.</p>
             {canUseReservation ? (
               <Field label="Mã đặt chỗ (nếu có)" mono value={reservationCode} onChange={(e) => setReservationCode(e.target.value.toUpperCase())} placeholder="R-20261024-0001" autoComplete="off" hint="Khách đã giữ chỗ trước — nhập mã R-… để dùng đúng ô giữ" />
             ) : (
@@ -334,6 +381,65 @@ export function SessionsPage(): JSX.Element {
             </div>
           </div>
         </div>
+      {canUseReservation && (
+        <div className="card" style={{ marginTop: 16 }} aria-label="Giữ chỗ hôm nay">
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Giữ chỗ hôm nay</h3>
+            <span style={{ flex: 1 }} />
+            <input
+              className="input input-mono"
+              style={{ maxWidth: 260 }}
+              value={resQuery}
+              onChange={(e) => setResQuery(e.target.value.toUpperCase())}
+              onKeyDown={(e) => { if (e.key === 'Enter') void loadTodayRes(resQuery); }}
+              placeholder="Tìm mã / SĐT / biển số…"
+              aria-label="Tìm giữ chỗ hôm nay"
+              autoComplete="off"
+            />
+            <Button variant="neutral" onClick={() => void loadTodayRes(resQuery)}>Tìm</Button>
+          </div>
+          {resStatus === 'loading' && <SkeletonRows rows={3} />}
+          {resStatus === 'error' && <RetryPanel message={resError} onRetry={() => void loadTodayRes(resQuery)} />}
+          {resStatus === 'ready' && todayRes.length === 0 && (
+            <EmptyState title="Không có giữ chỗ nào" hint="Thử từ khóa khác, hoặc khách chưa đặt giữ chỗ hôm nay." />
+          )}
+          {resStatus === 'ready' && todayRes.length > 0 && (
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+              {todayRes.map((r) => (
+                <li key={r.code} style={{ padding: '8px 0', borderBottom: '1px solid var(--color-border)', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className="mono"><strong>{r.code}</strong></span>
+                  <span className="mono" style={{ fontSize: 12 }}>{r.license_plate}</span>
+                  <span className="mono" style={{ fontSize: 12 }}>{r.customer_phone}</span>
+                  <span style={{ fontSize: 12 }}>{r.zone_name ?? `Khu ${r.zone_id}`} · {r.start_time}–{r.end_time}</span>
+                  <Badge tone={r.status === 'pending' ? 'warning' : r.status === 'completed' ? 'success' : 'muted'}>
+                    {r.status === 'pending' ? 'Đang giữ' : r.status === 'completed' ? 'Đã dùng' : r.status === 'expired' ? 'Hết hạn' : 'Đã hủy'}
+                  </Badge>
+                  <span style={{ flex: 1 }} />
+                  {r.status === 'pending' && (
+                    <>
+                      <button className="btn btn-neutral btn-sm" onClick={() => { setReservationCode(r.code); pushToast('success', `Đã điền mã ${r.code} — kiểm tra biển số rồi bấm Check-in.`); }}>Dùng mã</button>
+                      <button className="btn btn-ghost btn-sm" disabled={resBusy} onClick={() => setConfirmCancelRes(r.code)}>Hủy</button>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {confirmCancelRes !== null && (
+        <Dialog title={`Hủy giữ chỗ ${confirmCancelRes}?`} onClose={() => setConfirmCancelRes(null)} label="Xác nhận hủy giữ chỗ">
+          <p style={{ fontSize: 14, margin: '0 0 12px' }}>Chỗ giữ sẽ được trả về bãi. Khách cần đặt lại từ đầu.</p>
+          <div className="dialog-foot">
+            <button className="btn btn-neutral" onClick={() => setConfirmCancelRes(null)}>Giữ lại</button>
+            <button className="btn btn-danger" disabled={resBusy} onClick={() => void handleCancelTodayRes(confirmCancelRes)}>
+              {resBusy ? 'Đang hủy…' : 'Xác nhận hủy'}
+            </button>
+          </div>
+        </Dialog>
+      )}
+        </>
       ) : (
         <div className="two-col">
           <div className="card" role="tabpanel" aria-label="Form check-out">
@@ -399,7 +505,11 @@ export function SessionsPage(): JSX.Element {
                 <>
                   <div className="row"><span>Mã vé</span><span className="mono">{serverFee.ticket_code}</span></div>
                   {serverFee.uses_monthly_pass ? (
-                    <div className="row"><span>Vé tháng còn hiệu lực{serverFee.pass_code ? ` (${serverFee.pass_code})` : ''}</span><span className="mono">{formatVND(0)}</span></div>
+                    <>
+                      <div className="row"><span>Vé tháng còn hiệu lực{serverFee.pass_code ? ` (${serverFee.pass_code})` : ''}</span><span className="mono">{formatVND(0)}</span></div>
+                      {/* FE-035 NEW-QA3 (entry-rule M1 BE-027): vé còn hạn lúc vào → miễn cả lượt kể cả hết hạn lúc ra. */}
+                      <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '4px 0 0' }}>Miễn cả lượt theo vé còn hạn lúc vào (dù hết hạn lúc ra). Vé bị hủy/khóa thì thu như thường.</p>
+                    </>
                   ) : serverFee.applied_daily_rate ? (
                     <div className="row"><span>Qua đêm / ≥12 giờ — áp giá ngày{serverFee.day_count > 1 ? ` × ${serverFee.day_count} ngày` : ''}</span><span className="mono">{formatVND(serverFee.gross_fee)}</span></div>
                   ) : (
@@ -427,6 +537,10 @@ export function SessionsPage(): JSX.Element {
                       {fee.lines.map((l, i) => (
                         <div className="row" key={i}><span>{l.label}</span><span className="mono">{formatVND(l.amount)}</span></div>
                       ))}
+                      {/* FE-035 NEW-QA3: local preview vé tháng cũng giải thích entry-rule M1 (khớp server). */}
+                      {selected?.monthly_pass_id !== null && (
+                        <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '4px 0 0' }}>Miễn cả lượt theo vé còn hạn lúc vào (dù hết hạn lúc ra). Vé bị hủy/khóa thì thu như thường.</p>
+                      )}
                       {(Number(discount) || 0) > 0 && (
                         <div className="row"><span>Giảm giá</span><span className="mono">−{formatVND(Number(discount))}</span></div>
                       )}
@@ -449,13 +563,23 @@ export function SessionsPage(): JSX.Element {
 
       {receipt && (
         <Dialog title="Thu phí thành công" onClose={() => setReceipt(null)} label="Hóa đơn">
-          <div className="receipt">
+          {/* FE-034 L1: vùng in thật — CSS `@media print` chỉ hiện .print-area. */}
+          <div className="receipt print-area" aria-label="Phiếu thu giữ xe">
+            <h3 style={{ margin: '0 0 8px', fontSize: 16, textAlign: 'center' }}>{lotName}</h3>
+            <p style={{ margin: '0 0 8px', fontSize: 12, textAlign: 'center' }}>PHIẾU THU GIỮ XE</p>
             <div className="row"><span>Vé</span><span className="mono">{receipt.session.ticket_code}</span></div>
+            <div className="row"><span>Biển số</span><span className="mono">{receipt.plate}</span></div>
+            <div className="row"><span>Giờ ra</span><span className="mono">{receipt.session.check_out_at ? formatDateTime(receipt.session.check_out_at) : '—'}</span></div>
             <div className="row"><span>Thực thu</span><span className="total">{formatVND(receipt.amount)}</span></div>
+            <div className="row"><span>Thu ngân</span><span>{fullName || '—'}</span></div>
+            {/* FE-035 NEW-QA3: hóa đơn free-nhờ-vé giải thích entry-rule M1 (vào lúc vé còn hạn → miễn cả lượt). */}
+            {receipt.session.monthly_pass_id !== null && (
+              <p style={{ margin: '8px 0 0', fontSize: 12 }}>Vào lúc vé còn hạn → miễn phí cả lượt ra.</p>
+            )}
           </div>
-          <div className="dialog-foot">
+          <div className="dialog-foot no-print">
             <button className="btn btn-neutral" onClick={() => setReceipt(null)}>Đóng</button>
-            <Button onClick={() => { setReceipt(null); pushToast('success', 'Đã gửi lệnh in vé'); }}>In vé</Button>
+            <Button onClick={() => window.print()}>In vé</Button>
           </div>
         </Dialog>
       )}

@@ -1041,3 +1041,122 @@ DB packaged app nằm ở `<userData>/parking.db`.
   `needRestart` + mọi IPC sau đó yêu cầu restart.
 - **Status: verified** (logic + types + DB + IPC runtime đều chạy thật; chỉ
   chưa test GUI click-through end-to-end).
+
+## BE-027 — Fix review-staff RV-003 phía main (H1, H5–H7, M1–M7)
+
+- QUYẾT ĐỊNH LƯU TRỮ M1 (chốt rule, spec không chốt): vé tháng gắn lúc check-in
+  (`monthly_pass_id` snapshot) được **miễn cả lượt NẾU còn hạn tại lúc vào**
+  (`start_date <= date(check_in_at) <= end_date`) — kể cả vé hết hạn giữa chừng
+  lúc ra. Ngoại lệ: vé đã hủy/khóa (`cancelled`/`suspended`) → mất ưu đãi, thu
+  phí như thường. Đã ghi rõ trong `api-contract.md` §8 + message code comment.
+- H1 (`src/main/fee-calculator.ts`): `minutes <= grace` → **miễn phí 0đ**
+  (`billedHours = 0`, `gross = 0`) thay vì tính 1 giờ như cũ. Grace đọc từ
+  settings (`fee_grace_minutes`, default 30) — nguồn chuẩn duy nhất; UI render
+  copy miễn phí từ settings. Spec test cập nhật: 30p → 0đ + case mới
+  (20p → 0đ; 31p → 1 giờ; grace custom 10p: 20p → 1 giờ).
+- H5: `isUniqueViolation()` + `runWithCodeRetry(fn, msg)` (tối đa 5 lần) bọc
+  mọi transaction sinh mã COUNT-based (check-in, `sellPass`, `customer:pass-request`,
+  `customer:reserve`) — mã sinh TRONG transaction nên thử lại đọc COUNT mới;
+  hết retry mới báo "Trùng mã vé/giữ chỗ — vui lòng thử lại" (thay vì lỗi chung
+  chung). Lưu ý đã phát hiện khi verify: backdate `check_in_at` tay làm COUNT
+  ngày giảm → tái dùng mã (production check-in luôn = now + sessions append-only
+  nên mã đơn điệu theo ngày, không ảnh hưởng).
+- H6: `sellPass` clash mở rộng `status IN ('active','pending')` + overlap chính
+  xác (`NOT (end < newStart OR start > newEnd)`, giữ zone-scope cũ) — pending
+  → message "đã có vé chờ xác nhận — duyệt/từ chối trước"; `passes:confirm`
+  approve kiểm tra lại active chồng cùng transaction (trừ chính vé này).
+- H7/M4: DB (`specs/schema.sql` v011 + `specs/migration-011-pass-cancel-reason.sql`
+  mới): `monthly_passes` + cột NULLABLE `cancel_reason` TEXT; bảng mới
+  `pass_refunds` (append-only: `monthly_pass_id` RESTRICT, `amount >= 0`,
+  method whitelist, `reason`) — bảng RIÊNG để giữ `payments` append-only +
+  `v_revenue_daily` nguyên vẹn (không chèn payment âm). `src/main/db.ts` →
+  `runMigration011()` sau 010 (detect đủ cột+bảng → skip; strip STEP 1 + bỏ qua
+  `duplicate column` khi chạy dở — idempotent 2 lớp, `.bak-011`,
+  `foreign_key_check`). Handler `passes:cancel` (staff): `pending` → hủy +
+  persist lý do; `active` → BẮT BUỘC `reason` + (khi ĐÃ thu: `refund_method` +
+  `refund_amount` 0..giá vé → INSERT `pass_refunds` cùng transaction);
+  `expired`/`suspended`/`cancelled` → từ chối. `passes:confirm` reject persist
+  `cancel_reason` (tối đa 500 ký tự cả 2 kênh); customer tự hủy pending persist
+  lý do như cũ + cột mới.
+- M2: check-in bằng `reservation_code` BẮT BUỘC đối soát SĐT kể cả xe chưa từng
+  vào bãi (`owner_phone` input normalize so với snapshot; thiếu → "yêu cầu nhập
+  đúng SĐT đã đặt", lệch → "không thuộc xe này").
+- M3: `passes:renew` từ chối vé `pending` ("đang chờ xác nhận — duyệt/từ chối
+  trước"), không đẻ vé thứ hai.
+- M5: `attendance:check-in` nhận thêm `work_date?` (CHỈ admin) — bù "Vào ca":
+  `check_in_at` = giờ bắt đầu ca ngày bù, status luôn `late`, trùng ca/ngày →
+  "không thể bù đè"; staff gửi `work_date` → từ chối. Vào ca cũng chạy
+  `sweepExpiredReservations` (H4: ca ít check-in không treo `reserved`).
+- H4: kênh mới `reservations:today {search?, status?, limit?=100/max200}`
+  (staff + flag `reservation`) → giữ chỗ hôm nay (code/phone/plate/status +
+  khu/chỗ), gồm mã qua đêm từ hôm qua còn hiệu lực; sweep trước khi đọc.
+- M6: `sessions:active`, `sessions:history`, `vehicles:find` thêm
+  `requirePerm(d, 'checkin')` (admin luôn qua; staff bị thu flag →
+  `NO_PERMISSION:checkin`, kể cả devtools).
+- M7: `passes:list`, `activity:list` (3 nhánh UNION), `customer:sessions` escape
+  LIKE (`escapeLike` + `ESCAPE '\\'`) như `reports:transactions` — tìm `%` chỉ
+  ra row chứa `%`.
+- Types (`src/shared/types.ts`): `MonthlyPass.cancel_reason`, `PassRefund`,
+  `PassCancelInput` (+ `ApiMap passes:cancel`), `AttendanceCheckInInput.work_date`,
+  `ReservationsTodayInput/Row/Output` (+ `ApiMap reservations:today`).
+  Preload generic — không sửa. Contract: `api-contract.md` §7/§8/§13/§14.
+
+### Verification (BE-027)
+
+- `npx tsc --noEmit` → **pass**; `npm run build` → **pass**;
+  `vitest fee-calculator` → **12/12 pass** (20p→0đ, 31p→1h, grace custom).
+- DB-level 17/17 **pass** (python sqlite3, script ngoài repo đã xóa): fresh
+  bootstrap có cột + bảng + index; cancel/refund SQL đúng; CHECK từ chối method
+  lạ/`None`/tiền âm; H6 overlap/disjoint/zone-scope đúng; M1 entry-rule đúng;
+  migration-011 trên DB cũ → cột+bảng, strip re-exec idempotent, full re-exec
+  báo `duplicate column` (đúng như runner strip).
+- IPC-level 31/31 **pass** (handlers thật đã capture, stub electron, DB tạm,
+  script ngoài repo đã xóa): H1 20p→0đ/31p→20000; pending→sell chặn +
+  renew chặn + approve chặn chồng; H7 thiếu lý do/thiếu refund/quá giá chặn,
+  đủ → `pass_refunds` + `cancel_reason`; expired chặn; M1 hết hạn giữa lượt
+  free + cancelled mất ưu đãi; M2 sai/thiếu SĐT chặn, đúng (normalize) qua;
+  H4 today thấy mã; M6 3 kênh chặn `NO_PERMISSION:checkin`; M7 `%` chỉ ra 1 vé
+  `A%B`; M5 admin bù late + trùngreject + staff reject.
+- H5 retry logic: code-review (race single-writer + retry đọc COUNT mới sau
+  commit); chưa tái hiện race 2 quầy thật (cần 2 máy cùng lúc).
+- **Status: verified** (chỉ chưa test GUI click-through end-to-end).
+
+## BE-028 — Kênh staff hủy giữ chỗ hộ khách (NEW-QA1 review-staff, nối DS-018)
+
+- Vấn đề (NEW-QA1): nút "Hủy" ở card "Giữ chỗ hôm nay" đấu nhầm kênh
+  `customer:reserve-cancel` (mine-only: lookup `code + user_id(NV)` → miss →
+  toast "Không tìm thấy mã đặt chỗ của bạn", chỗ giữ không được giải phóng).
+  BE-027 §H4 chỉ thêm kênh đọc `reservations:today`, chưa có kênh hủy cho staff.
+- Kênh mới `reservations:cancel {code}` (`src/main/ipc-handlers.ts`, sau
+  `reservations:today`): guard `staff` + `requirePerm(d, 'reservation')`
+  (mirror `reservations:today`); hủy BẤT KỲ mã nào (lookup `code` thuần, không
+  mine-only); `sweepExpiredReservations` chạy trước khi hủy (mã quá hạn →
+  `expired` với message đúng); chỉ `pending` được hủy — `completed` (đã
+  check-in dùng mã) → "đã được sử dụng (check-in) — không thể hủy";
+  `expired`/`cancelled` → từ chối rõ lý do; transaction `UPDATE cancelled` +
+  trả spot giữ về `available` (guard `reserved`); `cancelReservationReminder`
+  (BE-021 E2) như kênh customer; trả `ok(row, "Đã hủy giữ chỗ ${code}.")`.
+  Luồng customer hiện tại (`customer:reserve-cancel`) KHÔNG đổi.
+- Lưu ý "log activity" trong contract: `activity:list` là UNION read-only
+  (không có bảng audit để INSERT) nên không persist log riêng — ca sau tra lại
+  qua `reservations:today` (status `cancelled` + spot đã trả về). Cần audit
+  chi tiết (ai hủy lúc nào) → task riêng thêm bảng (ngoài scope BE-028).
+- Types (`src/shared/types.ts`): `ReservationsCancelInput { code: string }` +
+  `ApiMap 'reservations:cancel'`. Preload generic — không sửa. Contract:
+  `api-contract.md` §13 (+ `ReservationsCancelInput`).
+
+### Verification (BE-028)
+
+- `npx tsc --noEmit` → **pass**.
+- IPC-level qua vitest KHÔNG chạy được: `better-sqlite3.node` biên dịch cho
+  Electron (NODE_MODULE_VERSION 130), Node hệ thống cần 137 — lỗi load native
+  module ở mọi test chạm DB (không phải lỗi code mới; BE-027 chạy được nhờ
+  script ngoài repo + rebuild tương thích lúc đó).
+- Thay thế bằng SQL-level 8/8 **pass** (`node:sqlite`, script tạm đã xóa):
+  staff lookup mã pending của khách khác (không mine-only) → `cancelled` +
+  spot `reserved → available`; mã `completed` → guard từ chối + row nguyên
+  vẹn; mã lạ → miss; mã quá hạn → sweep `expired` + spot trả về.
+- Guard `staff` + flag `reservation` + message Việt review bằng đọc code
+  (mirror `reservations:today` đã verify BE-027).
+- **Status: partially_verified** (chưa click-through Electron thật: bấm Hủy ở
+  card giữ chỗ hôm nay sau khi FE chuyển sang kênh mới).

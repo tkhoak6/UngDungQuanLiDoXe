@@ -72,7 +72,23 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
   const [formOpen, setFormOpen] = useState(false);
   const [renewTarget, setRenewTarget] = useState<MonthlyPass | null>(null);
   const [cancelTarget, setCancelTarget] = useState<MonthlyPass | null>(null);
-  const [cancelReason, setCancelReason] = useState('Xe bán / đổi chủ');
+  // FE-034 H7/M4: lý do hủy bắt buộc (text, BE-027 persist `cancel_reason`);
+  // vé active đã thu → bắt chọn hoàn tiền (số tiền + hình thức → `pass_refunds`).
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [refundNeeded, setRefundNeeded] = useState(true);
+  const [refundAmount, setRefundAmount] = useState('');
+  const [refundMethod, setRefundMethod] = useState<PaymentMethod>('cash');
+
+  function openCancel(p: MonthlyPass): void {
+    setCancelTarget(p);
+    setCancelReason('');
+    setCancelError(null);
+    // Vé active (đã thu tiền) → mặc định hoàn đủ giá vé; đổi ý được.
+    setRefundNeeded(p.status === 'active');
+    setRefundAmount(String(p.price));
+    setRefundMethod('cash');
+  }
 
   // form fields
   const [customerName, setCustomerName] = useState('');
@@ -221,19 +237,46 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
 
   async function handleCancel(): Promise<void> {
     if (!cancelTarget) return;
-    const res = await callApi((a) => a.cancelPass(cancelTarget.pass_code, cancelReason), () => mockApi.cancelPass(cancelTarget.pass_code));
+    // FE-034 H7/M4: lý do bắt buộc (đối soát ca sau); vé active đã thu thì
+    // số tiền hoàn bắt buộc (0 = bút toán điều chỉnh không hoàn tiền mặt).
+    const reason = cancelReason.trim();
+    if (!reason) {
+      setCancelError('Vui lòng nhập lý do hủy để ca sau đối soát được.');
+      return;
+    }
+    if (reason.length > 200) {
+      setCancelError('Lý do tối đa 200 ký tự.');
+      return;
+    }
+    const isPaidActive = cancelTarget.status === 'active';
+    let refund: { amount: number; method: PaymentMethod } | null = null;
+    if (isPaidActive && refundNeeded) {
+      const amt = Number(refundAmount);
+      if (!Number.isInteger(amt) || amt < 0 || amt > cancelTarget.price) {
+        setCancelError(`Số tiền hoàn phải là số nguyên 0–${formatVND(cancelTarget.price)}.`);
+        return;
+      }
+      refund = { amount: amt, method: refundMethod };
+    }
+    setCancelError(null);
+    const res = await callApi(
+      (a) => a.cancelPass(cancelTarget.pass_code, reason, refund),
+      () => mockApi.cancelPass(cancelTarget.pass_code, reason, refund),
+    );
     if (!res.ok) {
       pushToast('danger', res.error ?? 'Hủy vé thất bại');
       return;
     }
     setCancelTarget(null);
-    pushToast('success', `Đã hủy vé ${cancelTarget.pass_code} — lý do: ${cancelReason}`);
+    pushToast('success', isPaidActive && refund
+      ? `Đã hủy vé ${cancelTarget.pass_code} — hoàn ${formatVND(refund.amount)} (${refund.method}). Lý do: ${reason}`
+      : `Đã hủy vé ${cancelTarget.pass_code} — lý do: ${reason}`);
     void load();
   }
 
-  // FE-014: staff duyệt/từ chối vé pending (passes:confirm). Approve thu tiền
-  // tại quầy (payment_method) trong cùng transaction backend; reject echo lý
-  // do vào message (KHÔNG persist — cùng quy ước passes:cancel).
+  // FE-014 + FE-034 M4: staff duyệt/từ chối vé pending (passes:confirm).
+  // Approve thu tiền tại quầy (payment_method) trong cùng transaction backend;
+  // reject bắt buộc lý do — BE-027 persist vào `cancel_reason` để ca sau tra lại.
   async function handleConfirm(action: 'approve' | 'reject'): Promise<void> {
     const target = action === 'approve' ? approveTarget : rejectTarget;
     if (!target) return;
@@ -352,7 +395,13 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
                     <td className="mono">{plates[p.pass_code] ?? lookupPassPlate(p.pass_code) ?? '—'}</td>
                     <td>{p.zone_id === null ? 'Mọi khu' : (zones.find((z) => z.id === p.zone_id)?.code ?? `Khu ${p.zone_id}`)}</td>
                     <td className="mono" style={{ fontSize: 12 }}>{formatDateShort(p.start_date)} → {formatDateShort(p.end_date)}</td>
-                    <td><Badge tone={tone}>{passLabel(p, d)}</Badge></td>
+                    <td>
+                      <Badge tone={tone}>{passLabel(p, d)}</Badge>
+                      {/* FE-034 M4: lịch sử hiện lý do hủy/từ chối để ca sau tra lại. */}
+                      {(p.status === 'cancelled' && p.cancel_reason) && (
+                        <div style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 4 }}>Lý do: {p.cancel_reason}</div>
+                      )}
+                    </td>
                     <td className="row-actions" onClick={(e) => e.stopPropagation()}>
                       {p.status === 'pending' ? (
                         <>
@@ -380,7 +429,12 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
                       ) : (
                         <>
                           <button className="btn btn-neutral btn-sm" onClick={() => openRenew(p)}>Gia hạn</button>{' '}
-                          <button className="icon-btn" title="Hủy vé" aria-label={`Hủy vé ${p.pass_code}`} onClick={() => setCancelTarget(p)}><Trash2 size={16} strokeWidth={2} aria-hidden="true" /></button>
+                          {/* FE-034 H7: chỉ vé active (đã thu) mới được hủy
+                              kiểu hoàn tiền; expired/suspended/cancelled ẩn
+                              nút Hủy (backend cũng từ chối). */}
+                          {p.status === 'active' && (
+                            <button className="icon-btn" title="Hủy vé" aria-label={`Hủy vé ${p.pass_code}`} onClick={() => openCancel(p)}><Trash2 size={16} strokeWidth={2} aria-hidden="true" /></button>
+                          )}
                         </>
                       )}
                     </td>
@@ -398,6 +452,10 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
           <p style={{ fontSize: 16, margin: '0 0 4px' }}><strong>{detail.customer_name}</strong> · {detail.customer_phone}</p>
           <p className="mono" style={{ fontSize: 14 }}>Hiệu lực: {formatDateShort(detail.start_date)} → {formatDateShort(detail.end_date)}</p>
           <p className="mono" style={{ fontSize: 14 }}>Giá: {formatVND(detail.price)}</p>
+          {/* FE-034 M4: lý do hủy/từ chối (persist BE-027) — ca sau tra lại được. */}
+          {detail.cancel_reason && (
+            <p style={{ fontSize: 14, margin: '4px 0 0' }}>Lý do hủy/từ chối: <strong>{detail.cancel_reason}</strong></p>
+          )}
           <div style={{ margin: '8px 0' }}><Badge tone={passTone(detail, daysUntil(detail.end_date))}>{passLabel(detail, daysUntil(detail.end_date))}</Badge></div>
           <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
             <Button onClick={() => { const p = detail; setDetail(null); openRenew(p); }}>Gia hạn</Button>
@@ -469,15 +527,53 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
 
       {cancelTarget && (
         <Dialog title={`Hủy vé ${cancelTarget.pass_code}?`} onClose={() => setCancelTarget(null)} label="Xác nhận hủy vé tháng">
-          <div className="field">
-            <label htmlFor="cancel-reason">Lý do hủy *</label>
-            <select id="cancel-reason" className="select" value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} aria-describedby="cancel-guard">
-              <option>Xe bán / đổi chủ</option>
-              <option>Khách yêu cầu hoàn tiền</option>
-              <option>Vi phạm nội quy</option>
-            </select>
-            <span id="cancel-guard" className="field-hint">Hủy vé cần lý do để đối soát. Không xóa dữ liệu đã thu.</span>
-          </div>
+          {cancelTarget.status === 'active' && (
+            <div style={{ marginBottom: 12 }}>
+              <Alert tone="warning">
+                Vé đang hiệu lực, đã thu {formatVND(cancelTarget.price)} — hủy sẽ ghi bút toán hoàn tiền để ca sau đối soát.
+              </Alert>
+            </div>
+          )}
+          {cancelError && <div style={{ marginBottom: 12 }}><Alert tone="danger">{cancelError}</Alert></div>}
+          <Field
+            label="Lý do hủy *"
+            value={cancelReason}
+            onChange={(e) => setCancelReason(e.target.value)}
+            placeholder="VD: Xe bán / đổi chủ, khách yêu cầu hoàn tiền"
+            hint="Bắt buộc — được lưu vào vé để ca sau đối soát."
+          />
+          {cancelTarget.status === 'active' && (
+            <>
+              <div className="field">
+                <label id="cancel-refund">Hoàn tiền *</label>
+                <div className="seg" role="group" aria-labelledby="cancel-refund">
+                  <button type="button" aria-pressed={refundNeeded} onClick={() => setRefundNeeded(true)}>Hoàn tiền</button>
+                  <button type="button" aria-pressed={!refundNeeded} onClick={() => setRefundNeeded(false)}>Không hoàn</button>
+                </div>
+                <span className="field-hint">Không hoàn = bút toán điều chỉnh (ghi nhận lý do, không chi tiền mặt).</span>
+              </div>
+              {refundNeeded && (
+                <>
+                  <Field
+                    label="Số tiền hoàn (VND) *"
+                    inputMode="numeric"
+                    value={refundAmount}
+                    onChange={(e) => setRefundAmount(e.target.value)}
+                    hint={`Tối đa ${formatVND(cancelTarget.price)} (giá vé đã thu). 0 = điều chỉnh không chi tiền.`}
+                  />
+                  <div className="field">
+                    <label htmlFor="cancel-refund-method">Hình thức hoàn *</label>
+                    <select id="cancel-refund-method" className="select" value={refundMethod} onChange={(e) => setRefundMethod(e.target.value as PaymentMethod)}>
+                      <option value="cash">Tiền mặt</option>
+                      <option value="transfer">Chuyển khoản</option>
+                      <option value="card">Thẻ</option>
+                      <option value="e_wallet">Ví điện tử</option>
+                    </select>
+                  </div>
+                </>
+              )}
+            </>
+          )}
           <div className="dialog-foot">
             <button className="btn btn-neutral" onClick={() => setCancelTarget(null)}>Giữ vé</button>
             <button className="btn btn-danger" onClick={() => void handleCancel()}>Xác nhận hủy</button>
@@ -534,7 +630,7 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
               onChange={(e) => setRejectReason(e.target.value)}
               placeholder="VD: Khu đã hết chỗ vé tháng"
             />
-            <span className="field-hint">Lý do chỉ hiện trong thông báo, không lưu vào vé.</span>
+            <span className="field-hint">Lý do được lưu vào vé để ca sau đối soát (không chỉ hiện trong thông báo).</span>
           </div>
           <div className="dialog-foot">
             <button className="btn btn-neutral" onClick={() => setRejectTarget(null)}>Giữ vé</button>

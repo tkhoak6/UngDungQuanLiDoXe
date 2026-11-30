@@ -6,7 +6,7 @@
 // IMPORTANT: this file must NOT `declare global Window.api` — preload already
 // declares it as ParkingApi. We access it structurally to avoid conflicts.
 
-import type { ApiMap, IpcChannel, VehicleType } from '../../shared/types';
+import type { ApiMap, IpcChannel, ReservationTodayRow, VehicleType } from '../../shared/types';
 import type {
   ActivityListInput,
   ActivityRow,
@@ -25,6 +25,7 @@ import type {
   CheckInInput,
   CheckOutInput,
   CustomerPassRequestInput,
+  CustomerReservationRow,
   CustomerReservationsInput,
   CustomerReservationsOutput,
   CustomerReserveInput,
@@ -120,7 +121,13 @@ export interface RendererApi {
   listPasses(): Promise<ApiResult<MonthlyPass[]>>;
   createPass(input: CreatePassInput): Promise<ApiResult<MonthlyPass>>;
   renewPass(passCode: string, months: 1 | 3 | 6 | 12): Promise<ApiResult<MonthlyPass>>;
-  cancelPass(passCode: string, reason: string): Promise<ApiResult<void>>;
+  // FE-034 H7: hủy vé active đã thu → bắt chọn hoàn tiền + lý do. `refund`
+  // gửi kèm `refund_amount`/`refund_method` theo contract BE-027 (backend cũ
+  // bỏ qua field lạ — vẫn hủy + lưu reason như cũ).
+  cancelPass(passCode: string, reason: string, refund?: { amount: number; method: PaymentMethod } | null): Promise<ApiResult<void>>;
+  // FE-034 H4: quầy tra giữ chỗ hôm nay (kênh mới `reservations:today`,
+  // BE-027 làm thật — staff: code/phone/plate/status; browser-dev → mock).
+  todayReservations(search?: string): Promise<ApiResult<ReservationTodayRow[]>>;
   revenue(from: string, to: string): Promise<ApiResult<{ daily: import('../types').RevenueDaily[]; sessions: import('../types').SessionsDaily[] }>>;
   dashboard(): Promise<ApiResult<DashboardSummary>>;
   previewFee(ticketCode: string, discountAmount?: number): Promise<ApiResult<FeePreview>>;
@@ -171,6 +178,11 @@ export interface RendererApi {
   reserve(input: CustomerReserveInput): Promise<ApiResult<Reservation>>;
   myReservations(input?: CustomerReservationsInput): Promise<ApiResult<CustomerReservationsOutput>>;
   cancelReservation(code: string): Promise<ApiResult<Reservation>>;
+  // FE-035 NEW-QA1 (nối BE-028 `reservations:cancel`, song song): staff hủy
+  // giữ chỗ hôm nay — guard staff + flag `reservation` (sweep + trả spot về
+  // `available`). KHÁC `cancelReservation` (customer mine-only
+  // `customer:reserve-cancel`). Backend trả message Việt khi mã đã check-in
+  // (completed) — UI hiện thẳng `res.error`.
   // Staff area S3 (spec staff-area.md §S3, nối BE-013): ca + chấm công.
   // staff KHÔNG bao giờ gửi staff_id (chấm hộ là admin-only, UI này không
   // có luồng đó — backend ép me.id).
@@ -463,6 +475,22 @@ const backendApi: RendererApi = {
     return toResult(res);
   },
 
+  // FE-034 H4: quầy tra giữ chỗ hôm nay (kênh `reservations:today`, BE-027 —
+  // đã có trong shared ApiMap: sweep hết hạn trước khi đọc + gồm mã qua đêm
+  // còn hiệu lực). Backend cũ chưa có kênh → invoke fail → lỗi thân thiện.
+  async todayReservations(search?: string): Promise<ApiResult<ReservationTodayRow[]>> {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke(
+        'reservations:today',
+        search?.trim() ? { search: search.trim() } : {},
+      );
+      if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Không tải được giữ chỗ hôm nay' };
+      return { ok: true, data: res.data.rows };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không tải được giữ chỗ hôm nay' };
+    }
+  },
+
   // Activity log (màn "Nhật ký", IPC `activity:list`). Callers pass
   // staff_id explicitly: staff pages MUST force staff_id = me.id (backend
   // enforces mine_only regardless — see spec §1).
@@ -504,8 +532,12 @@ const backendApi: RendererApi = {
     return { ok: true, data: res.data.pass };
   },
 
-  async cancelPass(passCode, reason) {
-    const res = await (getBridge() as InvokeBridge).invoke('passes:cancel', { pass_code: passCode, reason });
+  async cancelPass(passCode, reason, refund = null) {
+    const res = await (getBridge() as InvokeBridge).invoke('passes:cancel', {
+      pass_code: passCode,
+      reason,
+      ...(refund ? { refund_amount: refund.amount, refund_method: refund.method } : {}),
+    });
     if (!res.success) return { ok: false, error: res.message ?? 'Hủy vé thất bại' };
     // Customer hủy đăng ký pending của mình → dọn store badge "Chờ xác nhận".
     removeMyPassRequest(passCode);
@@ -670,6 +702,16 @@ const backendApi: RendererApi = {
   async cancelReservation(code: string) {
     const res = await (getBridge() as InvokeBridge).invoke('customer:reserve-cancel', { code });
     return toResult(res);
+  },
+
+  // FE-036 (nối DS-019): staff hủy giữ chỗ hôm nay qua ApiMap typed.
+  async cancelTodayReservation(code: string): Promise<ApiResult<Reservation>> {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('reservations:cancel', { code });
+      return toResult(res);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không hủy được giữ chỗ — vui lòng thử lại' };
+    }
   },
 
   // FE-019 S3 (nối BE-013): 6 IPC ca + chấm công. Renderer KHÔNG gửi

@@ -86,6 +86,20 @@ const MIGRATION_009_BACKUP_SUFFIX = '.bak-009';
 const MIGRATION_010_FILE = 'migration-010-must-change-password.sql';
 const MIGRATION_010_BACKUP_SUFFIX = '.bak-010';
 
+const MIGRATION_011_FILE = 'migration-011-pass-cancel-reason.sql';
+const MIGRATION_011_BACKUP_SUFFIX = '.bak-011';
+
+function needsMigration011(db: AppDb): boolean {
+  // DB mới (bootstrap schema.sql đã gộp v011) có đủ cột + bảng → skip.
+  // DB cũ thiếu ≥1 trong 2 → migrate phần còn thiếu.
+  const cols = db.prepare(`SELECT name FROM pragma_table_info('monthly_passes')`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'cancel_reason')) return true;
+  const tbl = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pass_refunds'`)
+    .get() as { name: string } | undefined;
+  return !tbl;
+}
+
 function needsMigration010(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v010) có sẵn cột → skip.
   // DB cũ thiếu cột → migrate (1 ALTER + backfill placeholder).
@@ -458,6 +472,50 @@ function runMigration010(db: AppDb, dbFilePath: string): void {
   if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 010');
 }
 
+/**
+ * Migration 011 — lý do hủy/từ chối vé + bảng hoàn tiền (RV-003 M4/H7 / BE-027).
+ * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v011).
+ * Idempotent 2 lớp: runner detect đủ (cột cancel_reason + bảng pass_refunds)
+ * thì skip (chính); exec strip block STEP 1 khi cột đã có + bọc try/catch
+ * `duplicate column name` (phụ — SQLite không có ADD COLUMN IF NOT EXISTS;
+ * CREATE TABLE/INDEX toàn IF NOT EXISTS nên chạy N lần không lỗi).
+ * Backup file-level `.bak-011` trước khi chạy. Sau exec: foreign_key_check.
+ */
+function runMigration011(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration011(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_011_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_011_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_011_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  const cols = new Set(
+    (db.prepare(`SELECT name FROM pragma_table_info('monthly_passes')`).all() as Array<{ name: string }>).map((r) => r.name),
+  );
+  const strip = (s: string, b: string, e: string): string => {
+    const B = '\n-- <' + b + '>';
+    const E = '\n-- <' + e + '>';
+    const i = s.indexOf(B);
+    const j = s.indexOf(E);
+    return i < 0 || j < 0 ? s : s.slice(0, i) + s.slice(j + E.length);
+  };
+  let run = sql;
+  if (cols.has('cancel_reason')) run = strip(run, 'STEP1-CANCEL-REASON-BEGIN', 'STEP1-CANCEL-REASON-END');
+  try {
+    db.exec(run);
+  } catch (e) {
+    if (e instanceof Error && /duplicate column name/i.test(e.message)) return;
+    throw e;
+  }
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 011');
+}
+
 export function openDatabase(dbFilePath: string): AppDb {
   const dir = path.dirname(dbFilePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -485,6 +543,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration008(db, dbFilePath);
     runMigration009(db, dbFilePath);
     runMigration010(db, dbFilePath);
+    runMigration011(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list

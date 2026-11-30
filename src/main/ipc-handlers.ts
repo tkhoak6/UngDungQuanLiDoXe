@@ -73,6 +73,8 @@ import {
   type MonthlyPass,
   type NotifyTestInput,
   type ParkingSession,
+  type PassCancelInput,
+  type PassRefund,
   type ParkingSpot,
   type ParkingZone,
   type QrPayloadOutput,
@@ -84,6 +86,10 @@ import {
   type PaymentMethod,
   type Reservation,
   type ReservationStatus,
+  type ReservationTodayRow,
+  type ReservationsCancelInput,
+  type ReservationsTodayInput,
+  type ReservationsTodayOutput,
   type RevenueDaily,
   type RoleName,
   type SessionsDaily,
@@ -333,6 +339,31 @@ function findValidPass(db: AppDb, vehicleId: number, zoneId: number, nowUtc: str
  */
 function escapeLike(s: string): string {
   return s.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+// ---- helpers (BE-027 H5) ---
+
+/** Nhận diện lỗi UNIQUE (mã vé/mã giữ chỗ sinh bằng COUNT bị trùng lúc đông xe). */
+function isUniqueViolation(e: unknown): boolean {
+  return e instanceof Error && /UNIQUE constraint failed/i.test(e.message);
+}
+
+/**
+ * Chạy transaction sinh mã COUNT-based với retry khi dính UNIQUE (H5):
+ * 2 quầy bấm cùng 1 giây → cùng COUNT → cùng mã → 1 bên rớt UNIQUE.
+ * Vì mã sinh TRONG transaction nên lần thử lại COUNT đọc số mới.
+ * Hết 5 lần mới báo lỗi Việt "trùng mã — bấm lại" thay vì lỗi chung chung.
+ */
+function runWithCodeRetry<T>(fn: () => T, busyMessage: string): T {
+  const MAX_CODE_RETRY = 5;
+  for (let attempt = 0; attempt < MAX_CODE_RETRY; attempt++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!isUniqueViolation(e)) throw e;
+    }
+  }
+  throw new AppError(busyMessage);
 }
 
 /**
@@ -593,13 +624,17 @@ export function registerIpcHandlers(db: AppDb): void {
         throw new AppError(`Mã ${r.code} giữ cho biển số ${r.license_plate} — không áp dụng cho xe này`);
       }
       // Verify phone: SĐT snapshot lúc đặt phải khớp chủ xe (chống dùng ké mã người khác).
-      // Xe chưa tồn tại → bỏ qua (staff upsert rồi link vehicle_id sau).
+      // M2 (BE-027): kể cả xe CHƯA TỪNG vào bãi cũng BẮT BUỘC đối soát —
+      // staff phải nhập đúng SĐT đã đặt (input.owner_phone); thiếu/lệch → từ chối.
       const normPhone = (p: string | null | undefined): string => (p ?? '').trim().replace(/[\s.\-()]/g, '');
       const resPhone = normPhone(r.customer_phone);
       if (resPhone) {
         const veh = d.prepare(`SELECT owner_phone FROM vehicles WHERE license_plate = ?`).get(plate) as { owner_phone: string } | undefined;
         const ownerPhone = normPhone(veh?.owner_phone ?? input.owner_phone ?? '');
-        if (ownerPhone && ownerPhone !== resPhone) {
+        if (!ownerPhone) {
+          throw new AppError(`Mã ${r.code} yêu cầu nhập đúng SĐT đã đặt chỗ để đối soát`);
+        }
+        if (ownerPhone !== resPhone) {
           throw new AppError(`Mã ${r.code} không thuộc xe này — vui lòng đối soát tại quầy`);
         }
       }
@@ -675,7 +710,9 @@ export function registerIpcHandlers(db: AppDb): void {
       }
       return d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(r.lastInsertRowid) as ParkingSession;
     });
-    const session = checkIn();
+    // H5 (BE-027): retry khi dính UNIQUE(ticket_code) giờ cao điểm 2 quầy
+    // bấm cùng lúc (mã sinh bằng COUNT trong transaction nên thử lại đọc số mới).
+    const session = runWithCodeRetry(() => checkIn(), 'Trùng mã vé — vui lòng bấm lại');
     // BE-021 (E2): check-in bằng mã = consume → hủy lịch nhắc mã đó.
     if (held) {
       try {
@@ -703,11 +740,18 @@ export function registerIpcHandlers(db: AppDb): void {
     if (!s) throw new AppError('Không tìm thấy vé');
     if (s.status !== 'parked') throw new AppError('Vé đã được check-out');
     const outStr = sqliteNow(d);
+    // M1 (BE-027 — chốt rule): vé tháng gắn lúc check-in (snapshot
+    // monthly_pass_id) được MIỄN CẢ LƯỢT nếu còn hạn TẠI LÚC VÀO
+    // (start_date <= date(check_in_at) <= end_date) — kể cả vé hết hạn
+    // giữa chừng lúc ra. Ngoại lệ: vé đã hủy/khóa (cancelled/suspended)
+    // → mất ưu đãi, thu phí như thường.
     let pass: MonthlyPass | null = null;
     if (s.monthly_pass_id !== null) {
       const p = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(s.monthly_pass_id) as MonthlyPass | undefined;
-      const today = outStr.slice(0, 10);
-      if (p && p.status === 'active' && p.start_date <= today && p.end_date >= today) pass = p;
+      if (p && p.status !== 'cancelled' && p.status !== 'suspended') {
+        const entryDay = s.check_in_at.slice(0, 10);
+        if (p.start_date <= entryDay && entryDay <= p.end_date) pass = p;
+      }
     }
     const calc = calculateFee({
       checkInAt: s.check_in_at,
@@ -898,6 +942,9 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   register(db, 'sessions:active', 'staff', (d, input) => {
+    // M6 (BE-027): xem xe đang đỗ = hành động check-in — staff bị thu `checkin`
+    // không được xem (kể cả qua devtools/màn còn mở).
+    requirePerm(d, 'checkin');
     const rows =
       input.zone_id !== undefined
         ? d.prepare(`SELECT * FROM parking_sessions WHERE status = 'parked' AND zone_id = ? ORDER BY check_in_at`).all(input.zone_id)
@@ -905,6 +952,8 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(rows as ParkingSession[]);
   });
   register(db, 'sessions:history', 'staff', (d, input) => {
+    // M6 (BE-027): như sessions:active — tra lịch sử cần flag `checkin`.
+    requirePerm(d, 'checkin');
     const limit = Math.min(200, Math.max(1, input.limit ?? 50));
     const offset = Math.max(0, input.offset ?? 0);
     const conds: string[] = [];
@@ -929,6 +978,8 @@ export function registerIpcHandlers(db: AppDb): void {
 
   // ---- vehicles ----
   register(db, 'vehicles:find', 'staff', (d, input) => {
+    // M6 (BE-027): tra cứu xe cần flag `checkin` (đi ngược ý định khi thu quyền).
+    requirePerm(d, 'checkin');
     const plate = normalizePlate(input.license_plate);
     return ok((d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined) ?? null);
   });
@@ -944,8 +995,12 @@ export function registerIpcHandlers(db: AppDb): void {
       vals.push(input.status);
     }
     if (input.search) {
-      conds.push(`(customer_name LIKE ? OR pass_code LIKE ? OR EXISTS (SELECT 1 FROM vehicles v WHERE v.id = vehicle_id AND v.license_plate LIKE ?))`);
-      const like = `%${input.search.trim().toUpperCase()}%`;
+      // M7 (BE-027): escape LIKE + ESCAPE như reports:transactions (BE-026 L2) —
+      // tìm `%` ra đúng vé chứa `%`, không trả về toàn bộ bảng.
+      const like = `%${escapeLike(input.search.trim().toUpperCase())}%`;
+      conds.push(
+        `(customer_name LIKE ? ESCAPE '\\' OR pass_code LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM vehicles v WHERE v.id = vehicle_id AND v.license_plate LIKE ? ESCAPE '\\'))`,
+      );
       vals.push(like, like, like);
     }
     if (input.expiring_within_days !== undefined) {
@@ -965,16 +1020,31 @@ export function registerIpcHandlers(db: AppDb): void {
     }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(args.start_date)) throw new AppError('Ngày bắt đầu không hợp lệ (YYYY-MM-DD)');
     const plate = normalizePlate(args.plate);
-    // Duplicate guard: an active overlapping pass for same vehicle + zone scope blocks sale.
+    // H6 (BE-027): chặn bán chồng vé — cùng xe + cùng phạm vi zone mà đã có vé
+    // `active` HOẶC `pending` giao nhau (kể cả vé chờ xác nhận khách đăng ký
+    // online) thì từ chối. Gia hạn đúng luồng (start = ngày sau expiry cũ)
+    // không giao nhau nên vẫn qua được.
+    const [nsy, nsm, nsd] = args.start_date.split('-').map(Number);
+    const newEnd = new Date(Date.UTC(nsy, nsm - 1 + args.months, nsd)).toISOString().slice(0, 10);
     const clash = d
       .prepare(
-        `SELECT pass_code, end_date FROM monthly_passes mp JOIN vehicles v ON v.id = mp.vehicle_id
-         WHERE v.license_plate = ? AND mp.status = 'active' AND mp.end_date >= ?
+        `SELECT pass_code, end_date, status FROM monthly_passes mp JOIN vehicles v ON v.id = mp.vehicle_id
+         WHERE v.license_plate = ? AND mp.status IN ('active', 'pending')
+           AND NOT (mp.end_date < ? OR mp.start_date > ?)
            AND ((mp.zone_id IS NULL) OR (mp.zone_id = ?) OR (? IS NULL))
          LIMIT 1`,
       )
-      .get(plate, args.start_date, args.zone_id, args.zone_id) as { pass_code: string; end_date: string } | undefined;
-    if (clash) throw new AppError(`Biển số này đã có vé hiệu lực đến ${clash.end_date} (${clash.pass_code})`);
+      .get(plate, args.start_date, newEnd, args.zone_id, args.zone_id) as
+      | { pass_code: string; end_date: string; status: string }
+      | undefined;
+    if (clash) {
+      if (clash.status === 'pending') {
+        throw new AppError(
+          `Biển số này đã có vé chờ xác nhận (${clash.pass_code}) — duyệt hoặc từ chối vé cũ trước khi bán mới`,
+        );
+      }
+      throw new AppError(`Biển số này đã có vé hiệu lực đến ${clash.end_date} (${clash.pass_code})`);
+    }
 
     const tx = d.transaction(() => {
       let vehicle = d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined;
@@ -1009,7 +1079,8 @@ export function registerIpcHandlers(db: AppDb): void {
       const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(pr.lastInsertRowid) as Payment;
       return { pass, payment };
     });
-    return tx();
+    // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
+    return runWithCodeRetry(() => tx(), 'Trùng mã vé tháng — vui lòng thử lại');
   };
 
   register(db, 'passes:create', 'staff', (d, input) => {
@@ -1037,6 +1108,9 @@ export function registerIpcHandlers(db: AppDb): void {
     const cur = d.prepare(`SELECT * FROM monthly_passes WHERE pass_code = ?`).get(input.pass_code) as MonthlyPass | undefined;
     if (!cur) throw new AppError('Không tìm thấy vé tháng');
     if (cur.status === 'cancelled') throw new AppError('Vé đã hủy — không thể gia hạn');
+    // M3 (BE-027): vé `pending` (đang chờ xác nhận) KHÔNG được gia hạn —
+    // gia hạn là bán vé active mới nối tiếp, không đẻ vé thứ hai chồng vé chờ duyệt.
+    if (cur.status === 'pending') throw new AppError(`Vé ${cur.pass_code} đang chờ xác nhận — duyệt hoặc từ chối trước khi gia hạn`);
     const vehicle = d.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(cur.vehicle_id) as Vehicle;
     const today = sqliteNow(d).slice(0, 10);
     // Continue from max(today, current expiry + 1 day).
@@ -1064,16 +1138,21 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(created);
   });
 
-  register(db, 'passes:cancel', 'none', (d, input) => {
+  register(db, 'passes:cancel', 'none', (d, input: PassCancelInput) => {
     // BE-010 follow-up P3 (spec ./specs/customer-area.md §P3.2 + P3.4):
     // staff giữ nguyên full; customer CHỈ được hủy pass `pending` của chính
     // mình (verify vehicles.owner_phone = me.phone qua normalizePhone).
     // Guard 'none' + authz trong handler (cùng pattern users:update P1).
-    // reason KHÔNG persist (cùng quy ước cũ) — echo vào message, KHÔNG chèn
-    // payment giả (tránh bẩn v_revenue_daily.tx_count).
+    // BE-027 (H7/M4): staff hủy vé —
+    //  - pending (chưa thu): hủy + persist lý do (không cần hoàn tiền);
+    //  - active: BẮT BUỘC lý do + bản ghi hoàn tiền/bút toán điều chỉnh
+    //    (`pass_refunds`, cùng transaction) khi vé ĐÃ thu (có payment);
+    //    active chưa thu (edge backfill) chỉ cần lý do;
+    //  - expired/suspended/cancelled: TỪ CHỐI, không cho hủy khô.
     const me = getCurrentUser();
     if (!me) throw new AppError('Chưa đăng nhập');
     const reason = input.reason?.trim() ?? '';
+    if (reason.length > 500) throw new ValidationError({ reason: ['Lý do tối đa 500 ký tự.'] });
     if (me.role_name === 'customer') {
       const norm = (p: string | null | undefined): string => (p ?? '').trim().replace(/[\s.\-()]/g, '');
       const mePhone = norm(me.phone);
@@ -1088,29 +1167,80 @@ export function registerIpcHandlers(db: AppDb): void {
       if (row.status !== 'pending' || norm(row.owner_phone) !== mePhone) {
         throw new AppError('Chỉ được hủy đăng ký đang chờ của bạn');
       }
-      d.prepare(`UPDATE monthly_passes SET status = 'cancelled' WHERE id = ?`).run(row.id);
+      d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, row.id);
       const p = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(row.id) as MonthlyPass;
       return ok(p, reason ? `Đã hủy đăng ký ${p.pass_code} (lý do: ${reason})` : `Đã hủy đăng ký ${p.pass_code}`);
     }
     requireRole('staff');
     requirePerm(d, 'pass_sale');
+    const code = (input.pass_code ?? '').trim();
+    if (!code) throw new AppError('Mã vé là bắt buộc');
+    const allowedRefundMethods: PaymentMethod[] = ['cash', 'transfer', 'card', 'e_wallet'];
     const tx = d.transaction(() => {
-      d.prepare(`UPDATE monthly_passes SET status = 'cancelled' WHERE pass_code = ?`).run(input.pass_code);
-      const p = d.prepare(`SELECT * FROM monthly_passes WHERE pass_code = ?`).get(input.pass_code) as MonthlyPass | undefined;
+      const p = d.prepare(`SELECT * FROM monthly_passes WHERE pass_code = ?`).get(code) as MonthlyPass | undefined;
       if (!p) throw new AppError('Không tìm thấy vé tháng');
-      return p;
+      if (p.status === 'cancelled') throw new AppError(`Vé ${p.pass_code} đã hủy trước đó`);
+      if (p.status === 'expired') {
+        throw new AppError(`Vé ${p.pass_code} đã hết hạn — không thể hủy (chỉ hủy vé chờ xác nhận / đang hiệu lực)`);
+      }
+      if (p.status === 'suspended') {
+        throw new AppError(`Vé ${p.pass_code} đang bị khóa — mở khóa hoặc liên hệ admin`);
+      }
+      // pending: chưa thu tiền → hủy + persist lý do, không cần hoàn tiền.
+      if (p.status === 'pending') {
+        d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, p.id);
+        const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
+        return { pass, refund: null as PassRefund | null };
+      }
+      // active: bắt buộc lý do (đối soát ca sau).
+      if (!reason) {
+        throw new ValidationError(
+          { reason: ['Hủy vé đã thu tiền bắt buộc ghi lý do (đối soát ca sau).'] },
+          'Hủy vé đã thu tiền bắt buộc ghi lý do (đối soát ca sau).',
+        );
+      }
+      const paid = (d.prepare(`SELECT COUNT(*) AS c FROM payments WHERE monthly_pass_id = ?`).get(p.id) as { c: number }).c;
+      let refund: PassRefund | null = null;
+      if (paid > 0) {
+        // Vé ĐÃ thu → bắt buộc chọn hình thức + số tiền hoàn/bút toán.
+        // Persist bảng RIÊNG `pass_refunds` (không chèn payment âm — giữ nguyên
+        // payments append-only + v_revenue_daily; quầy đối soát trừ tay).
+        const method = input.refund_method;
+        if (!method || !allowedRefundMethods.includes(method)) {
+          throw new AppError('Hủy vé đã thu tiền phải chọn hình thức hoàn tiền/bút toán (tiền mặt / chuyển khoản / thẻ / ví điện tử)');
+        }
+        const amount = input.refund_amount;
+        if (!Number.isInteger(amount) || (amount as number) < 0 || (amount as number) > p.price) {
+          throw new AppError(`Tiền hoàn phải từ 0 đến ${p.price.toLocaleString('vi-VN')}₫ (giá vé)`);
+        }
+        const nowStr = toUtcInput(new Date());
+        const rr = d
+          .prepare(
+            `INSERT INTO pass_refunds (monthly_pass_id, amount, payment_method, reason, refunded_at, created_by)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(p.id, amount, method, reason, nowStr, me.id);
+        refund = d.prepare(`SELECT * FROM pass_refunds WHERE id = ?`).get(rr.lastInsertRowid) as PassRefund;
+      }
+      d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason, p.id);
+      const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
+      return { pass, refund };
     });
-    const cancelled = tx();
-    return ok(cancelled, reason ? `Đã hủy vé ${cancelled.pass_code} (lý do: ${reason})` : `Đã hủy vé ${cancelled.pass_code}`);
+    const { pass, refund } = tx();
+    if (refund) {
+      return ok(pass, `Đã hủy vé ${pass.pass_code} (hoàn ${refund.amount.toLocaleString('vi-VN')}₫ — lý do: ${reason})`);
+    }
+    return ok(pass, reason ? `Đã hủy vé ${pass.pass_code} (lý do: ${reason})` : `Đã hủy vé ${pass.pass_code}`);
   });
 
   // ---- monthly passes: staff confirm customer request (P3 — BE-009) ----
   // Quyết định: IPC MỚI `passes:confirm` (không mở rộng passes:create/cancel
   // hiện tại — giữ nguyên theo out-of-scope BE-009). Guard staff.
   //  - approve: pending → active + INSERT payments (thu tiền mặt/chuyển khoản
-  //    tại quầy) trong CÙNG 1 transaction (mirror check-out §8).
-  //  - reject: pending → cancelled, reason echo vào message (KHÔNG persist —
-  //    schema không có cột, cùng quy ước passes:cancel; KHÔNG chèn payment giả).
+  //    tại quầy) trong CÙNG 1 transaction (mirror check-out §8) + kiểm tra lại
+  //    active chồng trong transaction (H6 BE-027: quầy đã bán thẳng lúc chờ).
+  //  - reject: pending → cancelled + persist lý do vào `cancel_reason`
+  //    (M4 BE-027); KHÔNG chèn payment giả.
   // Vé pending KHÔNG miễn phí check-in: findValidPass + preview chỉ nhận
   // status='active' (đã verify — không sửa).
   register(db, 'passes:confirm', 'staff', (d, input: PassConfirmInput) => {
@@ -1134,6 +1264,24 @@ export function registerIpcHandlers(db: AppDb): void {
         if (!allowedMethods.includes(method)) {
           throw new AppError('Hình thức thanh toán không hợp lệ (tiền mặt / chuyển khoản / thẻ / ví điện tử)');
         }
+        // H6 (BE-027): duyệt cũng kiểm tra active chồng cùng xe + zone scope
+        // (trong lúc chờ, quầy khác có thể đã bán thẳng) — trừ chính vé này.
+        const clash = d
+          .prepare(
+            `SELECT pass_code, end_date FROM monthly_passes
+             WHERE vehicle_id = ? AND id != ? AND status = 'active'
+               AND NOT (end_date < ? OR start_date > ?)
+               AND (zone_id IS NULL OR zone_id = ? OR ? IS NULL)
+             LIMIT 1`,
+          )
+          .get(p.vehicle_id, p.id, p.start_date, p.end_date, p.zone_id, p.zone_id) as
+          | { pass_code: string; end_date: string }
+          | undefined;
+        if (clash) {
+          throw new AppError(
+            `Xe đã có vé hiệu lực ${clash.pass_code} (đến ${clash.end_date}) — không thể duyệt chồng, hãy hủy vé cũ trước`,
+          );
+        }
         d.prepare(`UPDATE monthly_passes SET status = 'active' WHERE id = ?`).run(p.id);
         const nowStr = toUtcInput(new Date());
         const pr = d
@@ -1147,7 +1295,9 @@ export function registerIpcHandlers(db: AppDb): void {
         return { out: { pass, payment } satisfies PassConfirmOutput, reason: '' };
       }
       const reason = input.reason?.trim() ?? '';
-      d.prepare(`UPDATE monthly_passes SET status = 'cancelled' WHERE id = ?`).run(p.id);
+      if (reason.length > 500) throw new ValidationError({ reason: ['Lý do tối đa 500 ký tự.'] });
+      // M4 (BE-027): persist lý do từ chối vào `cancel_reason` để ca sau tra lại.
+      d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, p.id);
       const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
       return { out: { pass, payment: null } satisfies PassConfirmOutput, reason };
     });
@@ -1523,8 +1673,9 @@ export function registerIpcHandlers(db: AppDb): void {
       vals.push(input.to);
     }
     if (search) {
-      conds.push(`(ps.ticket_code LIKE ? OR v.license_plate LIKE ?)`);
-      const like = `%${search}%`;
+      conds.push(`(ps.ticket_code LIKE ? ESCAPE '\\' OR v.license_plate LIKE ? ESCAPE '\\')`);
+      // M7 (BE-027): escape LIKE như reports:transactions.
+      const like = `%${escapeLike(search)}%`;
       vals.push(like, like);
     }
     const where = `WHERE ${conds.join(' AND ')}`;
@@ -1620,7 +1771,8 @@ export function registerIpcHandlers(db: AppDb): void {
         .run(code, vehicle.id, zoneId, me.full_name.trim(), me.phone ?? '', startDate, endStr, price, me.id);
       return d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
     });
-    const pass = tx();
+    // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
+    const pass = runWithCodeRetry(() => tx(), 'Trùng mã vé — vui lòng thử lại');
     return ok(pass, `Đã gửi đăng ký ${pass.pass_code} — mang ${pass.price.toLocaleString('vi-VN')}₫ ra quầy để kích hoạt.`);
   });
 
@@ -1718,7 +1870,8 @@ export function registerIpcHandlers(db: AppDb): void {
       d.prepare(`UPDATE parking_spots SET status = 'reserved' WHERE id = ?`).run(spot.id);
       return d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.lastInsertRowid) as Reservation;
     });
-    const row = tx();
+    // H5 (BE-027): retry khi dính UNIQUE(code) giờ cao điểm.
+    const row = runWithCodeRetry(() => tx(), 'Trùng mã giữ chỗ — vui lòng thử lại');
     const overnightNote = row.end_time > row.start_time ? '' : ' (qua đêm)';
     // BE-021 (E2): đặt lịch nhắc start − 20p; đặt muộn (<20p) → bắn 30s sau giữ.
     try {
@@ -1784,6 +1937,92 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(out, `Đã hủy giữ chỗ ${code}.`);
   });
 
+  // ---- reservations:today — staff tra giữ chỗ hôm nay (RV-003 H4, BE-027) ----
+  // Quầy đối soát khi khách quên mã: code/phone/plate/status + khu/chỗ.
+  // Sweep hết hạn trước khi đọc (ca ít check-in không treo `reserved`).
+  // Bao gồm mã qua đêm từ hôm qua còn hiệu lực hôm nay (end <= start).
+  register(db, 'reservations:today', 'staff', (d, input: ReservationsTodayInput) => {
+    requireRole('staff');
+    requirePerm(d, 'reservation');
+    sweepExpiredReservations(d);
+    const today = sqliteNow(d).slice(0, 10);
+    const ydt = new Date(`${today}T00:00:00Z`);
+    ydt.setUTCDate(ydt.getUTCDate() - 1);
+    const yday = ydt.toISOString().slice(0, 10);
+    const allowed: ReservationStatus[] = ['pending', 'active', 'completed', 'cancelled', 'expired'];
+    if (input.status !== undefined && !allowed.includes(input.status)) {
+      throw new AppError('Trạng thái đặt chỗ không hợp lệ');
+    }
+    const limit = Math.min(200, Math.max(1, input.limit ?? 100));
+    const offset = Math.max(0, input.offset ?? 0);
+    const conds: string[] = [`(r.date = ? OR (r.date = ? AND r.end_time <= r.start_time))`];
+    const vals: unknown[] = [today, yday];
+    if (input.status) {
+      conds.push(`r.status = ?`);
+      vals.push(input.status);
+    }
+    const search = input.search?.trim() || null;
+    if (search) {
+      // Escape LIKE như reports:transactions (M7) — tìm `%` không trả cả bảng.
+      const like = `%${escapeLike(search.toUpperCase())}%`;
+      conds.push(
+        `(r.code LIKE ? ESCAPE '\\' OR r.license_plate LIKE ? ESCAPE '\\' OR r.customer_phone LIKE ? ESCAPE '\\')`,
+      );
+      vals.push(like, like, like);
+    }
+    const where = `WHERE ${conds.join(' AND ')}`;
+    const join = `FROM reservations r
+      LEFT JOIN parking_zones z ON z.id = r.zone_id
+      LEFT JOIN parking_spots s ON s.id = r.spot_id`;
+    const total = (d.prepare(`SELECT COUNT(*) AS c ${join} ${where}`).get(...vals) as { c: number }).c;
+    const rows = d
+      .prepare(
+        `SELECT r.*, z.code AS zone_code, z.name AS zone_name, s.spot_number AS spot_number
+         ${join} ${where} ORDER BY r.date, r.start_time LIMIT ? OFFSET ?`,
+      )
+      .all(...vals, limit, offset) as ReservationTodayRow[];
+    return ok({ rows, total, date: today } satisfies ReservationsTodayOutput);
+  });
+
+  // ---- reservations:cancel — staff hủy giữ chỗ hộ khách (NEW-QA1, BE-028) ----
+  // Card "Giữ chỗ hôm nay" đấu nhầm `customer:reserve-cancel` (mine-only:
+  // lookup code + user_id(NV) → miss → "Không tìm thấy mã"). Kênh riêng cho
+  // staff: guard + flag `reservation` (mirror `reservations:today`), hủy BẤT
+  // KỲ mã nào (không mine-only). Sweep trước để mã quá hạn → expired với
+  // message đúng. Chỉ `pending` được hủy — `completed` (đã check-in dùng mã)
+  // → từ chối message Việt; `expired`/`cancelled` cũng từ chối rõ lý do.
+  // Không bảng audit riêng (activity:list là UNION read-only) — ca sau tra
+  // lại qua `reservations:today` (status `cancelled` + spot đã trả về).
+  register(db, 'reservations:cancel', 'staff', (d, input: ReservationsCancelInput) => {
+    requireRole('staff');
+    requirePerm(d, 'reservation');
+    sweepExpiredReservations(d);
+    const code = (input.code ?? '').trim().toUpperCase();
+    if (!code) throw new AppError('Mã đặt chỗ là bắt buộc');
+    const tx = d.transaction(() => {
+      const r = d.prepare(`SELECT * FROM reservations WHERE code = ?`).get(code) as Reservation | undefined;
+      if (!r) throw new AppError(`Mã ${code} không tồn tại — kiểm tra lại mã R-…`);
+      if (r.status === 'completed') throw new AppError(`Mã ${code} đã được sử dụng (check-in) — không thể hủy`);
+      if (r.status === 'expired') throw new AppError(`Mã ${code} đã hết hiệu lực — không thể hủy`);
+      if (r.status === 'cancelled') throw new AppError(`Mã ${code} đã được hủy trước đó`);
+      if (r.status !== 'pending') throw new AppError(`Mã ${code} không còn hiệu lực — không thể hủy`);
+      d.prepare(`UPDATE reservations SET status = 'cancelled' WHERE id = ?`).run(r.id);
+      // Trả ô đã giữ về available (guard reserved để không đụng ô đã consume).
+      if (r.spot_id !== null) {
+        d.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`).run(r.spot_id);
+      }
+      return d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation;
+    });
+    const out = tx();
+    // BE-021 (E2): hủy lịch nhắc của mã vừa hủy (như customer:reserve-cancel).
+    try {
+      cancelReservationReminder(code);
+    } catch {
+      // ignore
+    }
+    return ok(out, `Đã hủy giữ chỗ ${code}.`);
+  });
+
   // ---- payments (append-only: list only, no update/delete by design) ----
   register(db, 'payments:list', 'staff', (d, input) => {
     const me = requireRole('staff');
@@ -1830,7 +2069,8 @@ export function registerIpcHandlers(db: AppDb): void {
     const limit = Math.min(100, Math.max(1, input.limit ?? 20));
     const offset = Math.max(0, input.offset ?? 0);
     const search = input.search?.trim().toUpperCase() || null;
-    const like = search ? `%${search}%` : null;
+    // M7 (BE-027): escape LIKE như reports:transactions — tìm `%` không trả cả bảng.
+    const like = search ? `%${escapeLike(search)}%` : null;
 
     // Filter chung áp cho từng nhánh: user_id (actor) + khoảng ngày theo `at`.
     // Search LIKE áp từng nhánh trên ticket/plate/username (COALESCE để giữ row
@@ -1855,7 +2095,7 @@ export function registerIpcHandlers(db: AppDb): void {
     const searchFilter = (ticketCol: string, plateCol: string): { sql: string; vals: unknown[] } => {
       if (!like) return { sql: '', vals: [] };
       return {
-        sql: `AND (${ticketCol} LIKE ? OR ${plateCol} LIKE ? OR COALESCE(u.username, '') LIKE ?)`,
+        sql: `AND (${ticketCol} LIKE ? ESCAPE '\\' OR ${plateCol} LIKE ? ESCAPE '\\' OR COALESCE(u.username, '') LIKE ? ESCAPE '\\')`,
         vals: [like, like, like],
       };
     };
@@ -2087,6 +2327,9 @@ export function registerIpcHandlers(db: AppDb): void {
   });
 
   register(db, 'attendance:check-in', 'staff', (d, input: AttendanceCheckInInput) => {
+    // H4 (BE-027): sweep giữ chỗ hết hạn khi vào ca (ca ít check-in xe
+    // không treo `reserved` — bổ sung cho sweep ở sessions:check-in).
+    sweepExpiredReservations(d);
     const userId = resolveAttendanceUser(d, input.staff_id);
     const opening = input.opening_cash ?? 0;
     if (!Number.isInteger(opening) || opening < 0) {
@@ -2108,32 +2351,59 @@ export function registerIpcHandlers(db: AppDb): void {
       shift = resolveCurrentShift(d, nowStr).shift;
     }
     if (shift.is_active !== 1) throw new AppError(`Ca ${shift.name} đã tắt — không xếp ca mới`);
-    const workDate = workDateForShift(shift, today, nowStr.slice(11, 16));
-    const status: AttendanceStatus = isLateCheckIn(shift, workDate, nowStr) ? 'late' : 'present';
+    // M5 (BE-027): bù "Vào ca" (quên hôm qua) — CHỈ admin được gửi work_date
+    // quá khứ (<= today). Bù luôn ghi nhận `late`, check_in_at = giờ bắt đầu
+    // ca ngày bù; trùng ca/ngày → từ chối (không đè ca đã có).
+    let workDate = workDateForShift(shift, today, nowStr.slice(11, 16));
+    let checkInAt = nowStr;
+    let status: AttendanceStatus = isLateCheckIn(shift, workDate, nowStr) ? 'late' : 'present';
+    let buNote = '';
+    if (input.work_date !== undefined) {
+      const meForBu = requireRole('staff');
+      if (meForBu.role_name !== 'admin') {
+        throw new AppError('Chỉ admin được tạo bù "Vào ca" — nhân viên liên hệ quản lý');
+      }
+      const wd = input.work_date.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(wd)) throw new AppError('Ngày bù không hợp lệ (YYYY-MM-DD)');
+      if (wd > today) throw new AppError('Ngày bù không thể là tương lai');
+      workDate = wd;
+      status = 'late';
+      checkInAt = `${wd} ${shift.start_time.slice(0, 5)}:00`;
+      buNote = ` (bù ngày ${wd})`;
+    }
     try {
       const r = d
         .prepare(
           `INSERT INTO attendance (user_id, shift_id, work_date, check_in_at, opening_cash, status)
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
-        .run(userId, shift.id, workDate, nowStr, opening, status);
+        .run(userId, shift.id, workDate, checkInAt, opening, status);
       const row = d.prepare(`SELECT * FROM attendance WHERE id = ?`).get(r.lastInsertRowid) as Attendance;
       // BE-021 (E4): vào ca → đặt lịch nhắc end+30p (chốt ca hủy lịch).
-      try {
-        scheduleShiftReminder(d, row.id);
-      } catch {
-        // scheduler lỗi không được phá kết quả chấm công
+      // Bù quá khứ thì không đặt lịch (ca đã qua).
+      if (workDate === today) {
+        try {
+          scheduleShiftReminder(d, row.id);
+        } catch {
+          // scheduler lỗi không được phá kết quả chấm công
+        }
       }
       return ok(
         row,
         status === 'late'
-          ? `Đã vào ca ${shift.name} (trễ — quá giờ bắt đầu ${LATE_GRACE_MIN} phút).`
-          : `Đã vào ca ${shift.name}.`,
+          ? `Đã vào ca ${shift.name} (trễ — quá giờ bắt đầu ${LATE_GRACE_MIN} phút)${buNote}.`
+          : `Đã vào ca ${shift.name}${buNote}.`,
       );
     } catch (e) {
       if (e instanceof AppError) throw e;
       const msg = e instanceof Error ? e.message : '';
-      if (msg.includes('UNIQUE')) throw new AppError('Bạn đã vào ca này.');
+      if (msg.includes('UNIQUE')) {
+        throw new AppError(
+          input.work_date !== undefined
+            ? `Nhân viên đã có ca này ngày ${workDate} — không thể bù đè.`
+            : 'Bạn đã vào ca này.',
+        );
+      }
       throw new AppError('Chấm công thất bại — vui lòng thử lại');
     }
   });

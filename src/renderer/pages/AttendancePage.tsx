@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { CalendarClock } from 'lucide-react';
-import { Alert, Badge, Button, RetryPanel, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
+import { Alert, Badge, Button, Dialog, Field, RetryPanel, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { attendanceShiftDate, elapsedHM, fmtHM, fmtSigned, isForbiddenError } from '../lib/attendance';
 import { formatDateShort, formatVND, todayLocal } from '../lib/format';
 import { useAuth } from '../store/auth';
-import type { AttendanceRow, AttendanceTodayOutput, UserDTO } from '../types';
+import type { AttendanceRow, AttendanceTodayOutput, Shift, UserDTO } from '../types';
 import { AttendanceShifts } from './AttendanceShifts';
 import { AttendanceTable, type AttendanceRange } from './AttendanceTable';
 import { CheckInDialog, CheckOutDialog } from './AttendanceDialogs';
@@ -47,6 +47,16 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
   const [outNote, setOutNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [dialogError, setDialogError] = useState('');
+  // FE-034 M5: admin bù "Vào ca" hôm quên (BE-027 `attendance:check-in`
+  // + `work_date` + `staff_id`, status luôn late). Staff thường không thấy.
+  const [bfOpen, setBfOpen] = useState(false);
+  const [bfShifts, setBfShifts] = useState<Shift[]>([]);
+  const [bfShiftId, setBfShiftId] = useState<number | ''>('');
+  const [bfStaffId, setBfStaffId] = useState<number | ''>('');
+  const [bfDate, setBfDate] = useState(attendanceShiftDate(todayLocal(), -1));
+  const [bfCash, setBfCash] = useState('');
+  const [bfSaving, setBfSaving] = useState(false);
+  const [bfError, setBfError] = useState('');
   const [result, setResult] = useState<{ revenue: number; variance: number | null } | null>(null);
   // FE-025 (spec §5.1): rationale sau vào ca thành công đầu tiên (tối đa 2 lần).
   const [rationale, setRationale] = useState(false);
@@ -221,6 +231,53 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
     void loadList();
   }
 
+  async function openBackfill(): Promise<void> {
+    setBfStaffId('');
+    setBfShiftId('');
+    setBfDate(attendanceShiftDate(todayLocal(), -1));
+    setBfCash('');
+    setBfError('');
+    setBfOpen(true);
+    // Tải định nghĩa ca để admin chọn đúng ca cần bù (best-effort).
+    const res = await callApi((a) => a.listShifts(), () => mockApi.listShifts());
+    if (res.ok && res.data) setBfShifts(res.data.filter((s) => s.is_active === 1));
+  }
+
+  async function handleBackfill(): Promise<void> {
+    if (bfSaving) return;
+    if (bfStaffId === '') {
+      setBfError('Vui lòng chọn nhân viên cần bù ca.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(bfDate) || bfDate > todayLocal()) {
+      setBfError('Ngày bù chưa đúng (YYYY-MM-DD, không phải tương lai).');
+      return;
+    }
+    const trim = bfCash.trim();
+    if (trim !== '' && (!/^\d+$/.test(trim) || Number(trim) > 9007199254740991)) {
+      setBfError('Tiền đầu ca phải là số nguyên ≥ 0.');
+      return;
+    }
+    setBfSaving(true);
+    setBfError('');
+    const payload = {
+      staff_id: bfStaffId,
+      ...(bfShiftId === '' ? {} : { shift_id: bfShiftId }),
+      work_date: bfDate,
+      opening_cash: trim === '' ? 0 : Number(trim),
+    };
+    const res = await callApi((a) => a.checkInShift(payload), () => mockApi.checkInShift(payload));
+    setBfSaving(false);
+    if (!res.ok || !res.data) {
+      setBfError(res.error ?? 'Bù ca thất bại');
+      return;
+    }
+    setBfOpen(false);
+    pushToast('success', `Đã bù vào ca ngày ${bfDate} (ghi nhận trễ giờ).`);
+    void loadToday();
+    void loadList();
+  }
+
   if (role !== 'admin' && role !== 'staff') {
     return (
       <div className="card">
@@ -350,7 +407,13 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
           )}
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
             {current === null && (
-              <Button variant="primary" onClick={openCheckIn}>Vào ca</Button>
+              <>
+                <Button variant="primary" onClick={openCheckIn}>Vào ca</Button>
+                {/* FE-034 M5: admin bù ca hôm quên — chỉ hiện khi chưa vào ca. */}
+                {isAdmin && (
+                  <Button variant="neutral" onClick={() => void openBackfill()}>Bù vào ca</Button>
+                )}
+              </>
             )}
             {currentOpen && (
               <Button variant="primary" onClick={openCheckOut}>Ra ca</Button>
@@ -417,6 +480,46 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
           onClose={() => setDialog(null)}
           onSubmit={() => void handleCheckOut()}
         />
+      )}
+
+      {/* FE-034 M5: dialog admin bù "Vào ca" (quên hôm qua) — gửi
+          attendance:check-in + work_date + staff_id (BE-027). */}
+      {bfOpen && (
+        <Dialog title="Bù vào ca (quên hôm qua)" onClose={() => setBfOpen(false)} label="Bù vào ca cho nhân viên">
+          <p style={{ fontSize: 14, margin: '0 0 12px' }}>
+            Dùng khi nhân viên trực nhưng quên bấm “Vào ca”. Hệ thống ghi nhận <strong>trễ giờ</strong>.
+          </p>
+          {bfError && <div style={{ marginBottom: 12 }}><Alert tone="danger">{bfError}</Alert></div>}
+          <div className="field">
+            <label htmlFor="bf-staff">Nhân viên *</label>
+            <select id="bf-staff" className="select" value={bfStaffId} onChange={(e) => setBfStaffId(e.target.value === '' ? '' : Number(e.target.value))}>
+              <option value="">— Chọn nhân viên —</option>
+              {staffUsers.filter((u) => u.role_name !== 'customer').map((u) => (
+                <option key={u.id} value={u.id}>{u.full_name} ({u.username})</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="bf-date">Ngày bù *</label>
+            <input id="bf-date" className="input" type="date" value={bfDate} max={todayLocal()} onChange={(e) => setBfDate(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="bf-shift">Ca (để trống = tự nhận theo giờ hiện tại)</label>
+            <select id="bf-shift" className="select" value={bfShiftId} onChange={(e) => setBfShiftId(e.target.value === '' ? '' : Number(e.target.value))}>
+              <option value="">— Tự động —</option>
+              {bfShifts.map((s) => (
+                <option key={s.id} value={s.id}>{s.name} ({s.start_time}–{s.end_time})</option>
+              ))}
+            </select>
+          </div>
+          <Field label="Tiền đầu ca (VND)" inputMode="numeric" value={bfCash} onChange={(e) => setBfCash(e.target.value)} placeholder="0" />
+          <div className="dialog-foot">
+            <button className="btn btn-neutral" onClick={() => setBfOpen(false)}>Hủy</button>
+            <Button onClick={() => void handleBackfill()} disabled={bfSaving} aria-busy={bfSaving}>
+              {bfSaving ? 'Đang bù…' : 'Xác nhận bù ca'}
+            </Button>
+          </div>
+        </Dialog>
       )}
       <Toasts items={toasts} />
 

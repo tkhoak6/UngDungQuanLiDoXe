@@ -137,9 +137,36 @@ export interface MonthlyPass {
   end_date: string;
   price: number;
   status: PassStatus;
+  // v011 BE-027 (M4): lý do hủy/từ chối vé (staff nhập lúc cancel/reject,
+  // customer nhập lúc tự hủy pending) — NULL = hủy không ghi lý do (vé cũ).
+  cancel_reason: string | null;
   created_by: number | null;
   created_at: string;
   updated_at: string;
+}
+
+// v011 BE-027 (H7): bản ghi hoàn tiền / bút toán điều chỉnh khi hủy vé active
+// đã thu (bảng riêng `pass_refunds` — KHÔNG chèn payment âm để giữ nguyên
+// `v_revenue_daily`; đối soát trừ tay qua bảng này).
+export interface PassRefund {
+  id: number;
+  monthly_pass_id: number;
+  amount: number; // VND hoàn (0 = bút toán điều chỉnh không hoàn tiền mặt)
+  payment_method: PaymentMethod; // hình thức hoàn
+  reason: string; // lý do hoàn (copy từ lý do hủy lúc nhập)
+  refunded_at: string;
+  created_by: number | null;
+  created_at: string;
+}
+
+// passes:cancel — staff hủy vé (H7): active đã thu → bắt buộc reason +
+// refund_method + refund_amount (persist `pass_refunds`); pending → chỉ reason
+// (optional); expired/suspended → từ chối, không cho hủy kiểu này.
+export interface PassCancelInput {
+  pass_code: string;
+  reason?: string; // bắt buộc khi hủy vé active (đối soát ca sau)
+  refund_method?: PaymentMethod; // bắt buộc khi vé active ĐÃ thu tiền
+  refund_amount?: number; // VND >= 0, <= giá vé — bắt buộc khi vé active ĐÃ thu
 }
 
 export interface ParkingSession {
@@ -356,7 +383,7 @@ export interface PassConfirmInput {
   pass_code: string;
   action: 'approve' | 'reject'; // approve: pending → active + thu tiền; reject: pending → cancelled
   payment_method?: PaymentMethod; // approve: default 'cash'
-  reason?: string; // reject: lý do (echo vào message như passes:cancel, KHÔNG persist)
+  reason?: string; // reject: lý do (persist `cancel_reason` M4 BE-027 + echo message)
 }
 
 export interface PassConfirmOutput {
@@ -438,6 +465,38 @@ export interface CustomerReserveCancelInput {
   code: string; // mã R-… của chính mình, chỉ khi status 'pending'
 }
 
+// ---- Staff quầy tra giữ chỗ hôm nay (RV-003 H4 — BE-027) ----
+// Quầy không có màn hình giữ chỗ: staff xem giữ chỗ hôm nay (code/phone/plate/
+// status) để đối soát khi khách quên mã. Sweep hết hạn chạy trước khi đọc.
+// Bao gồm mã qua đêm từ hôm qua còn hiệu lực hôm nay (end <= start).
+export interface ReservationsTodayInput {
+  search?: string; // match code / biển số / SĐT (LIKE, escape %/_ như M7)
+  status?: ReservationStatus; // undefined = tất cả
+  limit?: number; // default 100, max 200
+  offset?: number; // default 0
+}
+
+export interface ReservationTodayRow extends Reservation {
+  zone_code: string | null;
+  zone_name: string | null;
+  spot_number: string | null;
+}
+
+export interface ReservationsTodayOutput {
+  rows: ReservationTodayRow[]; // ORDER BY date, start_time
+  total: number;
+  date: string; // YYYY-MM-DD hôm nay (server ép)
+}
+
+// ---- Staff quầy hủy giữ chỗ hộ khách (NEW-QA1 review-staff — BE-028) ----
+// Nút "Hủy" ở card giữ chỗ hôm nay đấu nhầm kênh customer mine-only
+// (staff bấm → lookup code + user_id(NV) miss → "Không tìm thấy mã").
+// Kênh riêng cho staff: hủy BẤT KỲ mã nào (không mine-only), chỉ khi còn
+// `pending` (đã check-in → completed → từ chối).
+export interface ReservationsCancelInput {
+  code: string; // mã R-… bất kỳ (không mine-only), chỉ hủy khi status 'pending'
+}
+
 // ---- Staff area S3 (spec ./specs/staff-area.md §S3 — BE-013) ----
 // Ca làm việc + chấm công/bàn giao (migration-006). Quy ước ca đêm:
 // work_date = NGÀY BẮT ĐẦU CA (trực NIGHT 22:00 24/10 → 06:00 25/10 thì
@@ -489,6 +548,10 @@ export interface AttendanceCheckInInput {
   shift_id?: number; // ưu tiên shift_id khi gửi cả 2
   opening_cash?: number; // VND >= 0, default 0 (= két rỗng)
   staff_id?: number; // admin-only: chấm hộ NV khác; staff gửi bị bỏ qua (ép me)
+  // v011 BE-027 (M5): bù "Vào ca" (quên hôm qua) — CHỈ admin được gửi:
+  // work_date quá khứ (<= today), status luôn 'late' (ghi nhận trễ),
+  // check_in_at = giờ bắt đầu ca ngày bù; trùng ca/ngày → từ chối (không đè).
+  work_date?: string; // YYYY-MM-DD — vắng = ca hiện tại theo giờ tường
 }
 
 // attendance:check-out — chốt ca đang mở gần nhất của mình (kể cả "chốt bù"
@@ -781,7 +844,7 @@ export interface ApiMap {
     input: { pass_code: string; months: 1 | 3 | 6 | 12; payment_method?: PaymentMethod };
     output: IpcResult<{ pass: MonthlyPass; payment: Payment }>;
   };
-  'passes:cancel': { input: { pass_code: string; reason?: string }; output: IpcResult<MonthlyPass> };
+  'passes:cancel': { input: PassCancelInput; output: IpcResult<MonthlyPass> };
   'reports:revenue': { input: { from: string; to: string }; output: IpcResult<RevenueDaily[]> };
   'reports:sessions-daily': { input: { from: string; to: string }; output: IpcResult<SessionsDaily[]> };
   'reports:dashboard': {
@@ -831,6 +894,8 @@ export interface ApiMap {
   'customer:reserve': { input: CustomerReserveInput; output: IpcResult<Reservation> };
   'customer:reservations': { input: CustomerReservationsInput; output: IpcResult<CustomerReservationsOutput> };
   'customer:reserve-cancel': { input: CustomerReserveCancelInput; output: IpcResult<Reservation> };
+  'reservations:today': { input: ReservationsTodayInput; output: IpcResult<ReservationsTodayOutput> };
+  'reservations:cancel': { input: ReservationsCancelInput; output: IpcResult<Reservation> };
   'shifts:list': { input: void; output: IpcResult<Shift[]> };
   'shifts:update': { input: ShiftUpdateInput; output: IpcResult<Shift> };
   'attendance:check-in': { input: AttendanceCheckInInput; output: IpcResult<Attendance> };

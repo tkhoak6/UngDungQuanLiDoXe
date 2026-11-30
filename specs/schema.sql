@@ -42,6 +42,11 @@
 --       DEFAULT 0 `must_change_password` INTEGER CHECK 0/1 (RV-002 C1/BE-026:
 --       seed/admin reset → 1, tự đổi pass → 0; khi = 1 mọi IPC trừ đổi pass
 --       đều bị chặn ở tầng register).
+--     - v011 (migration-011-pass-cancel-reason): monthly_passes + 1 cột NULLABLE
+--       `cancel_reason` TEXT (BE-027/RV-003 M4: persist lý do hủy/từ chối vé,
+--       NULL = hủy không ghi lý do) + bảng mới `pass_refunds` (H7: bản ghi hoàn
+--       tiền/bút toán điều chỉnh khi hủy vé active đã thu — bảng riêng để giữ
+--       nguyên `payments` append-only + `v_revenue_daily`).
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -157,6 +162,8 @@ CREATE TABLE IF NOT EXISTS monthly_passes (
   price        INTEGER NOT NULL CHECK (price >= 0), -- VND
   status       TEXT NOT NULL DEFAULT 'active'
                CHECK (status IN ('pending', 'active', 'expired', 'cancelled', 'suspended')),
+  cancel_reason TEXT NULL, -- v011 BE-027 M4: lý do hủy/từ chối vé (app persist;
+               -- NULL = hủy không ghi lý do; DB giữ TEXT thuần, không CHECK)
   created_by   INTEGER NULL REFERENCES users(id) ON DELETE SET NULL ON UPDATE CASCADE,
   created_at   TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
@@ -261,6 +268,23 @@ CREATE TABLE IF NOT EXISTS reservations (
   )
 );
 
+-- v011 (BE-027 H7): hoàn tiền / bút toán điều chỉnh khi hủy vé active đã thu.
+-- Bảng RIÊNG (append-only như payments: KHÔNG update/delete từ app) để giữ
+-- nguyên `payments` + `v_revenue_daily`; quầy đối soát trừ tay qua bảng này.
+-- Hủy vé active đã thu = UPDATE pass → cancelled + INSERT 1 row ở đây trong
+-- CÙNG 1 transaction (reason copy từ lý do hủy lúc nhập).
+CREATE TABLE IF NOT EXISTS pass_refunds (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  monthly_pass_id INTEGER NOT NULL REFERENCES monthly_passes(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+  amount          INTEGER NOT NULL CHECK (amount >= 0), -- VND hoàn (0 = bút toán điều chỉnh không hoàn tiền mặt)
+  payment_method  TEXT NOT NULL DEFAULT 'cash'
+                  CHECK (payment_method IN ('cash', 'transfer', 'card', 'e_wallet')),
+  reason          TEXT NOT NULL DEFAULT '',
+  refunded_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  created_by      INTEGER NULL REFERENCES users(id) ON DELETE SET NULL ON UPDATE CASCADE,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- ============================================================================
 -- INDEXES — phủ query patterns chính (join FK, filter status, báo cáo theo ngày)
 -- ============================================================================
@@ -280,6 +304,7 @@ CREATE INDEX IF NOT EXISTS idx_vehicles_type     ON vehicles(vehicle_type);
 CREATE INDEX IF NOT EXISTS idx_pass_vehicle      ON monthly_passes(vehicle_id);
 CREATE INDEX IF NOT EXISTS idx_pass_status       ON monthly_passes(status);
 CREATE INDEX IF NOT EXISTS idx_pass_dates        ON monthly_passes(start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_refunds_pass      ON pass_refunds(monthly_pass_id);
 
 CREATE INDEX IF NOT EXISTS idx_sessions_vehicle ON parking_sessions(vehicle_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_zone    ON parking_sessions(zone_id);

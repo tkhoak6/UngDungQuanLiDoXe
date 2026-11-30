@@ -1,13 +1,13 @@
 // Pure fee calculator — no DB, no side effects. Fully unit-testable.
 // Formula (api-contract.md §8 + specs/parking-app.md §d):
 //   minutes = out - in
-//   minutes <= grace (default 30p, app-config fee_grace_minutes) -> billed as 1 hour
+//   minutes <= grace (app-config fee_grace_minutes, default 30p) -> MIỄN PHÍ 0đ
 //   else hours = ceil(minutes / 60)
 //   overnight (calendar day differs) OR hours >= dayThreshold (default 12,
 //   app-config fee_day_threshold_hours) -> daily rate
 //     day_count = number of calendar days touched (>= 1), fee = day_count * daily_rate
 //   else fee = hours * hourly_rate
-//   monthly pass valid at checkout -> total = 0
+//   monthly pass valid at CHECK-IN (snapshot monthly_pass_id, BE-027 M1) -> total = 0
 //   total = max(0, gross - discount)
 
 export interface FeeCalcInput {
@@ -61,7 +61,12 @@ export function calculateFee(input: FeeCalcInput, opts?: FeeCalcOptions): FeeCal
   const minutes = Math.ceil((outAt.getTime() - inAt.getTime()) / 60000);
   const grace = opts?.graceMinutes ?? 30;
   const dayThreshold = opts?.dayThresholdHours ?? 12;
-  const billedHours = minutes <= grace ? 1 : Math.ceil(minutes / 60);
+  // H1 (BE-027): trong grace -> MIỄN PHÍ 0đ (billedHours = 0, gross = 0).
+  // Nguồn chuẩn duy nhất của grace = settings (fee_grace_minutes).
+  if (minutes <= grace) {
+    return { minutes, billedHours: 0, appliedDailyRate: false, dayCount: 0, grossFee: 0, discountAmount: 0, totalFee: 0 };
+  }
+  const billedHours = Math.ceil(minutes / 60);
 
   const overnight = startOfUtcDay(outAt) !== startOfUtcDay(inAt);
   const appliedDailyRate = overnight || billedHours >= dayThreshold;

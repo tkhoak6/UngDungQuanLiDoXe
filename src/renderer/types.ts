@@ -126,6 +126,9 @@ export interface MonthlyPass {
   created_by: number | null;
   created_at: string;
   updated_at: string;
+  // FE-034 M4: lý do hủy/từ chối (BE-027 persist `cancel_reason`; backend cũ
+  // thiếu field → undefined → UI ẩn dòng lý do, không crash).
+  cancel_reason?: string | null;
 }
 
 export interface ParkingSession {
@@ -401,6 +404,9 @@ export interface AttendanceCheckInInput {
   shift_id?: number;
   opening_cash?: number; // VND >= 0, default 0 (= két rỗng)
   staff_id?: number; // admin-only — renderer KHÔNG gửi
+  // FE-034 M5: ngày bù ca (admin-only, BE-027 `attendance:check-in` nhận
+  // `work_date` — backend cũ bỏ qua field lạ, không crash).
+  work_date?: string; // YYYY-MM-DD, admin bù ca quên hôm trước
 }
 
 // attendance:check-out — chốt ca đang mở gần nhất (kể cả "chốt bù" ca hôm

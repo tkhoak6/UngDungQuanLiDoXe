@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
-import { Badge, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
+import { Alert, Badge, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { formatDateTime, formatVND, todayLocal } from '../lib/format';
 import { occupancyBucket } from '../lib/fee';
+import { useAuth } from '../store/auth';
 import type { ZoneAvailability } from '../types';
 
 type Status = 'loading' | 'error' | 'empty' | 'ready';
@@ -21,6 +22,10 @@ function dayOffset(n: number): string {
 }
 
 export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Element {
+  // FE-034 H3: staff mất `report_self` vẫn xem được sơ đồ/chỗ trống (không
+  // cần quyền doanh thu). perms null = chưa tải → giữ hành vi cũ (full).
+  const { perms } = useAuth();
+  const canReport = !perms || perms.report_self === 1;
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState('');
   const [zones, setZones] = useState<ZoneAvailability[]>([]);
@@ -36,6 +41,29 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
 
   const load = useCallback(async () => {
     setStatus('loading');
+    // FE-034 H3: không có quyền báo cáo → chỉ tải availability (guard none)
+    // + xe đang đỗ, ẨN doanh thu/vé sắp hết/hoạt động (cần report_self).
+    // Không gọi reports:dashboard để cả trang khỏi rớt FORBIDDEN.
+    if (!canReport) {
+      const [avRes, parkedRes] = await Promise.all([
+        callApi((a) => a.zoneAvailability(), () => mockApi.zoneAvailability()),
+        callApi((a) => a.parkedSessions(), () => mockApi.parkedSessions()),
+      ]);
+      if (!avRes.ok || !avRes.data) {
+        setError(avRes.error ?? 'Lỗi tải dữ liệu');
+        setStatus('error');
+        return;
+      }
+      setZones(avRes.data);
+      setActiveCount(parkedRes.ok ? (parkedRes.data ?? []).length : 0);
+      setTodayRevenue(0);
+      setLoadedAt(Date.now());
+      setPassesExpiring(0);
+      setActivity([]);
+      setRevDelta(null);
+      setStatus(avRes.data.length === 0 ? 'empty' : 'ready');
+      return;
+    }
     // A1: staff-safe bundle only — reports:dashboard has no admin guard.
     // reports:revenue / reports:sessions-daily stay exclusive to RevenuePage (admin-only).
     const [dRes, aRes] = await Promise.all([
@@ -78,7 +106,7 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
       setRevDelta(null);
     }
     setStatus(dash.availability.length === 0 ? 'empty' : 'ready');
-  }, []);
+  }, [canReport]);
 
   useEffect(() => {
     void load();
@@ -124,12 +152,15 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
     );
   }
 
-  const kpis = [
+  const kpis = canReport ? [
     { label: 'Chỗ trống hiện tại', value: String(totals.free), delta: `/${totals.capacity} chỗ`, tone: 'success' as const },
     { label: 'Xe đang đỗ', value: String(totals.occupied), delta: updatedAgo, tone: 'primary' as const },
     // FE-030 G1: Δ thật khi tính được; không thì badge trung tính "Hôm nay" (không bịa %).
     { label: 'Doanh thu hôm nay', value: formatVND(todayRevenue), delta: revDelta?.text ?? 'Hôm nay', tone: (revDelta?.tone ?? 'primary') as 'success' | 'danger' | 'primary', mono: true },
     { label: 'Vé tháng sắp hết hạn', value: String(passesExpiring), delta: `${passesExpiring} vé hết hạn ≤ 7 ngày`, tone: 'warning' as const },
+  ] : [
+    { label: 'Chỗ trống hiện tại', value: String(totals.free), delta: `/${totals.capacity} chỗ`, tone: 'success' as const },
+    { label: 'Xe đang đỗ', value: String(totals.occupied), delta: updatedAgo, tone: 'primary' as const },
   ];
 
   // Mini-chart bound to real data: fixed hourly weights scaled by todayRevenue
@@ -143,6 +174,13 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
 
   return (
     <div>
+      {/* FE-034 H3: staff chỉ-checkin (mất report_self) vẫn điều phối xe được,
+          chỉ ẩn phần doanh thu — guard theo flag hiện có, không hard-code role. */}
+      {!canReport && (
+        <div style={{ marginBottom: 12 }}>
+          <Alert tone="warning">Bạn không có quyền xem doanh thu — liên hệ quản lý. Sơ đồ chỗ trống bên dưới vẫn xem được.</Alert>
+        </div>
+      )}
       <dl className="kpi-grid" style={{ margin: 0 }}>
         {kpis.map((k) => (
           <div key={k.label} className="card">
@@ -192,6 +230,10 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
           })}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {/* FE-034 H3: chart doanh thu + hoạt động cần report_self → ẩn hẳn
+              với staff chỉ-checkin (tránh lộ số liệu qua caption/tooltip). */}
+          {canReport && (
+          <>
           <div className="card">
             <h3 style={{ margin: '0 0 12px', fontSize: 16 }}>Doanh thu theo giờ</h3>
             <div className="bar-chart" role="img" aria-label={chartLabel}>
@@ -233,6 +275,8 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
               })}
             </ul>
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

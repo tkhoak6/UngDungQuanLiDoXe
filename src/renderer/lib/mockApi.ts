@@ -234,6 +234,31 @@ function reservationRow(r: Reservation): CustomerReservationRow {
   };
 }
 
+// FE-034 H4 mock `reservations:today` (mirror BE-027 contract): sweep pending
+// quá expires_at → expired trước khi đọc; gồm mã hôm nay (date = today).
+// Seed 2 demo (1 pending + 1 completed) để quầy QA không gặp empty-state.
+function seedTodayReservations(): void {
+  if (reservations.length > 0) return;
+  const day = todayLocal();
+  reservations.push(
+    {
+      id: 2001, code: `R-${day.replace(/-/g, '')}-0001`,
+      user_id: 101, vehicle_id: null, license_plate: '51H-77777',
+      customer_phone: '0901111111', zone_id: 1, spot_id: null,
+      date: day, start_time: '08:00', end_time: '12:00', status: 'pending',
+      expires_at: `${day} 12:20:00`, created_at: `${day} 07:30:00`, updated_at: `${day} 07:30:00`,
+    },
+    {
+      id: 2002, code: `R-${day.replace(/-/g, '')}-0002`,
+      user_id: 101, vehicle_id: 1, license_plate: '51H-12345',
+      customer_phone: '0912345678', zone_id: 1, spot_id: null,
+      date: day, start_time: '07:00', end_time: '09:00', status: 'completed',
+      expires_at: `${day} 09:20:00`, created_at: `${day} 06:40:00`, updated_at: `${day} 07:05:00`,
+    },
+  );
+}
+seedTodayReservations();
+
 // FE-019 S3 mock (nối BE-013 `shifts/*` + `attendance:*`): ca + chấm công.
 // Mirror backend: auto ca theo giờ tường, work_date = ngày bắt đầu ca
 // (ca đêm + t < end → hôm qua), UNIQUE(user,shift,work_date), status late
@@ -678,11 +703,16 @@ export const mockApi: RendererApi = {
     return { ok: true, data: renewed };
   },
 
-  async cancelPass(passCode): Promise<ApiResult<void>> {
+  async cancelPass(passCode, reason, refund) {
     await delay(300);
     const p = passes.find((x) => x.pass_code === passCode);
     if (!p) return { ok: false, error: 'Không tìm thấy vé' };
-    passes.splice(passes.indexOf(p), 1, { ...p, status: 'cancelled' });
+    // FE-034 H7/M4: mock persist cancel_reason (mirror BE-027 v011). Refund
+    // (pass_refunds) là việc của backend thật — mock chỉ nhận, không persist
+    // payment điều chỉnh (ghi rõ để QA khỏi mong đối soát trên bản web).
+    void refund;
+    const trimmed = (reason ?? '').trim();
+    passes.splice(passes.indexOf(p), 1, { ...p, status: 'cancelled', cancel_reason: trimmed === '' ? null : trimmed });
     // Customer hủy đăng ký pending của mình → dọn store badge (mirror adapter).
     removeMyPassRequest(passCode);
     return { ok: true, data: undefined };
@@ -731,9 +761,12 @@ export const mockApi: RendererApi = {
     const nowMs = new Date('2026-10-16T13:45:00').getTime();
     const inMs = new Date(s.check_in_at.replace(' ', 'T')).getTime();
     const minutes = Math.max(0, Math.round((nowMs - inMs) / 60000));
-    const billed = minutes <= 30 ? 1 : Math.ceil(minutes / 60);
+    // FE-035 NEW-QA2 (mirror BE-027 H1): ≤grace → miễn phí 0đ (billed 0),
+    // khớp server `sessions:preview-fee` — mock cũ tính 1 giờ là sai.
+    const grace = mockSettings.fee_grace_minutes;
+    const billed = minutes <= grace ? 0 : Math.ceil(minutes / 60);
     const daily = billed >= 12;
-    const gross = s.monthly_pass_id !== null ? 0 : daily ? s.daily_rate_applied : billed * s.hourly_rate_applied;
+    const gross = s.monthly_pass_id !== null || minutes <= grace ? 0 : daily ? s.daily_rate_applied : billed * s.hourly_rate_applied;
     return {
       ok: true,
       data: {
@@ -1096,6 +1129,9 @@ export const mockApi: RendererApi = {
     const next: MonthlyPass = {
       ...p,
       status: input.action === 'approve' ? 'active' : 'cancelled',
+      // FE-034 M4: reject persist lý do (mirror BE-027 v011 cancel_reason);
+      // approve giữ nguyên (không đụng).
+      ...(input.action === 'reject' ? { cancel_reason: (input.reason ?? '').trim() || null } : {}),
       updated_at: '2026-10-22 10:00:00',
     };
     passes.splice(idx, 1, next);
@@ -1234,6 +1270,62 @@ export const mockApi: RendererApi = {
     return { ok: true, data: reservations[idx] };
   },
 
+  // FE-035 NEW-QA1 mock `reservations:cancel` (mirror BE-028 contract): staff
+  // hủy giữ chỗ bất kỳ (không mine-only như customer), guard `reservation`,
+  // sweep pending quá expires_at → expired trước khi lookup. Mã đã check-in
+  // (completed) → lỗi Việt rõ ràng, không cho hủy.
+  async cancelTodayReservation(code: string) {
+    await delay(300);
+    const deniedStaff = mockRequirePerm(currentStaffId, 'reservation');
+    if (deniedStaff) return { ok: false, error: deniedStaff };
+    const now = mockNowStamp();
+    for (let i = 0; i < reservations.length; i += 1) {
+      const r = reservations[i];
+      if (r.status === 'pending' && r.expires_at < now) {
+        reservations.splice(i, 1, { ...r, status: 'expired', updated_at: now });
+        i -= 1;
+      }
+    }
+    const idx = reservations.findIndex((r) => r.code === code);
+    if (idx === -1) return { ok: false, error: `Không tìm thấy mã đặt chỗ ${code} — kiểm tra lại mã R-…` };
+    const row = reservations[idx];
+    if (row.status === 'completed') return { ok: false, error: `Mã ${code} đã được dùng để check-in — không thể hủy.` };
+    if (row.status === 'expired') return { ok: false, error: `Mã ${code} đã hết hiệu lực (quá 20 phút sau giờ kết thúc).` };
+    if (row.status === 'cancelled') return { ok: false, error: `Mã ${code} đã được hủy trước đó.` };
+    if (row.status !== 'pending') return { ok: false, error: `Mã ${code} không còn hiệu lực — không thể hủy.` };
+    reservations.splice(idx, 1, { ...row, status: 'cancelled', updated_at: now });
+    return { ok: true, data: reservations[idx] };
+  },
+
+  // FE-034 H4 mock `reservations:today` (mirror BE-027): guard `reservation`
+  // + sweep pending quá expires_at → expired trước khi đọc + filter date =
+  // today (+ qua đêm từ hôm qua còn hiệu lực: end <= start và expires_at chưa
+  // qua). Search match code/biển/SĐT (uppercase, escape LIKE như M7).
+  async todayReservations(search?: string) {
+    await delay(250);
+    const deniedToday = mockRequirePerm(currentStaffId, 'reservation');
+    if (deniedToday) return { ok: false, error: deniedToday };
+    const now = mockNowStamp();
+    for (let i = 0; i < reservations.length; i += 1) {
+      const r = reservations[i];
+      if (r.status === 'pending' && r.expires_at < now) {
+        reservations.splice(i, 1, { ...r, status: 'expired', updated_at: now });
+        i -= 1;
+      }
+    }
+    const today = todayLocal();
+    const q = (search ?? '').trim().toUpperCase().replace(/[%_\\]/g, '');
+    const rows = reservations
+      .filter((r) => {
+        if (r.date !== today && !(r.date < today && r.end_time <= r.start_time && r.expires_at >= now)) return false;
+        if (q && !(r.code.toUpperCase().includes(q) || r.license_plate.toUpperCase().includes(q) || r.customer_phone.includes(q))) return false;
+        return true;
+      })
+      .sort((a, b) => (a.start_time < b.start_time ? -1 : a.start_time > b.start_time ? 1 : 0))
+      .map(reservationRow);
+    return { ok: true, data: rows };
+  },
+
   // FE-019 S3 mock 6 IPC ca + chấm công (mirror BE-013 — xem comment
   // khối shifts/attendance phía trên). Pages KHÔNG gửi staff_id — mock ép
   // me = currentStaffId (set lúc mock login), listAttendance tôn trọng
@@ -1285,24 +1377,38 @@ export const mockApi: RendererApi = {
 
   async checkInShift(input: AttendanceCheckInInput) {
     await delay(400);
-    const me = currentStaffId ?? 2; // ép me — staff_id gửi kèm bị bỏ qua
+    // FE-034 M5: admin bù ca (mirror BE-027 v011 `work_date` + `staff_id`).
+    // Staff thường gửi 2 field này → ép me.id + ca hiện tại như cũ (mock bỏ
+    // qua giống backend ép me).
+    const isAdminMock = users.find((u) => u.id === (currentStaffId ?? 2))?.role_name === 'admin';
+    const me = isAdminMock && input.staff_id !== undefined ? input.staff_id : (currentStaffId ?? 2);
     const shift = (input.shift_id !== undefined ? shifts.find((s) => s.id === input.shift_id) : undefined)
       ?? (input.shift_code ? shifts.find((s) => s.code === input.shift_code) : undefined)
       ?? mockResolveShift(mockNowHHMM());
     if (!shift) return { ok: false, error: 'Không tìm thấy ca' };
     if (shift.is_active !== 1) return { ok: false, error: `Ca ${shift.name} đã tắt — không xếp ca mới` };
-    const wd = mockWorkDate(shift, todayLocal(), mockNowHHMM());
+    let wd = mockWorkDate(shift, todayLocal(), mockNowHHMM());
+    let stamp = mockNowStamp();
+    if (input.work_date !== undefined) {
+      if (!isAdminMock) return { ok: false, error: 'Chỉ quản lý được bù ca.' };
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(input.work_date)) return { ok: false, error: 'Ngày bù chưa đúng (YYYY-MM-DD).' };
+      if (input.work_date > todayLocal()) return { ok: false, error: 'Ngày bù không thể là tương lai.' };
+      wd = input.work_date;
+      // Mirror BE-027: check_in_at = giờ bắt đầu ca ngày bù; status luôn late
+      // (trừ khi bù đúng hôm nay đúng giờ → tính như thường).
+      stamp = `${wd} ${shift.start_time}:00`;
+    }
     if (attendance.some((a) => a.user_id === me && a.shift_id === shift.id && a.work_date === wd)) {
       return { ok: false, error: 'Bạn đã vào ca này.' };
     }
     const cash = input.opening_cash ?? 0;
     if (!Number.isInteger(cash) || cash < 0) return { ok: false, error: 'Tiền đầu ca phải là số nguyên ≥ 0.' };
-    const stamp = mockNowStamp();
     const row: Attendance = {
       id: attendanceSeq++, user_id: me, shift_id: shift.id, work_date: wd,
       check_in_at: stamp, check_out_at: null,
       opening_cash: cash, closing_cash: null, handover_note: null,
-      status: mockLateMinutes(shift, stamp) > 10 ? 'late' : 'present',
+      // Bù ngày quá khứ → luôn late (ghi nhận trễ, mirror BE-027).
+      status: (input.work_date !== undefined && wd !== todayLocal()) || mockLateMinutes(shift, stamp) > 10 ? 'late' : 'present',
       created_at: stamp, updated_at: stamp,
     };
     attendance.push(row);

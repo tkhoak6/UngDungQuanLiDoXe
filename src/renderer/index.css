@@ -404,3 +404,18 @@ table.grid tr:last-child td { border-bottom: 0; }
   .sidebar-role { display: none; }
   .content { padding: 16px; }
 }
+
+/* FE-034 L1: in phiếu thu thật (SessionsPage "In vé" → window.print()).
+   Chỉ hiện vùng .print-area (phiếu thu), ẩn shell/dialog/toast; nền trắng,
+   chữ đen để máy in nhiệt/laser ra rõ. */
+@media print {
+  body { background: #fff; }
+  body * { visibility: hidden; }
+  .print-area, .print-area * { visibility: visible; }
+  .print-area {
+    position: absolute; left: 0; top: 0; width: 100%;
+    border: none; box-shadow: none; color: #000;
+  }
+  .print-area .mono, .print-area .total { color: #000; }
+  .no-print { display: none !important; }
+}

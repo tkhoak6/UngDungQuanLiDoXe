@@ -601,3 +601,162 @@ backend, dialog, file khác. Không restart app.
 - `npm run build:renderer` (vite) → **built in 6.21s**, không restart app.
 - Chưa chạy: remember-token + reset pass thật trong Electron (cần DB seed +
   admin reset) — chờ QA tay.
+
+---
+
+## FE-034 — Sửa issue frontend review-staff RV-003 (nối RV-003, tin tưởng BE-027)
+
+Chỉ `src/renderer/*`. BE-027 đã có sẵn trong `src/shared/types.ts` (v011:
+`reservations:today`, `PassCancelInput` + `cancel_reason` + `PassRefund`,
+`work_date`) nên frontend dùng type chuẩn, không cast channel mới.
+Không restart app.
+
+### H1-copy — copy phí render từ settings (SessionsPage + fee.ts)
+
+- `feeRuleText` đổi từ “Miễn phí ≤X phút đầu” → “≤X phút tính 1 giờ”
+  (khớp công thức backend `minutes <= grace → 1 giờ`).
+- `previewFee` thêm tham số `graceMinutes = 30`; SessionsPage truyền
+  `feeRules?.grace ?? 30` → đổi config là preview + copy đổi theo.
+
+### H2 — Gỡ ô “Mã vé tháng” dead field (SessionsPage, chọn gỡ + ghi chú)
+
+- **Chọn gỡ ô** (ghi rõ): `CheckInInput` không có `pass_code`, backend chỉ
+  auto-link vé theo biển số → không có IPC để đấu dây. Xóa seg Vé lượt/vé
+  tháng + ô mã + state `ticketType/passCode`; thay bằng hint “Xe có vé tháng
+  còn hiệu lực được tự áp lúc check-in — không cần nhập mã vé.”
+
+### H3 — Dashboard staff-safe (DashboardPage, guard theo `report_self`)
+
+- `canReport = !perms || perms.report_self === 1`. Mất quyền → KHÔNG gọi
+  `reports:dashboard` (tránh cả trang rớt FORBIDDEN): chỉ tải
+  `availability:list` + `sessions:active` (đếm xe đang đỗ), ẩn KPI doanh thu,
+  chart giờ, vé sắp hết, hoạt động gần đây + Alert “không có quyền xem
+  doanh thu — sơ đồ chỗ trống vẫn xem được”.
+
+### H4 — Section “Giữ chỗ hôm nay” (SessionsPage, `reservations:today`)
+
+- Card dưới form check-in (chỉ khi có quyền `reservation`): search mã/SĐT/
+  biển (server-side qua `search`), badge Đang giữ/Đã dùng/Hết hạn/Đã hủy,
+  nút “Dùng mã” (điền vào ô mã giữ chỗ trong form) + “Hủy” (dialog xác nhận
+  → `customer:reserve-cancel`).
+- `api.todayReservations(search?)` → `res.data.rows`; mock seed 2 giữ chỗ
+  hôm nay (1 pending + 1 completed) + sweep pending quá hạn trước khi đọc.
+
+### H7-UI — Hủy vé active: bắt hoàn tiền + lý do (PassesPage + BE-027)
+
+- Dialog hủy mới: Alert cảnh báo khi vé active (đã thu giá vé); lý do text
+  bắt buộc (≤200); seg Hoàn tiền/Không hoàn + số tiền (0–giá vé) + hình
+  thức → gửi `passes:cancel {pass_code, reason, refund_amount?,
+  refund_method?}` theo đúng `PassCancelInput` BE-027.
+- Ẩn nút thùng rác với vé expired/suspended/cancelled (chỉ active được hủy
+  kiểu hoàn tiền; backend cũng từ chối).
+
+### M4-UI — Lý do hủy/từ chối persist + hiện lịch sử (PassesPage)
+
+- `renderer/types.ts` `MonthlyPass.cancel_reason?: string | null` (backend
+  cũ thiếu field → undefined → UI ẩn, không crash).
+- Hàng vé cancelled hiện “Lý do: …” dưới badge; drawer chi tiết hiện dòng
+  lý do; hint dialog từ chối đổi thành “được lưu vào vé để ca sau đối soát”.
+- Mock: `cancelPass`/`confirmPass(reject)` lưu `cancel_reason`.
+
+### M5-UI — Nút “Bù vào ca” (AttendancePage, admin-only)
+
+- Thẻ ca hiện tại khi “Chưa vào ca”: thêm nút “Bù vào ca” (admin mới thấy).
+  Dialog: chọn NV + ngày bù (≤ hôm nay) + ca (lazy `listShifts`) + tiền đầu
+  ca → `attendance:check-in {staff_id, work_date, shift_id?, opening_cash}`
+  (BE-027 v011). Mock: ép admin, `check_in_at` = giờ bắt đầu ca ngày bù,
+  status luôn late.
+- **Bỏ qua (ghi rõ):** badge “Bù” trên table — cần field BE (BE-027 không trả
+  cờ bù trong `attendance:list`), row bù hiện như row thường.
+
+### L1 — Nút “In vé” in thật (SessionsPage + index.css, chọn in thật)
+
+- **Chọn in thật (ghi rõ):** dialog thu phí bung phiếu (tên bãi từ settings,
+  vé, biển số, giờ ra, thực thu, thu ngân) với class `print-area`; nút “In
+  vé” gọi `window.print()` (Electron mở dialog in hệ thống). CSS
+  `@media print` chỉ hiện `.print-area`, ẩn `.no-print`/shell/toast.
+- Không còn toast giả “Đã gửi lệnh in vé”.
+
+### Mock IPC mới (`lib/mockApi.ts`)
+
+- `todayReservations(search?)` (guard `reservation`, sweep, seed 2 hôm nay).
+- `cancelPass` nhận `(reason, refund?)` + persist `cancel_reason`.
+- `confirmPass` reject persist `cancel_reason`; `checkInShift` nhận
+  `staff_id`/`work_date` (admin bù ca).
+
+### Verification (FE-034)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0).
+- Không `console.log` (grep file đổi). Không đụng main/DB/mobile/shared.
+- `npm run build:renderer` (vite) → **built in 7.55s**, không restart app.
+  (chunk >500kB warning có sẵn từ trước, không do FE-034.)
+- Chưa chạy: click-through Electron với backend BE-027 thật (giữ chỗ hôm
+  nay, hoàn tiền pass_refunds, bù ca work_date, in giấy thật) — chờ QA tay.
+
+---
+
+## FE-035 — Sửa 3 finding DS-018 QA staff (nối QA NEW-QA1/QA2/QA3 + BE-028 song song)
+
+Chỉ `src/renderer/*`. Tin tưởng BE-028 song song (kênh `reservations:cancel`
+`{code}`, guard staff + flag `reservation` — code đấu dây + mock y hệt contract).
+Không đụng main/DB/shared/mobile, không restart app.
+
+### NEW-QA1 [High] — Nút "Hủy" giữ chỗ hôm nay đấu sang kênh staff (SessionsPage + api + mock)
+
+- `lib/api.ts`: `RendererApi` + `cancelReservation` (customer mine-only
+  `customer:reserve-cancel` — giữ nguyên cho luồng customer) và mới
+  `cancelTodayReservation(code)` → kênh staff `reservations:cancel {code}`.
+  `src/shared/types.ts` chưa có entry ApiMap (BE-028 sở hữu, ngoài scope
+  renderer-only) nên gọi qua bridge mở rộng + ép kiểu, thiếu kênh (backend
+  cũ) → throw → bắt + trả lỗi Việt thân thiện. Backend trả message Việt khi
+  mã đã check-in (completed) — UI hiện thẳng `res.error`.
+- `SessionsPage.tsx:handleCancelTodayRes` chuyển từ `cancelReservation` sang
+  `cancelTodayReservation` (cả backend + mock fallback).
+- `mockApi.ts`: mới `cancelTodayReservation` mirror contract BE-028 — guard
+  `reservation`, sweep pending quá `expires_at` → expired trước lookup, lookup
+  theo code bất kỳ (không mine-only như customer): miss → "Không tìm thấy mã
+  đặt chỗ …"; completed → "Mã … đã được dùng để check-in — không thể hủy.";
+  expired → "đã hết hiệu lực (quá 20 phút sau giờ kết thúc)."; cancelled →
+  "đã được hủy trước đó."
+
+### NEW-QA2 [High] — Copy + preview phí về miễn-phí-0đ (fee.ts + mockApi + SessionsPage)
+
+- `lib/fee.ts`: nhánh `minutes <= grace` → `gross = 0, billedHours = 0`,
+  label `≤ X phút — miễn phí` (mock cũ/backend cũ tính 1 giờ là sai sau
+  BE-027 H1). Header comment cập nhật rule mới + nguồn settings duy nhất.
+- `SessionsPage.tsx`: `feeRuleText` → `≤X phút miễn phí · từ Y giờ trở lên:
+  áp giá ngày.` + comment BE-027 H1 (vẫn đọc grace/threshold từ settings).
+- `mockApi.ts:previewFee`: mirror BE-027 H1 — `minutes <= grace → billed 0,
+  gross 0` (kể cả không vé tháng), grace đọc từ `mockSettings`
+  (đổi config là mock đổi theo). Nút check-in 10 phút → preview local 0đ,
+  khớp server `sessions:preview-fee` (không còn lệch "báo một đằng thu một nẻo").
+
+### NEW-QA3 [Medium] — Giải thích entry-rule M1 khi free-nhờ-vé (SessionsPage)
+
+- 3 chỗ khi phiên đang free-nhờ-vé (`uses_monthly_pass` server /
+  `monthly_pass_id !== null` local / receipt):
+  preview server: dòng 12px dưới "Vé tháng còn hiệu lực — 0đ";
+  preview local (fallback khi server lag): cùng dòng dưới lines;
+  hóa đơn `.print-area` (in thật): `Vào lúc vé còn hạn → miễn phí cả lượt ra.`
+- Copy chốt: "Miễn cả lượt theo vé còn hạn lúc vào (dù hết hạn lúc ra).
+  Vé bị hủy/khóa thì thu như thường." (mirror `backend-summary.md` §BE-027 M1:
+  gắn lúc check-in, còn hạn lúc vào → miễn cả lượt; cancelled/suspended → thu
+  như thường).
+
+### Files
+
+- `src/renderer/lib/fee.ts` (NEW-QA2: nhánh grace → 0đ + label + header).
+- `src/renderer/lib/api.ts` (NEW-QA1: `cancelTodayReservation` → kênh staff).
+- `src/renderer/lib/mockApi.ts` (NEW-QA1 mock staff-cancel + NEW-QA2 previewFee grace).
+- `src/renderer/pages/SessionsPage.tsx` (NEW-QA1 wiring nút Hủy; NEW-QA2
+  `feeRuleText`; NEW-QA3 3 hint entry-rule M1 ở preview server/local + receipt).
+
+### Verification (FE-035)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0).
+- Không `console.log` (grep `lib/` + `SessionsPage.tsx`).
+- `npm run build:renderer` (vite) → **built in 6.52s**, không restart app.
+  (chunk >500kB warning có sẵn từ trước, không do FE-035.)
+- Chưa chạy: click-through Electron với backend BE-028 thật (hủy giữ chỗ quầy
+  + mã đã check-in báo Việt; preview local ≤grace 0đ khớp server; hóa đơn
+  0đ-nhờ-vé có dòng M1 + in giấy) — chờ designer QA tay (Phase 3).
