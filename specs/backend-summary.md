@@ -1274,3 +1274,8 @@ DB packaged app nằm ở `<userData>/parking.db`.
 
 - `src/main/ipc-handlers.ts` (`passes:cancel` nhánh customer): gọi `requireCustomer(d)` đầu nhánh (guard `none` giữ nguyên) để đọc fresh `is_active` (RV04-01) — tài khoản vừa bị khóa văng ngay, không hủy được vé `pending` tới khi tự logout; nhánh staff giữ nguyên.
 - ### Verification (BE-031): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through: khóa tài khoản giữa chừng rồi hủy vé pending).
+
+## BE-033 — `login()` báo rõ khi DB cũ chưa nâng cấp (nối BE-032)
+
+- `src/main/auth.ts` (`login()`): bọc `findUserByUsername` bằng try/catch — `SqliteError` chứa `no such column` (DB cũ thiếu cột, vd `u.must_change_password`) → throw `AppError('Dữ liệu cũ chưa được nâng cấp — hãy tắt app, cài bản mới nhất rồi mở lại')`; các lỗi khác giữ nguyên.
+- ### Verification (BE-033): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through: login trên DB cũ thiếu cột).

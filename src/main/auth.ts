@@ -154,7 +154,16 @@ export function findUserByUsername(db: AppDb, username: string): UserRow | undef
 export function login(db: AppDb, username: string, password: string): UserDTO {
   const clean = (username ?? '').trim();
   if (!clean || !password) throw new AppError('Tên đăng nhập và mật khẩu là bắt buộc');
-  const row = findUserByUsername(db, clean);
+  let row: UserRow | undefined;
+  try {
+    row = findUserByUsername(db, clean);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes('no such column')) {
+      throw new AppError('Dữ liệu cũ chưa được nâng cấp — hãy tắt app, cài bản mới nhất rồi mở lại');
+    }
+    throw e;
+  }
   // Dummy compare to keep timing uniform when user does not exist.
   const hash = row?.password_hash ?? '$2b$10$invalidinvalidinvalidinvalidinvalid12';
   const okPw = bcrypt.compareSync(password, hash);
