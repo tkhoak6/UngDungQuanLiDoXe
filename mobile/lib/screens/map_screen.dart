@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../core/format.dart';
+import '../core/retained_future.dart';
 import '../core/tokens.dart';
 import '../models/entities.dart';
 import '../notifications/notifications.dart';
@@ -26,15 +27,33 @@ class _MapScreenState extends ConsumerState<MapScreen>
   int? _zoneId;
   DateTime? _refreshedAt;
   Timer? _timer;
-  int _tick = 0;
   String? _error;
+  // L4 — giữ Future qua rebuild (pattern MO-013): timer tick 30s gọi
+  // refresh() thay vì tạo future mới trong build → không nháy/mất focus.
+  final _zonesRet = RetainedFuture<List<ParkingZone>>();
+  final _spotsRet = RetainedFuture<List<SpotCell>>();
+  final _availRet = RetainedFuture<List<ZoneAvailability>>();
+
+  /// Tải lại tường minh (nút Làm mới, timer 30s, sau đổi khu).
+  void _refresh() {
+    if (!mounted) return;
+    final repo = ref.read(parkingRepoProvider);
+    final zoneId = _zoneId;
+    setState(() {
+      _zonesRet.refresh(() => repo.zones());
+      if (zoneId != null) {
+        _spotsRet.refresh(() => repo.spots(zoneId));
+      }
+      _availRet.refresh(() => repo.availability());
+    });
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _timer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() => _tick++);
+      _refresh();
     });
   }
 
@@ -45,9 +64,9 @@ class _MapScreenState extends ConsumerState<MapScreen>
       _timer = null;
     } else if (state == AppLifecycleState.resumed && _timer == null) {
       _timer = Timer.periodic(const Duration(seconds: 30), (_) {
-        if (mounted) setState(() => _tick++);
+        _refresh();
       });
-      setState(() => _tick++);
+      _refresh();
     }
   }
 
@@ -60,8 +79,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
 
   @override
   Widget build(BuildContext context) {
-    // ignore: unused_local_variable
-    final tick = _tick;
     final repo = ref.watch(parkingRepoProvider);
     final highContrast = ref.watch(highContrastProvider);
     final session = ref.watch(sessionProvider);
@@ -91,7 +108,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
         ],
       ),
       body: FutureBuilder<List<ParkingZone>>(
-        future: repo.zones(),
+        // L4 — future giữ qua rebuild, nút refresh gọi _refresh() tường minh.
+        future: _zonesRet.of('zones', () => repo.zones()),
         builder: (context, zSnap) {
           if (zSnap.connectionState == ConnectionState.waiting) {
             return const Padding(
@@ -104,7 +122,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
               padding: const EdgeInsets.all(AppGaps.s16),
               child: ErrorBanner(
                 message: 'Không tải được sơ đồ.',
-                onRetry: () => setState(() => _tick++),
+                onRetry: _refresh,
               ),
             );
           }
@@ -114,13 +132,16 @@ class _MapScreenState extends ConsumerState<MapScreen>
               : zones.first.id;
           _zoneId = current;
           return FutureBuilder<List<SpotCell>>(
-            future: repo.spots(current!).then((v) {
-              _refreshedAt = DateTime.now();
-              _error = null;
-              return v;
-            }).catchError((Object e) {
-              _error = 'Không tải được ô đỗ.';
-              return <SpotCell>[];
+            // L4 — key theo khu: đổi khu mới fetch, rebuild thường tái dùng.
+            future: _spotsRet.of('spots-$current', () {
+              return repo.spots(current!).then((v) {
+                _refreshedAt = DateTime.now();
+                _error = null;
+                return v;
+              }).catchError((Object e) {
+                _error = 'Không tải được ô đỗ.';
+                return <SpotCell>[];
+              });
             }),
             builder: (context, sSnap) {
               if (sSnap.connectionState == ConnectionState.waiting) {
@@ -175,8 +196,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
                           height: 48,
                           child: IconButton(
                             tooltip: 'Làm mới',
-                            onPressed: () =>
-                                setState(() => _tick++),
+                            // L4 — refresh tường minh qua RetainedFuture.
+                            onPressed: _refresh,
                             icon: const Icon(Icons.refresh),
                           ),
                         ),
@@ -189,8 +210,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
                           horizontal: AppGaps.s16),
                       child: ErrorBanner(
                         message: _error!,
-                        onRetry: () =>
-                            setState(() => _tick++),
+                        onRetry: _refresh,
                       ),
                     ),
                   // MO-015 E3: banner Danger khi zone đầy + nút tìm khu còn chỗ.
@@ -202,7 +222,9 @@ class _MapScreenState extends ConsumerState<MapScreen>
                       total: cells.length,
                       zoneCode: zone.code,
                       onFindFree: () async {
-                        final av = await repo.availability();
+                        // L4 — availability giữ qua RetainedFuture.
+                        final av = await _availRet.of(
+                            'avail', () => repo.availability());
                         ZoneAvailability? pick;
                         for (final a in av) {
                           if (a.zoneId != current &&
@@ -249,18 +271,22 @@ class _MapScreenState extends ConsumerState<MapScreen>
                   Container(
                     padding: const EdgeInsets.symmetric(
                         horizontal: AppGaps.s16, vertical: AppGaps.s8),
-                    child: const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    // L1 — legend đủ 4 trạng thái (đồng nhất desktop §10.1).
+                    child: const Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: AppGaps.s16,
+                      runSpacing: AppGaps.s4,
                       children: [
                         _Legend(
                             color: AppColors.success, label: 'Trống'),
-                        SizedBox(width: AppGaps.s16),
                         _Legend(
                             color: AppColors.primary,
                             label: 'Đang đỗ'),
-                        SizedBox(width: AppGaps.s16),
                         _Legend(
-                            color: AppColors.danger,
+                            color: AppColors.warning,
+                            label: 'Đang giữ chỗ'),
+                        _Legend(
+                            color: AppColors.maintenance,
                             label: 'Bảo trì'),
                       ],
                     ),
@@ -292,6 +318,10 @@ class _MapScreenState extends ConsumerState<MapScreen>
       case 'occupied':
         st = SpotUiState.occupied;
         break;
+      case 'reserved':
+        // L1 — ô giữ chỗ render Warning (không rớt về free).
+        st = SpotUiState.reserved;
+        break;
       case 'maintenance':
         st = SpotUiState.maintenance;
         break;
@@ -301,35 +331,53 @@ class _MapScreenState extends ConsumerState<MapScreen>
     final plate = (c.occupyingPlate ?? '').isEmpty
         ? '••••'
         : _shortPlate(c.occupyingPlate!);
+    final tappable = st == SpotUiState.free;
     return Semantics(
       label: SpotUi.semanticLabel(c.spotNumber, st),
-      button: st == SpotUiState.free,
+      button: tappable,
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
-        onTap: st == SpotUiState.maintenance
-            ? null
-            : () => _detail(context, c, st, zone, session),
+        onTap: tappable
+            ? () => _detail(context, c, st, zone, session)
+            : (st == SpotUiState.reserved
+                ? () => _detail(context, c, st, zone, session)
+                : null),
         child: Container(
           decoration: BoxDecoration(
-            color: st == SpotUiState.occupied
-                ? SpotUi.fill(st, highContrast: highContrast)
-                : SpotUi.fill(st, highContrast: highContrast),
+            color: SpotUi.fill(st, highContrast: highContrast),
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: SpotUi.border(st),
+              // L3 — highContrast viền 2dp.
               width: highContrast ? 2 : 1,
             ),
           ),
-          child: Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            // L2 — ô bảo trì phủ hatch xám (đồng nhất desktop).
+            child: Stack(
               children: [
-                Text(c.spotNumber,
-                    style: AppText.mono(10,
-                        weight: FontWeight.w600)),
-                Text(
-                  st == SpotUiState.maintenance ? '🔧' : plate,
-                  style: AppText.mono(10),
+                if (st == SpotUiState.maintenance)
+                  const Positioned.fill(
+                    child: CustomPaint(painter: _HatchPainter()),
+                  ),
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(c.spotNumber,
+                          style: AppText.mono(10,
+                              weight: FontWeight.w600)),
+                      Text(
+                        st == SpotUiState.maintenance
+                            ? '🔧'
+                            : st == SpotUiState.reserved
+                                ? '⏳'
+                                : plate,
+                        style: AppText.mono(10),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -373,6 +421,10 @@ class _MapScreenState extends ConsumerState<MapScreen>
                 context.go('/login');
               },
             )
+          else if (st == SpotUiState.reserved)
+            // L1 — ô giữ chỗ chỉ xem (không đặt chồng).
+            const Text('Ô đang giữ chỗ — liên hệ quầy để nhận chỗ.',
+                style: AppText.helper)
           else
             const Text('Ô đang có xe — chỉ xem.',
                 style: AppText.helper),
@@ -406,6 +458,28 @@ class _Legend extends StatelessWidget {
       ],
     );
   }
+}
+
+/// L2 — họa tiết hatch chéo cho ô bảo trì (đồng nhất desktop):
+/// vạch xám trên nền trong suốt, phủ lên fill xám nhạt của ô.
+class _HatchPainter extends CustomPainter {
+  const _HatchPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = const Color(0x559AA0AA)
+      ..strokeWidth = 1.5;
+    const gap = 7.0;
+    final diag = size.width + size.height;
+    for (double d = -size.height; d < diag; d += gap) {
+      canvas.drawLine(
+          Offset(d, 0), Offset(d + size.height, size.height), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 /// MO-015 E3: strip Danger khi zone đầy (in-app, không push) + nút

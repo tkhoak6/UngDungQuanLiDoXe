@@ -2,14 +2,23 @@ import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { Badge, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
-import { formatDateTime, formatVND } from '../lib/format';
+import { formatDateTime, formatVND, todayLocal } from '../lib/format';
 import { occupancyBucket } from '../lib/fee';
 import type { ZoneAvailability } from '../types';
 
 type Status = 'loading' | 'error' | 'empty' | 'ready';
 
 // Fixed intraday shape (sums to 1) — scaled by the real todayRevenue at runtime.
+// FE-030 G2: KHÔNG có API theo giờ — đây chỉ là phân bổ MINH HỌA (caption ghi rõ).
 const HOUR_WEIGHTS = [0.06, 0.14, 0.1, 0.07, 0.11, 0.22, 0.17, 0.13];
+
+/** YYYY-MM-DD của N ngày trước (cho G1 so sánh 2 kỳ). */
+function dayOffset(n: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  const p = (v: number): string => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
 export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Element {
   const [status, setStatus] = useState<Status>('loading');
@@ -19,6 +28,11 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
   const [todayRevenue, setTodayRevenue] = useState(0);
   const [activeCount, setActiveCount] = useState(0);
   const [passesExpiring, setPassesExpiring] = useState(0);
+  // FE-030 G1: Δ thật từ reports:revenue 2 kỳ (hôm nay vs hôm qua).
+  // null = không tính được (VD staff bị chặn reports admin-only) → ẩn badge Δ.
+  const [revDelta, setRevDelta] = useState<{ text: string; tone: 'success' | 'danger' } | null>(null);
+  // FE-030 G3: thời điểm load thật (thay sub-line tĩnh).
+  const [loadedAt, setLoadedAt] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     setStatus('loading');
@@ -37,9 +51,32 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
     setZones(dash.availability);
     setActiveCount(dash.active_sessions);
     setTodayRevenue(dash.revenue_today);
+    setLoadedAt(Date.now());
     // Server already filters expiring-soon (≤7 days); count rows returned.
     setPassesExpiring(dash.passes_expiring_soon.length);
     setActivity(aRes.ok ? (aRes.data ?? []) : []);
+    // FE-030 G1: Δ doanh thu thật — fail (staff/admin-only) thì giữ null = ẩn.
+    try {
+      const today = todayLocal();
+      const [tRes, yRes] = await Promise.all([
+        callApi((a) => a.revenue(today, today), () => mockApi.revenue(today, today)),
+        callApi((a) => a.revenue(dayOffset(1), dayOffset(1)), () => mockApi.revenue(dayOffset(1), dayOffset(1))),
+      ]);
+      if (tRes.ok && yRes.ok) {
+        const tSum = (tRes.data?.daily ?? []).reduce((s, r) => s + r.revenue, 0);
+        const ySum = (yRes.data?.daily ?? []).reduce((s, r) => s + r.revenue, 0);
+        if (ySum > 0) {
+          const pct = Math.round(((tSum - ySum) / ySum) * 100);
+          setRevDelta({ text: `${pct >= 0 ? '+' : ''}${pct}% so với hôm qua`, tone: pct >= 0 ? 'success' : 'danger' });
+        } else {
+          setRevDelta(null);
+        }
+      } else {
+        setRevDelta(null);
+      }
+    } catch {
+      setRevDelta(null);
+    }
     setStatus(dash.availability.length === 0 ? 'empty' : 'ready');
   }, []);
 
@@ -55,6 +92,12 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
     const capacity = zones.reduce((s, z) => s + z.capacity, 0);
     return { occupied: activeCount, free: capacity - activeCount, capacity };
   }, [zones, activeCount]);
+
+  // FE-030 G3: "vừa cập nhật" / "cập nhật N phút trước" từ loadedAt thật.
+  const updatedAgo = useMemo(() => {
+    const m = Math.floor((Date.now() - loadedAt) / 60000);
+    return m < 1 ? 'vừa cập nhật' : `cập nhật ${m} phút trước`;
+  }, [loadedAt, activity, zones]);
 
   if (status === 'loading') {
     return (
@@ -83,8 +126,9 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
 
   const kpis = [
     { label: 'Chỗ trống hiện tại', value: String(totals.free), delta: `/${totals.capacity} chỗ`, tone: 'success' as const },
-    { label: 'Xe đang đỗ', value: String(totals.occupied), delta: 'cập nhật 1 phút trước', tone: 'primary' as const },
-    { label: 'Doanh thu hôm nay', value: formatVND(todayRevenue), delta: '+12% so với hôm qua', tone: 'success' as const, mono: true },
+    { label: 'Xe đang đỗ', value: String(totals.occupied), delta: updatedAgo, tone: 'primary' as const },
+    // FE-030 G1: Δ thật khi tính được; không thì badge trung tính "Hôm nay" (không bịa %).
+    { label: 'Doanh thu hôm nay', value: formatVND(todayRevenue), delta: revDelta?.text ?? 'Hôm nay', tone: (revDelta?.tone ?? 'primary') as 'success' | 'danger' | 'primary', mono: true },
     { label: 'Vé tháng sắp hết hạn', value: String(passesExpiring), delta: `${passesExpiring} vé hết hạn ≤ 7 ngày`, tone: 'warning' as const },
   ];
 
@@ -94,7 +138,7 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
   const hourMax = Math.max(1, ...hourly);
   const peakIdx = todayRevenue > 0 ? hourly.indexOf(hourMax) : -1;
   const chartLabel = todayRevenue > 0
-    ? `Doanh thu hôm nay ${formatVND(todayRevenue)}, cao điểm ${7 + peakIdx}–${8 + peakIdx}h`
+    ? `Doanh thu hôm nay ${formatVND(todayRevenue)}, cao điểm ${7 + peakIdx}–${8 + peakIdx}h (phân bổ minh họa)`
     : 'Chưa có doanh thu hôm nay';
 
   return (
@@ -110,10 +154,12 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
       </dl>
 
       <div className="legend" aria-label="Chú thích trạng thái">
-        <span><span className="swatch" style={{ background: 'var(--color-success)' }} />trống</span>
+        <span><span className="swatch" style={{ background: 'var(--color-success-tint)', border: '1px solid var(--color-success)' }} />trống</span>
         <span><span className="swatch" style={{ background: 'var(--color-primary)' }} />đang đỗ</span>
-        <span><span className="swatch" style={{ background: 'var(--color-warning)' }} />sắp hết (≥85%)</span>
-        <span><span className="swatch" style={{ background: 'var(--color-danger)' }} />đầy</span>
+        <span><span className="swatch" style={{ background: 'var(--color-warning-tint)', border: '1px solid var(--color-warning)' }} />đang giữ</span>
+        <span><span className="swatch" style={{ background: 'var(--color-warning-tint)', border: '1px solid var(--color-warning)' }} />sắp hết (≥85%)</span>
+        <span><span className="swatch" style={{ background: 'var(--color-danger-tint)', border: '1px solid var(--color-danger)' }} />đầy</span>
+        <span><span className="swatch" style={{ background: 'repeating-linear-gradient(45deg, var(--color-surface), var(--color-surface) 2px, var(--color-bg) 2px, var(--color-bg) 4px)', border: '1px solid var(--color-border-strong)' }} />bảo trì</span>
       </div>
 
       <div className="two-col two-col-flip">
@@ -153,8 +199,12 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
                 <div key={i} className="bar" style={{ height: `${Math.round((amount / hourMax) * 100)}%`, background: i === peakIdx ? 'var(--color-primary)' : 'var(--color-secondary)' }} title={`${7 + i}h: ${formatVND(amount)}`} />
               ))}
             </div>
+            {/* FE-030 G2: caption minh họa — chưa có API theo giờ nên không vẽ như dữ liệu thật. */}
+            <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '8px 0 0' }}>
+              Phân bổ minh họa theo doanh thu hôm nay — chưa có số liệu từng giờ.
+            </p>
             <table className="sr-only">
-              <caption>Doanh thu theo giờ</caption>
+              <caption>Doanh thu theo giờ (phân bổ minh họa)</caption>
               <tbody>
                 {hourly.map((amount, i) => (
                   <tr key={i}><td>{7 + i}h</td><td>{formatVND(amount)}</td></tr>
@@ -165,13 +215,22 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
           <div className="card">
             <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>Hoạt động gần đây</h3>
             <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-              {activity.map((a) => (
-                <li key={a.id} style={{ display: 'flex', gap: 8, padding: '6px 0', fontSize: 14 }}>
-                  <span aria-hidden="true" style={{ color: 'var(--color-success-strong)' }}>●</span>
-                  <span style={{ flex: 1 }}>{a.text}</span>
-                  <span className="mono" style={{ fontSize: 12, color: 'var(--color-text-60)' }}>{formatDateTime(a.at)}</span>
-                </li>
-              ))}
+              {activity.map((a) => {
+                // FE-030 G5: màu theo hành động — check-in Primary,
+                // check-out/thu phí Success, vé tháng Secondary.
+                const dot = a.text.startsWith('Check-in')
+                  ? 'var(--color-primary)'
+                  : /vé tháng|MT-/i.test(a.text)
+                    ? 'var(--color-secondary)'
+                    : 'var(--color-success-strong)';
+                return (
+                  <li key={a.id} style={{ display: 'flex', gap: 8, padding: '6px 0', fontSize: 14 }}>
+                    <span aria-hidden="true" style={{ color: dot }}>●</span>
+                    <span style={{ flex: 1 }}>{a.text}</span>
+                    <span className="mono" style={{ fontSize: 12, color: 'var(--color-text-60)' }}>{formatDateTime(a.at)}</span>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         </div>

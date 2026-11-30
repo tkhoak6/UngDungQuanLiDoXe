@@ -111,7 +111,7 @@ export function AttendanceShifts(): JSX.Element {
             <>
               <Alert tone="danger">Phiên của bạn không còn quyền — đăng nhập lại.</Alert>
               <div style={{ marginTop: 12 }}>
-                <Button variant="neutral" onClick={logout}>Đăng nhập lại</Button>
+                <Button variant="neutral" onClick={logout}>Đăng xuất & đăng nhập lại</Button>
               </div>
             </>
           )

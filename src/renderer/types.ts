@@ -142,6 +142,8 @@ export interface ParkingSession {
   daily_rate_applied: number;
   total_fee: number | null;
   discount_amount: number;
+  // v009 BE-025 (nối FE-030 C4): lý do giảm giá, NULL = không giảm (mirror src/shared/types.ts).
+  discount_reason?: string | null;
   created_by: number | null;
   closed_by: number | null;
   created_at: string;
@@ -161,6 +163,8 @@ export interface CheckInInput {
 export interface CheckOutInput {
   ticket_code: string;
   discount_amount?: number;
+  // v009 BE-025 (nối FE-030 C4): giảm >0 bắt buộc non-empty ≤200 (validate ở app).
+  discount_reason?: string;
   payment_method: PaymentMethod;
 }
 
@@ -522,6 +526,8 @@ export interface TxRow {
   payment_method: PaymentMethod | null;
   amount: number; // VND thực thu (payments.amount)
   note: string | null;
+  // v009 BE-025: lý do giảm giá của session (đối soát ca, mirror src/shared/types.ts).
+  discount_reason?: string | null;
 }
 
 export interface TxListOutput {

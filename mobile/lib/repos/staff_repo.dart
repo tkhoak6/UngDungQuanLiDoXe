@@ -142,6 +142,19 @@ ORDER BY work_date DESC LIMIT 1
     return rows.first['work_date'] as String;
   }
 
+  /// M1 — két bàn giao: closing_cash của ca đã chốt gần nhất
+  /// (prefill vào opening ca mới, kèm note "Két bàn giao").
+  Future<int?> lastClosingCash(int userId) async {
+    final d = await _db.db;
+    final rows = await d.rawQuery('''
+SELECT closing_cash FROM attendance
+WHERE user_id = ? AND closing_cash IS NOT NULL
+ORDER BY work_date DESC, id DESC LIMIT 1
+''', [userId]);
+    if (rows.isEmpty) return null;
+    return rows.first['closing_cash'] as int?;
+  }
+
   String _stamp(DateTime n) =>
       '${n.year}-${n.month.toString().padLeft(2, '0')}-${n.day.toString().padLeft(2, '0')} '
       '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}:${n.second.toString().padLeft(2, '0')}';

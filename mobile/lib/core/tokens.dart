@@ -22,6 +22,12 @@ class AppColors {
   // Text trên tint — đạt tương phản ≥4.5:1 (§10.1).
   static const successText = Color(0xFF15803D);
   static const warningText = Color(0xFF92400E);
+  // O1 — dangerText #B91C1C (mirror desktop index.css danger-strong),
+  // dùng cho chữ trên dangerTint (text #DC2626 trên tint chỉ ~4.0:1).
+  static const dangerText = Color(0xFFB91C1C);
+
+  // L2 — xám bảo trì (đỏ = đầy/lỗi, không dùng cho maintenance).
+  static const maintenance = Color(0xFF9AA0AA);
 }
 
 /// Spacing scale 4/8/12/16/24/32 — không phát minh số khác.
@@ -60,7 +66,8 @@ class AppText {
 }
 
 /// Mapping trạng thái chỗ → màu (DESIGN.md §10.1).
-enum SpotUiState { free, occupied, maintenance }
+/// L1 — thêm `reserved` (ô giữ chỗ): fill warningTint + viền warning.
+enum SpotUiState { free, occupied, reserved, maintenance }
 
 class SpotUi {
   SpotUi._();
@@ -68,11 +75,16 @@ class SpotUi {
   static Color fill(SpotUiState s, {required bool highContrast}) {
     switch (s) {
       case SpotUiState.free:
-        return highContrast ? AppColors.successTint : AppColors.successTint;
+        // L3 — highContrast trả fill đậm (không còn nhánh chết).
+        return highContrast ? AppColors.success : AppColors.successTint;
       case SpotUiState.occupied:
         return AppColors.primary;
+      case SpotUiState.reserved:
+        return highContrast ? AppColors.warning : AppColors.warningTint;
       case SpotUiState.maintenance:
-        return const Color(0x11111827);
+        return highContrast
+            ? const Color(0x339AA0AA)
+            : const Color(0x119AA0AA);
     }
   }
 
@@ -82,8 +94,11 @@ class SpotUi {
         return AppColors.success;
       case SpotUiState.occupied:
         return AppColors.primary;
+      case SpotUiState.reserved:
+        return AppColors.warning;
       case SpotUiState.maintenance:
-        return AppColors.danger;
+        // L2 — xám thay đỏ (đỏ = đầy/lỗi), nền hatch vẽ ở map_screen.
+        return AppColors.maintenance;
     }
   }
 
@@ -93,6 +108,8 @@ class SpotUi {
         return '$spotNumber: trống';
       case SpotUiState.occupied:
         return '$spotNumber: đang đỗ';
+      case SpotUiState.reserved:
+        return '$spotNumber: đang giữ chỗ';
       case SpotUiState.maintenance:
         return '$spotNumber: bảo trì';
     }

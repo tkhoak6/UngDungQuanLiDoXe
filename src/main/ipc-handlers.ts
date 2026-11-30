@@ -103,6 +103,7 @@ import {
   type VehicleType,
   type ZoneAvailability,
 } from '../shared/types';
+import { DiscountReasonError, normalizeDiscountReason } from '../shared/discount-reason';
 
 type Handler<K extends IpcChannel> = (
   db: AppDb,
@@ -731,6 +732,17 @@ export function registerIpcHandlers(db: AppDb): void {
     }
     if (!ticketCode) throw new AppError('Mã vé là bắt buộc (nhập tay hoặc quét QR)');
     const discount = Math.max(0, Math.floor(input.discount_amount ?? 0));
+    // BE-025 (nối FE-030 C4): giảm > 0 bắt buộc lý do non-empty ≤200 ký tự
+    // (message Việt); giảm = 0 → ép null (bỏ qua input gửi kèm).
+    let discountReason: string | null;
+    try {
+      discountReason = normalizeDiscountReason(discount, input.discount_reason);
+    } catch (e) {
+      if (e instanceof DiscountReasonError) {
+        throw new ValidationError({ discount_reason: [e.message] }, e.message);
+      }
+      throw e;
+    }
     const pay = d.transaction(() => {
       const s = d.prepare(`SELECT * FROM parking_sessions WHERE ticket_code = ?`).get(ticketCode) as ParkingSession | undefined;
       if (!s) throw new AppError('Không tìm thấy vé');
@@ -738,9 +750,9 @@ export function registerIpcHandlers(db: AppDb): void {
       const fee = preview(d, s.ticket_code, discount);
       d.prepare(
         `UPDATE parking_sessions
-         SET check_out_at = ?, status = 'completed', total_fee = ?, discount_amount = ?, closed_by = ?
+         SET check_out_at = ?, status = 'completed', total_fee = ?, discount_amount = ?, discount_reason = ?, closed_by = ?
          WHERE id = ?`,
-      ).run(fee.check_out_at, fee.total_fee, fee.discount_amount, me.id, s.id);
+      ).run(fee.check_out_at, fee.total_fee, fee.discount_amount, discountReason, me.id, s.id);
       if (s.spot_id !== null) {
         d.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ?`).run(s.spot_id);
       }
@@ -2213,7 +2225,8 @@ export function registerIpcHandlers(db: AppDb): void {
       COALESCE(vs.license_plate, vm.license_plate) AS license_plate,
       COALESCE(zs.code, zm.code) AS zone_code, COALESCE(zs.name, zm.name) AS zone_name,
       u.full_name AS received_by_name, u.username AS received_by_username,
-      p.payment_method AS payment_method, p.amount AS amount, p.note AS note`;
+      p.payment_method AS payment_method, p.amount AS amount, p.note AS note,
+      ps.discount_reason AS discount_reason`;
     const total = (d.prepare(`SELECT COUNT(*) AS c ${fromSql} ${where}`).get(...vals) as { c: number }).c;
     const rows = d
       .prepare(`SELECT ${selectCols} ${fromSql} ${where} ORDER BY p.paid_at DESC, p.id DESC LIMIT ? OFFSET ?`)

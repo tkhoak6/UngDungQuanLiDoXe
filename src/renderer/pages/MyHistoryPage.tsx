@@ -178,7 +178,7 @@ export function MyHistoryPage(): JSX.Element {
                 {error || 'Phiên của bạn không còn quyền — đăng nhập lại.'}
               </div>
               <div style={{ marginTop: 12 }}>
-                <Button variant="neutral" onClick={logout}>Đăng nhập lại</Button>
+                <Button variant="neutral" onClick={logout}>Đăng xuất & đăng nhập lại</Button>
               </div>
             </>
           ) : (

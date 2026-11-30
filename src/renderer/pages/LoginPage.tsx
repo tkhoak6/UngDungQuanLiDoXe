@@ -216,7 +216,7 @@ export function LoginPage(): JSX.Element {
         aria-label={mode === 'login' ? 'Đăng nhập' : 'Đăng ký tài khoản khách'}
         aria-busy={busy}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+        <div className="login-brandrow" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
           <span className="login-logo" aria-hidden="true">B</span>
           <div>
             <div style={{ fontWeight: 800, fontSize: 18, color: 'var(--color-primary)', lineHeight: 1.25 }}>
@@ -227,7 +227,7 @@ export function LoginPage(): JSX.Element {
             </div>
           </div>
         </div>
-        <h2 style={{ margin: '0 0 4px', fontSize: 20 }}>
+        <h2 className="login-head" style={{ margin: '0 0 4px', fontSize: 20 }}>
             {mode === 'login' ? 'Đăng nhập' : 'Đăng ký tài khoản khách'}
           </h2>
           <p style={{ margin: '0 0 16px', color: 'var(--color-text-60)', fontSize: 14 }}>
@@ -334,7 +334,8 @@ export function LoginPage(): JSX.Element {
               {/* FE-026: Ghi nhớ đăng nhập — default OFF (máy quầy dùng chung).
                   Tick → `auth:login {remember:true}` + cất token; mở app sau
                   tự `auth:resume` (xoay token) vào thẳng app. */}
-              <label className="field-hint" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', margin: '0 0 12px' }}>
+              {/* FE-030 A4: nhãn 14px (đồng nhất .field > label), không 12px field-hint. */}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', margin: '0 0 12px', fontSize: 14 }}>
                 <input
                   type="checkbox"
                   checked={remember}
@@ -397,7 +398,7 @@ export function LoginPage(): JSX.Element {
                   <span id="reg-phone-desc" className="field-error">
                     {regErrors.phone}{' '}
                     {phoneTaken && (
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={goToLoginPrefillPhone} style={{ height: 'auto', padding: '0 4px' }}>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={goToLoginPrefillPhone}>
                         Đăng nhập ngay
                       </button>
                     )}
@@ -432,7 +433,7 @@ export function LoginPage(): JSX.Element {
                 {regErrors.password !== undefined ? (
                   <span id="reg-password-desc" className="field-error">{regErrors.password}</span>
                 ) : (
-                  <span id="reg-password-hint" className="field-hint">Nên ≥8 ký tự, có số và chữ hoa.</span>
+                  <span id="reg-password-hint" className="field-hint">Mật khẩu phải ≥6 ký tự.</span>
                 )}
               </div>
               <div className="field">

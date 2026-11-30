@@ -356,4 +356,102 @@ không đặt được, sai là báo đỏ. Khó dùng.
 - Chưa chạy: nhìn tay trên Electron 1280+ và cửa sổ hẹp/thấp + mode Đăng
   ký (form cao, kiểm tra cuộn) — cần designer QA (Phase 3).
 
+---
+
+## FE-030 — Sửa toàn bộ finding desktop DS-015 §A–§J (nối design-audit-02)
+
+Chỉ `src/renderer/*`. Không thêm API mới — `myPasses()` bọc IPC `customer:passes`
+sẵn có (BE-010); F1 dùng `attendance:today`, G1 dùng `reports:revenue` sẵn có.
+
+### High (5/5 xong)
+
+- **G1** (`DashboardPage.tsx`): bỏ "+12% bịa" → tính Δ thật từ
+  `reports:revenue` hôm nay vs hôm qua (`dayOffset(1)`); fail (staff bị chặn
+  admin-only) hoặc hôm qua = 0 → badge trung tính "Hôm nay", không bịa số.
+- **G2**: giữ chart + caption "Phân bổ minh họa theo doanh thu hôm nay —
+  chưa có số liệu từng giờ." (+ caption bảng sr-only, aria-label chart).
+- **F1** (`AppShell.tsx`): bỏ "Ca sáng · 07:00–15:00" cứng → fetch
+  `attendance:today`: đang trực hiện "Tên ca · giờ", chưa vào ca hiện
+  "Chưa vào ca", lỗi/không role staff → ẩn hẳn.
+- **C1** (`SessionsPage.tsx`): "Hóa đơn — fee preview (bắt buộc)" →
+  "Hóa đơn — xem trước phí".
+- **B8 + B7** (`GuestPage.tsx` + mới `MyPassesPage.tsx`): thêm tab "Vé tháng"
+  thứ 6 (Section A table vé mine-only + Section B đăng ký qua BuyPassDialog,
+  E1 highlight `data-pass-code`); deep-link E1 trỏ sang tab mới (B7 xong cùng).
+
+### Medium (10/10 xong)
+
+- **A1** hint → "Mật khẩu phải ≥6 ký tự." (khớp validate). **B1** typo →
+  "Đang làm mới…". **B2** topbar guest `flex-wrap` + ẩn clock/hint <900px
+  (class `guest-topbar/guest-clock/guest-hint`). **B3** bỏ "15 phút" bịa →
+  copy "Chọn khu còn chỗ bên dưới." + nút cuộn tới `#guest-zone-chips`.
+  **B4** legend Dashboard đủ 6 mục (thêm đang-giữ + bảo trì, mirror Guest).
+  **B5** bỏ `tabIndex` ô read-only (giữ `aria-label`). **D1** (`PassesPage.tsx`):
+  bỏ `BASE_MONTHLY` → giá từ zone đang chọn (`price_per_day × 30`, 12T −10%
+  mirror backend `calculatePassPrice`, fallback 300k như server) + dòng ghi
+  nguồn giá. **C2** copy quy tắc phí từ `ParkingSettings`
+  (`fee_grace_minutes`/`fee_day_threshold_hours` qua `app-config:get`),
+  lỗi → "Theo quy tắc giá của bãi." **G4** `.kpi-grid` 2 cột ≤1023px.
+  **H1** "Đăng nhập lại" → "Đăng xuất & đăng nhập lại" (Management +
+  Attendance + 8 màn guard/forbidden còn lại). **I1** "Chỉ 4 việc" → "Chỉ 3
+  việc" (rationale + guide card — banner chỉ liệt kê 3). **I2** bỏ inline
+  style nút "Hướng dẫn bật" (giữ `btn-ghost btn-sm`). **J1** (`ui.tsx` Field):
+  slugify label (lowercase, bỏ dấu, `-` thay space) + hậu tố `useId` chống trùng.
+
+### Low (11/11 xong)
+
+- **A2** CSS căn giữa login theo class `.login-brandrow/.login-head` (bỏ
+  child-selector giòn) + JSX gắn class. **A3** bỏ inline style nút
+  "Đăng nhập ngay". **A4** nhãn remember 14px. **B6** `.slot` 11px → 12px
+  (token scale). **C3** nút "Chuyển sang Check-out" → `btn-ghost btn-sm`.
+  **C4** field "Lý do giảm giá" bắt buộc khi giảm >0 (validate client ở
+  `handleCheckOut`; IPC `sessions:check-out` không có field reason nên chỉ
+  gate UI — ghi rõ cho BE nếu muốn persist). **C5** `aria-describedby`
+  `#ci-ready-hint` cạnh nút check-in disabled. **E1** countdown <1p →
+  "Sắp hết hạn" (không "Hết hạn sau 0p"). **F2** nút Đăng xuất sidebar giữ
+  padding token, font 14px. **G3** sub-line từ `loadedAt` thật ("vừa cập nhật"
+  / "cập nhật N phút trước"). **G5** bullet hoạt động theo action (check-in
+  Primary, check-out Success, vé tháng Secondary). **H2** tabs Quản lý thêm
+  Home/End. **J2** skeleton `role="status"`. **J3** class `.row-actions`
+  (gap 8px, `btn-sm` 13px) dùng ở PassesPage actions.
+
+### API mới bọc IPC cũ (cho @reviewer/BE)
+
+- `RendererApi.myPasses()` + mock (`lib/api.ts`, `mockApi.ts`): gọi IPC
+  `customer:passes {}` sẵn có (BE-010) — KHÔNG thêm IPC/channel/DB.
+- `MyPassesPage.tsx` (~200 dòng): Section A/B theo P3, states
+  loading/error/empty/success, `role="form"` ngoài scope (dùng page-head).
+
+### Verification (FE-030)
+
+- `npx tsc --noEmit` → **pass**. Không `console.log`.
+- `npm run build:renderer` (vite) → **built in 6.55s**, không restart app.
+- Chưa chạy: click-through GUI thật (E1 deep-link sang tab Vé tháng, Δ G1
+  với DB có 2 ngày doanh thu, ca thật F1, đăng ký vé customer) — chờ designer
+  QA tay (Phase 3).
+
+## FE-031 — Nối lý do giảm giá + fix toast Vé tháng (nối BE-025 + DS-016 R-NEW1)
+
+Chỉ `src/renderer/*`. Không sửa validation (backend đã làm ở BE-025), không đổi UI.
+
+- **R-NEW1** (`MyPassesPage.tsx:55`): `{ id, tone: text }` → `{ id, tone, text }`
+  — toast tab Vé tháng hiện rỗng + sai tone (đúng như audit DS-016 §R4).
+- **discount_reason** (`SessionsPage.tsx:233-234`): `handleCheckOut` gửi
+  `discount_reason: discountReason.trim() || undefined` kèm `discount_amount`
+  qua cả `api.checkOut` lẫn `mockApi` (backend BE-025 đã nhận + persist,
+  IPC forward input as-is).
+- **Types** (`renderer/types.ts`, mirror `src/shared/types.ts` BE-025):
+  `CheckOutInput.discount_reason?`, `ParkingSession.discount_reason?`,
+  `TxRow.discount_reason?` (optional để seed mock cũ không vỡ type).
+- **Mock** (`mockApi.ts:checkOut`): lưu `discount_reason` vào session done
+  (giảm >0 → giữ lý do, giảm =0 → `null` như backend).
+
+### Verification (FE-031)
+
+- `npx tsc --noEmit` → **pass**. Không `console.log` (grep 2 file đổi).
+- `npm run build:renderer` (vite) → **built in 10.51s**, không restart app.
+- Chưa chạy: click-through check-out giảm giá có lý do thật — chờ QA tay.
+
+
+
 

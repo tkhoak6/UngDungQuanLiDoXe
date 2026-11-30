@@ -913,3 +913,64 @@ DB packaged app nằm ở `<userData>/parking.db`.
   ensure lần 2 trả CÙNG key (không xoay); sign/verify round-trip ok; key hỏng
   → tự sinh lại. Không restart app.
 - **Status: verified** (logic + types chạy thật; chưa test GUI click-through).
+
+## BE-025 — Lưu lý do giảm giá khi check-out (nối FE-030 §C4)
+
+- Vấn đề (design-audit-02 §C4): check-out chỉ có số tiền giảm, không bắt buộc lý
+  do khi > 0 → khó đối soát ca. FE-030 đã thêm field UI + gate client
+  (`SessionsPage.tsx:371-377,226-229`) nhưng IPC chưa nhận/persist.
+- DB (`specs/schema.sql` v009 + `specs/migration-009-discount-reason.sql` mới):
+  `parking_sessions` + 1 cột NULLABLE `discount_reason TEXT` (NULL = không giảm;
+  row cũ không backfill — đúng ngữ nghĩa ngay). Quy tắc "giảm > 0 bắt buộc
+  non-empty ≤ 200 ký tự" ép Ở APP (cùng quy ước `users.address`/`notes` v005:
+  DB giữ TEXT thuần, không CHECK) để migration chỉ là 1 câu ALTER an toàn.
+- `src/main/db.ts` → `runMigration009()` sau 008 trong `openDatabase()`
+  (thứ tự 002 → … → 009): detect cột `discount_reason` trong
+  `pragma_table_info('parking_sessions')` thì skip không backup (DB mới
+  bootstrap đã gộp v009); thiếu → checkpoint WAL + copy
+  `parking.db` → `parking.db.bak-009`, `exec` file, `foreign_key_check` sạch.
+  Idempotent 2 lớp — skip khi có cột (chính) + bỏ qua lỗi `duplicate column`
+  khi chạy dở/check race (phụ; SQLite không có ADD COLUMN IF NOT EXISTS).
+- `src/shared/discount-reason.ts` (mới, pure — test được không cần Electron):
+  `normalizeDiscountReason(discount, raw)` — discount ≤ 0 → `null` (bỏ qua mọi
+  input gửi kèm); discount > 0 → thiếu/rỗng → ném `DiscountReasonError`
+  `'Vui lòng nhập lý do giảm giá khi có giảm giá.'`; dài > 200 → ném
+  `'Lý do giảm giá tối đa 200 ký tự.'`; hợp lệ → trả chuỗi đã trim.
+- `src/main/ipc-handlers.ts` → `sessions:check-out`: validate lý do TRƯỚC khi
+  chạm DB (map `DiscountReasonError` → `ValidationError` field
+  `discount_reason`, message Việt hiện thẳng ở `outError`); persist trong CÙNG
+  transaction checkout (`UPDATE sessions SET … discount_reason = ? …`) nên
+  receipt trả về (`SELECT *` sau UPDATE) + `sessions:history`/`active`/`verify-qr`
+  tự có cột mới để đối soát. `payments.note` KHÔNG đụng (tránh chạm kind
+  `adjust` = note LIKE `'điều chỉnh%'`).
+- `reports:transactions`: `SELECT` thêm `ps.discount_reason AS discount_reason`
+  (đối soát ca ở tab Chi tiết) + `TxRow.discount_reason: string | null`.
+- Types (`src/shared/types.ts`): `ParkingSession.discount_reason: string | null`,
+  `CheckOutInput.discount_reason?: string`. Contract cho @frontend:
+  `api-contract.md` §8 + §15 (TxRow).
+- GHI CHÚ cho @frontend (việc còn lại, NGOÀI scope BE-025): `SessionsPage`
+  `handleCheckOut` + `api.checkOut`/`mockApi.checkOut` + `renderer/types.ts`
+  (`CheckOutInput`/`ParkingSession`) chưa truyền/nhận `discount_reason` —
+  gửi `discount_reason: discountReason.trim() || undefined` kèm
+  `discount_amount` là xong (backend đã nhận, IPC forward input as-is).
+  KHÔNG restart app; KHÔNG đụng mobile.
+
+### Verification (BE-025)
+
+- `npx tsc --noEmit` → **pass**.
+- `npx vitest run --config vitest.backend.config.ts` → **pass**
+  (`discount-reason` 6 case mới: 0/null → null kể cả gửi kèm; âm/NaN → null;
+  >0 thiếu → message Việt; >200 → message Việt; trim + biên 200 OK;
+  non-string → lỗi; fee 10 + qr 6 + notifications 16 + session-store 8 cũ giữ nguyên).
+- IPC thật (script chạy bằng Electron-as-Node `ELECTRON_RUN_AS_NODE=1`
+  để nạp được binding better-sqlite3 build cho Electron ABI; DB file tạm
+  bootstrap schema+seed, login staff01/admin thật qua
+  `establishSessionFromUserId`, gọi handler `sessions:check-out` đã capture —
+  script ngoài scope đã xóa sau chạy):
+  giảm 5000 thiếu lý do → fail `'Vui lòng nhập lý do giảm giá khi có giảm giá.'`;
+  đủ lý do → success, `session.discount_reason` đọc lại đúng + `sessions:history`
+  có cột; lý do 201 ký tự → fail `'Lý do giảm giá tối đa 200 ký tự.'`;
+  giảm 0 gửi kèm lý do → lưu `null`; `reports:transactions` (admin) thấy
+  `discount_reason` đúng. **pass 5/5**.
+- **Status: partially_verified** (logic + types + unit + IPC-level đều chạy thật;
+  chỉ chưa test GUI click-through end-to-end).

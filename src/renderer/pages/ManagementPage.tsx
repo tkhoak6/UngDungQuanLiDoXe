@@ -45,7 +45,7 @@ export function ManagementPage({ onNavigate }: Props): JSX.Element {
       <div className="card">
         <Alert tone="danger">Bạn không có quyền truy cập trang này.</Alert>
         <div style={{ marginTop: 12 }}>
-          <Button variant="neutral" onClick={logout}>Đăng nhập lại</Button>
+          <Button variant="neutral" onClick={logout}>Đăng xuất & đăng nhập lại</Button>
         </div>
       </div>
     );
@@ -75,11 +75,16 @@ export function ManagementPage({ onNavigate }: Props): JSX.Element {
         role="tablist"
         aria-label="Quản lý"
         onKeyDown={(e) => {
-          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+          // FE-030 H2: ←/→ + Home/End (đồng nhất Guest tab row).
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
           e.preventDefault();
           const idx = TABS.findIndex((t) => t.key === tab);
-          const next = TABS[(idx + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
-          requestTab(next.key);
+          let next = idx;
+          if (e.key === 'ArrowRight') next = (idx + 1) % TABS.length;
+          else if (e.key === 'ArrowLeft') next = (idx - 1 + TABS.length) % TABS.length;
+          else if (e.key === 'Home') next = 0;
+          else if (e.key === 'End') next = TABS.length - 1;
+          requestTab(TABS[next].key);
         }}
       >
         {TABS.map((t) => (

@@ -34,6 +34,10 @@
 --       → giữ chỗ 24/24 + qua đêm (BE-019): BỎ khung 06:00–22:00,
 --       `end != start` (end < start = qua đêm), duration qua đêm
 --       `CASE ... BETWEEN 900 AND 14400` (15p–4h).
+--     - v009 (migration-009-discount-reason): `parking_sessions` + 1 cột NULLABLE
+--       `discount_reason` TEXT (lý do giảm giá lúc check-out, FE-030 C4/BE-025;
+--       NULL = không giảm; giảm >0 bắt buộc non-empty ≤200 ký tự ở app;
+--       DB giữ TEXT thuần như `address`/`notes`, không CHECK).
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -170,6 +174,9 @@ CREATE TABLE IF NOT EXISTS parking_sessions (
   daily_rate_applied   INTEGER NOT NULL CHECK (daily_rate_applied >= 0),  -- snapshot giá zone tại check-in
   total_fee            INTEGER NULL CHECK (total_fee IS NULL OR total_fee >= 0), -- chốt khi check-out
   discount_amount      INTEGER NOT NULL DEFAULT 0 CHECK (discount_amount >= 0),
+  discount_reason      TEXT NULL, -- v009 BE-025: lý do giảm giá (FE-030 C4, đối soát ca);
+                       -- NULL = không giảm; giảm >0 bắt buộc non-empty ≤200 ở app
+                       -- (DB giữ TEXT thuần như address/notes, không CHECK)
   created_by           INTEGER NULL REFERENCES users(id) ON DELETE SET NULL ON UPDATE CASCADE,
   closed_by            INTEGER NULL REFERENCES users(id) ON DELETE SET NULL ON UPDATE CASCADE,
   created_at           TEXT NOT NULL DEFAULT (datetime('now')),

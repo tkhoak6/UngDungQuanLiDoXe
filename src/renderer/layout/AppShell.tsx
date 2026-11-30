@@ -1,6 +1,8 @@
 import type { JSX, ReactNode } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import { callApi } from '../lib/api';
+import { mockApi } from '../lib/mockApi';
 import {
   ChartColumn,
   SquareParking,
@@ -75,6 +77,26 @@ export function AppShell({ page, onNavigate, children }: Props): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const avatarRef = useRef<HTMLButtonElement>(null);
+  // FE-030 F1: ca làm việc thật từ `attendance:today` (không hard-code).
+  // null = không dữ liệu → ẩn hẳn; 'Chưa vào ca' khi đã vào màn mà chưa check-in.
+  const [shiftText, setShiftText] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (role !== 'admin' && role !== 'staff') return;
+    let cancelled = false;
+    void callApi((a) => a.attendanceToday(), () => mockApi.attendanceToday()).then((res) => {
+      if (cancelled || !res.ok || !res.data) return;
+      const { shift, attendance } = res.data;
+      setShiftText(
+        attendance !== null && attendance.check_out_at === null
+          ? `${shift.name} · ${shift.start_time}–${shift.end_time}`
+          : 'Chưa vào ca',
+      );
+    });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [role]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -131,7 +153,8 @@ export function AppShell({ page, onNavigate, children }: Props): JSX.Element {
               {role === 'admin' ? 'Admin' : role === 'staff' ? 'Nhân viên' : role === 'customer' ? 'Khách hàng' : 'Khách'}
             </span>
           </div>
-          <button className="btn btn-ghost btn-sm" onClick={logout} style={{ paddingLeft: 0 }}>
+          {/* FE-030 F2: giữ padding token 12px, font 14px (không sát lề). */}
+          <button className="btn btn-ghost btn-sm" onClick={logout} style={{ fontSize: 14 }}>
             Đăng xuất
           </button>
         </div>
@@ -140,9 +163,11 @@ export function AppShell({ page, onNavigate, children }: Props): JSX.Element {
         <header className="topbar">
           <span className="topbar-title">{TITLES[page]}</span>
           <div className="topbar-right">
-            <span className="mono" style={{ fontSize: 12, color: 'var(--color-text-60)' }}>
-              Ca sáng · 07:00–15:00
-            </span>
+            {shiftText !== null && (
+              <span className="mono" style={{ fontSize: 12, color: 'var(--color-text-60)' }} aria-label="Ca làm việc hiện tại">
+                {shiftText}
+              </span>
+            )}
             {/* FE-026: avatar dropdown (Tên + vai trò + Đăng xuất) cho MỌI role. */}
             <div ref={menuRef} style={{ position: 'relative' }}>
               <button

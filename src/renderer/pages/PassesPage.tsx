@@ -12,7 +12,9 @@ type Status = 'loading' | 'error' | 'ready';
 
 const PACKS = [1, 3, 6, 12] as const;
 type PackMonths = (typeof PACKS)[number];
-const BASE_MONTHLY = 300000;
+// FE-030 D1: bỏ BASE_MONTHLY hard-code — giá preview lấy từ zone đang chọn
+// (công thức staff: price_per_day × 30, gói 12T −10%, mirror backend
+// calculatePassPrice); chưa chọn khu → fallback 300k như server.
 
 function passTone(p: MonthlyPass, daysLeft: number): 'success' | 'warning' | 'danger' | 'muted' {
   if (p.status === 'pending') return 'warning';
@@ -157,7 +159,9 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
     el?.scrollIntoView({ block: 'center' });
   }, [highlightPassCode, rows]);
 
-  const total = months === 12 ? Math.round(BASE_MONTHLY * months * 0.9) : BASE_MONTHLY * months;
+  const selectedZoneForPrice = zoneId === null ? undefined : zones.find((z) => z.id === zoneId);
+  const priceBase = selectedZoneForPrice ? selectedZoneForPrice.price_per_day * 30 : 300000;
+  const total = months === 12 ? Math.round(priceBase * months * 0.9) : priceBase * months;
 
   function openCreate(): void {
     setRenewTarget(null);
@@ -349,7 +353,7 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
                     <td>{p.zone_id === null ? 'Mọi khu' : (zones.find((z) => z.id === p.zone_id)?.code ?? `Khu ${p.zone_id}`)}</td>
                     <td className="mono" style={{ fontSize: 12 }}>{formatDateShort(p.start_date)} → {formatDateShort(p.end_date)}</td>
                     <td><Badge tone={tone}>{passLabel(p, d)}</Badge></td>
-                    <td style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
+                    <td className="row-actions" onClick={(e) => e.stopPropagation()}>
                       {p.status === 'pending' ? (
                         <>
                           <button
@@ -454,6 +458,7 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
           </div>
           <div className="receipt" style={{ marginTop: 8 }}>
             <div className="row"><span>Tạm tính</span><span className="mono" style={{ fontSize: 20, fontWeight: 700 }} aria-live="polite">{formatVND(total)}</span></div>
+            <div className="row"><span style={{ fontSize: 12, color: 'var(--color-text-60)' }}>{selectedZoneForPrice ? `Theo giá Khu ${selectedZoneForPrice.code} (${formatVND(selectedZoneForPrice.price_per_day)}/ngày × 30)` : 'Giá chung (chưa chọn khu)'}</span></div>
           </div>
           <div className="dialog-foot">
             <button className="btn btn-neutral" onClick={() => setFormOpen(false)}>Hủy</button>

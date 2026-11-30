@@ -226,7 +226,7 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
       <div className="card">
         <Alert tone="danger">Bạn không có quyền truy cập trang này.</Alert>
         <div style={{ marginTop: 12 }}>
-          <Button variant="neutral" onClick={logout}>Đăng nhập lại</Button>
+          <Button variant="neutral" onClick={logout}>Đăng xuất & đăng nhập lại</Button>
         </div>
       </div>
     );

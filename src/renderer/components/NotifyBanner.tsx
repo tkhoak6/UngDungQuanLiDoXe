@@ -36,7 +36,6 @@ export function NotifyFallbackBanner({ surface }: { surface: NotifySurface }): J
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            style={{ padding: 0, height: 'auto' }}
             onClick={() => setGuide((v) => !v)}
             aria-expanded={guide}
           >
@@ -64,8 +63,9 @@ export function NotifyFallbackBanner({ surface }: { surface: NotifySurface }): J
             <li>Bật công tắc cho <strong>Bãi xe thông minh</strong>.</li>
             <li>Tắt <span className="mono">Do not disturb</span> / Focus Assist trong giờ trực.</li>
           </ol>
+          {/* FE-030 I1: rationale chỉ liệt kê 3 việc — đồng nhất con số. */}
           <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '8px 0 0' }}>
-            Chỉ 4 việc quan trọng (vé sắp hết · giữ chỗ · bãi đầy · ca chưa chốt), không quảng cáo.
+            Chỉ 3 việc quan trọng (vé sắp hết · giữ chỗ · ca chưa chốt), không quảng cáo.
           </p>
         </div>
       )}
@@ -104,7 +104,7 @@ export function NotifyRationaleDialog({
         <li>Ca chưa chốt sau giờ hết ca</li>
       </ul>
       <p style={{ fontSize: 12, color: 'var(--color-text-60)' }}>
-        Chỉ 4 việc quan trọng, không quảng cáo. Tắt bất kỳ lúc nào trong Cài đặt.
+        Chỉ 3 việc quan trọng, không quảng cáo. Tắt bất kỳ lúc nào trong Cài đặt.
       </p>
       <div className="dialog-foot">
         <button className="btn btn-neutral" onClick={handleLater}>Để sau</button>

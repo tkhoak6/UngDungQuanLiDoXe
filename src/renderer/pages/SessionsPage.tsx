@@ -45,6 +45,8 @@ export function SessionsPage(): JSX.Element {
   const [found, setFound] = useState<ParkingSession[]>([]);
   const [selected, setSelected] = useState<ParkingSession | null>(null);
   const [discount, setDiscount] = useState('0');
+  // FE-030 C4: lý do giảm giá — bắt buộc khi giảm >0 (đối soát ca).
+  const [discountReason, setDiscountReason] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
   const [outBusy, setOutBusy] = useState(false);
   const [outError, setOutError] = useState<string | null>(null);
@@ -82,6 +84,13 @@ export function SessionsPage(): JSX.Element {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   }, []);
 
+  // FE-030 C2: quy tắc tính phí render từ ParkingSettings (admin đổi
+  // grace/threshold trong Cấu hình → copy tự khớp), fallback chung chung.
+  const [feeRules, setFeeRules] = useState<{ grace: number; threshold: number } | null>(null);
+  const feeRuleText = feeRules === null
+    ? 'Theo quy tắc giá của bãi.'
+    : `Miễn phí ≤${feeRules.grace} phút đầu · từ ${feeRules.threshold} giờ trở lên: áp giá ngày.`;
+
   const [plates, setPlates] = useState<Record<number, string>>(mockSessionPlates());
 
   const plateOf = useCallback((vehicleId: number): string => {
@@ -99,10 +108,16 @@ export function SessionsPage(): JSX.Element {
 
   const load = useCallback(async () => {
     setStatus('loading');
-    const [zRes, aRes] = await Promise.all([
+    const [zRes, aRes, cRes] = await Promise.all([
       callApi((a) => a.listZones(), () => mockApi.listZones()),
       callApi((a) => a.zoneAvailability(), () => mockApi.zoneAvailability()),
+      // FE-030 C2: copy quy tắc phí lấy từ settings — lỗi thì giữ fallback
+      // chung chung, không chặn màn hình.
+      callApi((a) => a.getAppConfig(), () => mockApi.getAppConfig()),
     ]);
+    if (cRes.ok && cRes.data) {
+      setFeeRules({ grace: cRes.data.fee_grace_minutes, threshold: cRes.data.fee_day_threshold_hours });
+    }
     if (!zRes.ok) {
       setError(zRes.error ?? 'Lỗi tải dữ liệu');
       setStatus('error');
@@ -207,11 +222,16 @@ export function SessionsPage(): JSX.Element {
 
   async function handleCheckOut(): Promise<void> {
     if (!selected) return;
+    // FE-030 C4: giảm >0 phải có lý do để đối soát ca.
+    if (Number(discount) > 0 && discountReason.trim() === '') {
+      setOutError('Vui lòng nhập lý do giảm giá khi có giảm giá.');
+      return;
+    }
     setOutBusy(true);
     setOutError(null);
     const res = await callApi(
-      (a) => a.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, payment_method: payMethod }),
-      () => mockApi.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, payment_method: payMethod }),
+      (a) => a.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, discount_reason: discountReason.trim() || undefined, payment_method: payMethod }),
+      () => mockApi.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, discount_reason: discountReason.trim() || undefined, payment_method: payMethod }),
     );
     setOutBusy(false);
     if (!res.ok) {
@@ -248,8 +268,8 @@ export function SessionsPage(): JSX.Element {
                       {' '}
                       <button
                         type="button"
+                        className="btn btn-ghost btn-sm"
                         onClick={() => { setTab('out'); setLookup(dupPlate); setDupPlate(null); }}
-                        style={{ background: 'none', border: 0, padding: 0, color: 'inherit', textDecoration: 'underline', fontWeight: 700, cursor: 'pointer', fontSize: 'inherit' }}
                       >
                         Chuyển sang Check-out
                       </button>
@@ -297,7 +317,10 @@ export function SessionsPage(): JSX.Element {
               <label htmlFor="ci-note">Ghi chú</label>
               <textarea id="ci-note" className="textarea" rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
             </div>
-            <Button block onClick={() => void handleCheckIn()} disabled={!inValid || inBusy} aria-disabled={!inValid} title={!inValid ? 'Nhập biển số và chọn khu vực trước' : undefined} aria-busy={inBusy}>
+            {/* FE-030 C5: điều kiện bật nút qua aria-describedby (title trên nút
+                disabled không ổn định với keyboard/SR). */}
+            <span id="ci-ready-hint" className="field-hint">Nút bật khi đã nhập biển số (≥4 ký tự) và chọn khu vực.</span>
+            <Button block onClick={() => void handleCheckIn()} disabled={!inValid || inBusy} aria-disabled={!inValid} title={!inValid ? 'Nhập biển số và chọn khu vực trước' : undefined} aria-describedby="ci-ready-hint" aria-busy={inBusy}>
               {inBusy ? 'Đang check-in…' : 'Check-in'}
             </Button>
           </div>
@@ -307,7 +330,7 @@ export function SessionsPage(): JSX.Element {
               <div className="row"><span>Khu vực</span><strong>{selectedZone?.name ?? '—'}</strong></div>
               <div className="row"><span>Giờ vào (tự động)</span><span className="mono">{formatDateTime(nowIso)}</span></div>
               <div className="row"><span>Giá giờ / ngày</span><span className="mono">{selectedZone ? `${formatVND(selectedZone.price_per_hour)} / ${formatVND(selectedZone.price_per_day)}` : '—'}</span></div>
-              <div className="row"><span>Quy tắc tính phí</span><span style={{ fontSize: 12 }}>≤30 phút đầu: làm tròn 1 giờ. Qua đêm: áp giá ngày.</span></div>
+              <div className="row"><span>Quy tắc tính phí</span><span style={{ fontSize: 12 }}>{feeRuleText}</span></div>
             </div>
           </div>
         </div>
@@ -344,6 +367,14 @@ export function SessionsPage(): JSX.Element {
                   <span className="mono" style={{ fontSize: 12 }}>vào {formatDateTime(selected.check_in_at)}</span>
                 </div>
                 <Field label="Giảm giá (VND)" inputMode="numeric" value={discount} onChange={(e) => setDiscount(e.target.value)} />
+                {/* FE-030 C4: bắt buộc khi giảm >0 — validate ở handleCheckOut. */}
+                <Field
+                  label={`Lý do giảm giá${Number(discount) > 0 ? ' *' : ''}`}
+                  value={discountReason}
+                  onChange={(e) => setDiscountReason(e.target.value)}
+                  placeholder="VD: Khách quen, xe quay đầu trong 5 phút"
+                  hint={Number(discount) > 0 ? 'Bắt buộc khi có giảm giá — dùng để đối soát ca.' : 'Để trống nếu không giảm giá.'}
+                />
                 <div className="field">
                   <label htmlFor="co-pay">Phương thức thanh toán</label>
                   <select id="co-pay" className="select" value={payMethod} onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}>
@@ -361,7 +392,7 @@ export function SessionsPage(): JSX.Element {
           </div>
           <div>
             <div className="receipt" aria-label="Xem trước phí">
-              <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>Hóa đơn — fee preview (bắt buộc)</h3>
+              <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>Hóa đơn — xem trước phí</h3>
               {!selected || (!serverFee && !fee) ? (
                 <p style={{ fontSize: 14, color: 'var(--color-text-60)' }}>Chọn xe để xem chi tiết phí trước khi thu.</p>
               ) : serverFee ? (

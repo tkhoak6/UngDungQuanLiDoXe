@@ -111,6 +111,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               controller: _user,
               keyboardType: TextInputType.text,
               textInputAction: TextInputAction.next,
+              // K1 — tắt autocorrect/suggestions cho ô SĐT/username.
+              autocorrect: false,
+              enableSuggestions: false,
+              textCapitalization: TextCapitalization.none,
               decoration: InputDecoration(
                 labelText: 'SĐT (khách) / Tên đăng nhập (nhân viên)',
                 errorText: _userErr,
@@ -123,6 +127,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               controller: _pass,
               obscureText: _obscure,
               textInputAction: TextInputAction.done,
+              // K1 — tắt autocorrect/suggestions cho ô mật khẩu.
+              autocorrect: false,
+              enableSuggestions: false,
               onSubmitted: (_) => _submit(),
               decoration: InputDecoration(
                 labelText: 'Mật khẩu',
@@ -279,6 +286,9 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
             TextField(
               controller: _phone,
               keyboardType: TextInputType.phone,
+              // K1 — tắt autocorrect/suggestions cho ô SĐT.
+              autocorrect: false,
+              enableSuggestions: false,
               decoration: InputDecoration(
                 labelText: 'Số điện thoại (dùng để đăng nhập)',
                 errorText: _phoneErr,
@@ -290,6 +300,9 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
             TextField(
               controller: _name,
               textInputAction: TextInputAction.next,
+              // K1 — tắt autocorrect/suggestions cho ô họ tên đăng ký.
+              autocorrect: false,
+              enableSuggestions: false,
               decoration: InputDecoration(
                 labelText: 'Họ và tên',
                 errorText: _nameErr,

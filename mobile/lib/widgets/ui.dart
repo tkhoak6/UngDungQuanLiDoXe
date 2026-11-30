@@ -24,8 +24,13 @@ class AppBadge extends StatelessWidget {
   factory AppBadge.warning(String t) => AppBadge(
       text: t, color: AppColors.warning, tint: AppColors.warningTint,
       textColor: AppColors.warningText);
-  factory AppBadge.danger(String t) =>
-      AppBadge(text: t, color: AppColors.danger, tint: AppColors.dangerTint);
+  factory AppBadge.danger(String t) => AppBadge(
+      text: t,
+      color: AppColors.danger,
+      tint: AppColors.dangerTint,
+      // O1 — chữ dangerText #B91C1C trên tint (≥4.5:1),
+      // mirror successText/warningText (không white-on-tint).
+      textColor: AppColors.dangerText);
   factory AppBadge.info(String t) => AppBadge(
       text: t, color: AppColors.primary, tint: AppColors.primaryTint);
 
@@ -292,6 +297,8 @@ void showAppSheet(BuildContext context, Widget child) {
   showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    // N1 — tôn trọng gesture-bar máy tai thỏ.
+    useSafeArea: true,
     showDragHandle: true,
     constraints: const BoxConstraints(maxWidth: 640),
     builder: (ctx) => SafeArea(

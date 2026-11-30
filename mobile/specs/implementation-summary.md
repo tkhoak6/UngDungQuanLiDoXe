@@ -327,3 +327,37 @@
   restart, xoay vòng (token cũ fail), logout thu hồi (mở lại không tự
   vào), đổi pass → bắt login + message, khóa user → bắt login, đổi máy
   chủ → bắt login.
+
+---
+
+# MO-019 — Sửa toàn bộ finding mobile (nối DS-015 design-audit-02 §K–§O)
+
+## Quyết định (đọc `specs/design-audit-02.md` §K–§O + `lib/core/tokens.dart` trực tiếp)
+- Giữ nguyên điểm tốt §Q (đặc biệt Q2/Q3/Q10): focus-trap/scroll-lock +
+  trả focus, rationale Việt trước system prompt, remember-me ON (mobile
+  máy cá nhân) / OFF (desktop máy quầy) — KHÔNG "thống nhất".
+- Giữ nguyên O2 (`Colors.white` nền QR để quét) và K2 (default ON có chủ ý).
+- KHÔNG đụng desktop, KHÔNG chạy app, KHÔNG đổi flow/auth/API, KHÔNG Firebase.
+
+## File đã tạo/sửa (chỉ `mobile/`)
+| Finding | File | Thay đổi |
+|---|---|---|
+| **L1 (High)** | `lib/core/tokens.dart` | `SpotUiState` + `reserved`: fill `warningTint`, border `warning`, semantic "đang giữ chỗ" |
+| **L1** | `lib/screens/map_screen.dart` | `_cell` map `status:'reserved'` → Warning (không rớt free); legend + "Đang giữ chỗ"; tap ô reserved → sheet "Ô đang giữ chỗ — liên hệ quầy" (không đặt chồng); glyph ⏳ |
+| **O1 (High)** | `lib/core/tokens.dart`, `lib/widgets/ui.dart` | `AppColors.dangerText = 0xFFB91C1C` (mirror desktop danger-strong); `AppBadge.danger` dùng `dangerText` trên tint (≥4.5:1, mirror success/warning) |
+| **K1** | `lib/screens/auth.dart` | Login user+pass + register phone/name: `autocorrect:false`, `enableSuggestions:false`; ô user `textCapitalization.none` |
+| **L2** | `lib/core/tokens.dart`, `lib/screens/map_screen.dart` | `AppColors.maintenance = 0xFF9AA0AA` (xám thay đỏ); ô bảo trì fill xám nhạt + `_HatchPainter` hatch chéo (đồng nhất desktop); legend xám |
+| **L3** | `lib/core/tokens.dart` | `highContrast` hết nhánh chết: free→`success` đặc, reserved→`warning` đặc, maintenance→xám đậm hơn; viền 2dp đã có ở map |
+| **L4** | `lib/screens/map_screen.dart` | `_zonesRet/_spotsRet/_availRet` (RetainedFuture, key `zones`/`spots-$id`/`avail`); `_refresh()` tường minh (nút Làm mới, timer 30s, đổi khu, resume); rebuild thường tái dùng future |
+| **L5** | `lib/screens/customer_vehicles.dart` | Logged-out: `EmptyView` + `PrimaryButton('Đăng nhập')` → `/login` (thay text trơ) |
+| **M1** | `lib/repos/staff_repo.dart`, `lib/screens/staff_attendance.dart` | `lastClosingCash()` (ca chốt gần nhất); prefill opening 1 lần + note "Két bàn giao: X₫ từ ca trước" (không ghi đè số user đã gõ). CTA sticky xác minh ĐÃ CÓ: check-in `SafeArea+PrimaryButton 52dp`, vào/ra ca 52dp — không đổi |
+| **M2** | `lib/app.dart` | `colorScheme` copyWith từ tokens (`primary/secondary/error/surface`); dark scheme giữ primary/secondary + error sáng |
+| **M3** | — (xác minh, không code) | `pubspec.yaml` KHÔNG có `fonts:`, không thư mục `assets/fonts`/`fonts` → Plus Jakarta Sans / JetBrains Mono rớt về Roboto/monospace hệ thống khi offline. **Thiếu thật — báo rõ, KHÔNG tải font lạ** (ngoài scope, chờ designer cung cấp file + license) |
+| **N1** | `lib/widgets/ui.dart`, `lib/screens/anpr_sheet.dart`, `lib/screens/staff_ops.dart` | `useSafeArea:true` cho `showAppSheet`, `openAnprSheet`, QR scanner sheet |
+
+## Verification (30/11/2026, `D:\flutter\bin\flutter.bat`)
+- `flutter analyze` → **No issues found!** (1 warning `unused_field _tick` phát sinh giữa chừng → đã xóa field, analyze lại sạch)
+- `flutter test` → **All tests passed!** (129 tests, không thêm test mới — toàn sửa UI/token theo 1-câu-fix của audit)
+- grep `print(|debugPrint(` trong `lib/` → 0 match thật (3 hit là tên hàm `fingerprint`)
+- KHÔNG chạy app, KHÔNG đụng desktop/Electron (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): hatch/dialog tai thỏ cần máy thật; prefill két cần 2 ca liên tiếp trên DB thật; font M3 cần designer chốt file.

@@ -233,6 +233,8 @@ export interface ParkingSession {
   daily_rate_applied: number;         // snapshot giá zone lúc check-in (VND)
   total_fee: number | null;           // chốt lúc check-out; vé tháng = 0
   discount_amount: number;            // VND, default 0
+  discount_reason: string | null;     // v009 BE-025: lý do giảm giá (đối soát ca);
+                                      // NULL = không giảm; giảm >0 bắt buộc non-empty ≤200 (app)
   created_by: number | null;
   closed_by: number | null;
   created_at: string;
@@ -251,6 +253,8 @@ export interface CheckInInput {
 export interface CheckOutInput {
   ticket_code: string;
   discount_amount?: number;
+  discount_reason?: string;           // v009 BE-025 (nối FE-030 C4): giảm >0 bắt buộc
+                                      // non-empty ≤200 ký tự; giảm =0 → backend ép null
   payment_method: PaymentMethod;
 }
 ```
@@ -542,6 +546,9 @@ export interface TxListOutput {
 }
 // reports:transactions {TxListInput} → {rows (paid_at DESC), total, summary}
 // Lỗi: 'Ngày bắt đầu phải ≤ ngày kết thúc' | whitelist kind/method/granularity.
+// TxRow v009 BE-025: thêm `discount_reason: string | null` (lý do giảm của
+// session, NULL = không giảm) để đối soát ca — KHÔNG ghi vào payments.note
+// (tránh chạm kind `adjust` = note LIKE 'điều chỉnh%').
 
 // M2 — cấu hình (file userData/app-config.json, KHÔNG bảng DB)
 export interface ParkingSettings {

@@ -153,6 +153,8 @@ export interface ParkingSession {
   daily_rate_applied: number;
   total_fee: number | null;
   discount_amount: number;
+  discount_reason: string | null; // v009 BE-025: lý do giảm giá (FE-030 C4, đối soát ca);
+  // NULL = không giảm; giảm >0 bắt buộc non-empty ≤200 ký tự (validate ở app)
   created_by: number | null;
   closed_by: number | null;
   created_at: string;
@@ -222,6 +224,9 @@ export interface CheckInInput {
 export interface CheckOutInput {
   ticket_code: string;
   discount_amount?: number;
+  // v009 BE-025 (nối FE-030 C4): lý do giảm giá — giảm >0 bắt buộc non-empty
+  // ≤200 ký tự (message Việt ở app); giảm = 0 → backend ép null (bỏ qua input).
+  discount_reason?: string;
   payment_method: PaymentMethod;
   // BE-018 (qr-anpr.md §1.1B): quét QR thay gõ tay — verify SIG → resolve
   // ticket_code rồi chạy luồng check-out cũ. Gửi kèm hay thay ticket_code
@@ -560,6 +565,8 @@ export interface TxRow {
   payment_method: PaymentMethod | null;
   amount: number; // VND thực thu (payments.amount)
   note: string | null;
+  // v009 BE-025: lý do giảm giá của session (đối soát ca; NULL = không giảm).
+  discount_reason: string | null;
 }
 
 export interface TxListOutput {

@@ -562,7 +562,12 @@ export function MyReservationsPage({ highlightCode = null }: { highlightCode?: s
                 </div>
                 {r.status === 'pending' && !Number.isNaN(mins) && (
                   <div style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 4 }}>
-                    {mins > 0 ? `Hết hạn sau ${mins}p` : 'Đã quá giờ hẹn — hệ thống sẽ tự hủy'} · Hết hạn lúc {r.expires_at.slice(11, 16)}
+                    {/* FE-030 E1: expires_at precision phút — còn <1p hiện "Sắp hết hạn", không "Hết hạn sau 0p". */}
+                    {new Date(r.expires_at.replace(' ', 'T')).getTime() - nowMs <= 0
+                      ? 'Đã quá giờ hẹn — hệ thống sẽ tự hủy'
+                      : mins < 1
+                        ? 'Sắp hết hạn'
+                        : `Hết hạn sau ${mins}p`} · Hết hạn lúc {r.expires_at.slice(11, 16)}
                   </div>
                 )}
               </div>

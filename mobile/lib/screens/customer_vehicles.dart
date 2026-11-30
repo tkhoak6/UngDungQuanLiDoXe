@@ -50,7 +50,18 @@ class _VehiclesScreenState extends ConsumerState<VehiclesScreen> {
   Widget build(BuildContext context) {
     final me = ref.watch(sessionProvider);
     if (me == null || me.phone == null) {
-      return const Center(child: Text('Đăng nhập để xem xe.'));
+      // L5 — logged-out có CTA "Đăng nhập" → /login (pattern empty-state §5).
+      return Scaffold(
+        appBar: AppBar(
+          title: const Text('Xe tôi', style: AppText.appBar),
+        ),
+        body: EmptyView(
+          title: 'Chưa đăng nhập',
+          hint: 'Đăng nhập để xem xe.',
+          actionLabel: 'Đăng nhập',
+          onAction: () => context.go('/login'),
+        ),
+      );
     }
     final repo = ref.watch(customerRepoProvider);
     return Scaffold(

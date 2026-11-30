@@ -157,6 +157,10 @@ export interface RendererApi {
   // Backend thật: IPC `customer:passes` mine-only (BE-010) — không còn
   // workaround localStorage. Mock (browser dev) lọc thẳng passes[] mine-only.
   myPendingPasses(): Promise<ApiResult<MonthlyPass[]>>;
+  // FE-030 B8 (tab "Vé tháng" customer, spec P3 Section A): TẤT CẢ vé của
+  // chính mình (mọi status) — cùng IPC `customer:passes` sẵn có (BE-010),
+  // KHÔNG thêm IPC mới. Mock lọc thẳng passes[] mine-only.
+  myPasses(): Promise<ApiResult<MonthlyPass[]>>;
   // Customer area P4 (spec customer-area.md §P4, nối BE-011): giữ chỗ trong
   // ngày, quota ≤ 2 pending/ngày (backend COUNT + client chặn mềm ở form).
   reserve(input: CustomerReserveInput): Promise<ApiResult<Reservation>>;
@@ -615,6 +619,13 @@ const backendApi: RendererApi = {
   async myPendingPasses() {
     const res = await (getBridge() as InvokeBridge).invoke('customer:passes', { status: 'pending' });
     if (!res.success) return { ok: false, error: res.message ?? 'Không tải được vé đang chờ' };
+    return { ok: true, data: res.data?.rows ?? [] };
+  },
+
+  // FE-030 B8: tất cả vé của chính mình (mọi status) cho tab "Vé tháng".
+  async myPasses() {
+    const res = await (getBridge() as InvokeBridge).invoke('customer:passes', {});
+    if (!res.success) return { ok: false, error: res.message ?? 'Không tải được vé tháng' };
     return { ok: true, data: res.data?.rows ?? [] };
   },
 

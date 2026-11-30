@@ -632,7 +632,7 @@ export const mockApi: RendererApi = {
     const s = sessions.find((x) => x.ticket_code === input.ticket_code && x.status === 'parked');
     if (!s) return { ok: false, error: 'Không tìm thấy xe đang đỗ' };
     const amount = Math.max(0, s.hourly_rate_applied * 3 - (input.discount_amount ?? 0));
-    const done: ParkingSession = { ...s, status: 'completed', check_out_at: '2026-10-16 13:45:00', total_fee: amount, discount_amount: input.discount_amount ?? 0 };
+    const done: ParkingSession = { ...s, status: 'completed', check_out_at: '2026-10-16 13:45:00', total_fee: amount, discount_amount: input.discount_amount ?? 0, discount_reason: (input.discount_amount ?? 0) > 0 ? (input.discount_reason ?? null) : null };
     sessions.splice(sessions.indexOf(s), 1, done);
     return { ok: true, data: { session: done, amount } };
   },
@@ -1110,6 +1110,17 @@ export const mockApi: RendererApi = {
     return {
       ok: true,
       data: passes.filter((p) => p.customer_phone === currentCustomerPhone && p.status === 'pending'),
+    };
+  },
+  // FE-030 B8 mock: tất cả vé của chính mình (mọi status), mới nhất trước.
+  async myPasses(): Promise<ApiResult<MonthlyPass[]>> {
+    await delay(200);
+    if (!currentCustomerPhone) return { ok: false, error: 'Chưa đăng nhập' };
+    return {
+      ok: true,
+      data: passes
+        .filter((p) => p.customer_phone === currentCustomerPhone)
+        .sort((a, b) => (b.created_at < a.created_at ? -1 : b.created_at > a.created_at ? 1 : b.id - a.id)),
     };
   },
   // FE-013 mock P2: vehicles by owner_phone = my phone (BE-008 shape).

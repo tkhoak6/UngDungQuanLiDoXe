@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import { ArrowLeft, Bookmark, Car, CircleUserRound, Map, ScrollText, SquareParking, Wrench } from 'lucide-react';
+import { ArrowLeft, Bookmark, Car, CircleUserRound, CreditCard, Map, ScrollText, SquareParking, Wrench } from 'lucide-react';
 import { Button, Dialog, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
 import { useAuth } from '../store/auth';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { MyHistoryPage } from './MyHistoryPage';
+import { MyPassesPage } from './MyPassesPage';
 import { MyReservationsPage } from './MyReservationsPage';
 import { MyVehiclesPage } from './MyVehiclesPage';
 import { ProfilePage } from './ProfilePage';
@@ -16,11 +17,15 @@ type Status = 'loading' | 'error' | 'ready';
 // Customer area P1/P2 (spec ./specs/customer-area.md §0.3): customer đăng nhập
 // có tab row dưới header 56px — Sơ đồ hiện tại + Xe của tôi + Lịch sử + Hồ sơ.
 // Guest ẩn danh + shell preview (admin/staff) giữ nguyên, không tabs.
-type CustomerTab = 'map' | 'vehicles' | 'history' | 'reserve' | 'profile';
+// FE-030 B8 (audit DS-015): thêm tab "Vé tháng" thứ 6 theo customer-area.md
+// P3 (Section A "Vé của tôi" + Section B "Đăng ký vé mới" trong MyPassesPage).
+// B7 được giải quyết cùng: E1 deep-link trỏ sang tab mới này.
+type CustomerTab = 'map' | 'vehicles' | 'passes' | 'history' | 'reserve' | 'profile';
 
 const CUSTOMER_TABS: Array<{ id: CustomerTab; label: string; Icon: typeof Map }> = [
   { id: 'map', label: 'Sơ đồ', Icon: Map },
   { id: 'vehicles', label: 'Xe của tôi', Icon: Car },
+  { id: 'passes', label: 'Vé tháng', Icon: CreditCard },
   { id: 'history', label: 'Lịch sử', Icon: ScrollText },
   { id: 'reserve', label: 'Đặt chỗ', Icon: Bookmark },
   { id: 'profile', label: 'Hồ sơ', Icon: CircleUserRound },
@@ -74,10 +79,11 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
 
   // FE-025: deep-link → tab con customer (E1 vé → Xe của tôi, E2 → Đặt chỗ,
   // E3/E4 map). E4 (attendance) không có màn customer → bỏ qua.
+  // FE-030 B7/B8: E1 vé → tab "Vé tháng" mới (không còn nhét trong "Xe của tôi").
   useEffect(() => {
     if (!deepLink || !isCustomer) return;
     if (deepLink.tab === 'reservations') setTab('reserve');
-    else if (deepLink.tab === 'passes') setTab('vehicles');
+    else if (deepLink.tab === 'passes') setTab('passes');
     else if (deepLink.tab === 'map') setTab('map');
   }, [deepLink, isCustomer]);
 
@@ -207,7 +213,7 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
 
   return (
     <div className="guest-root">
-      <header className="topbar" style={{ position: 'sticky', top: 0 }}>
+      <header className="topbar guest-topbar" style={{ position: 'sticky', top: 0 }}>
         <span className="guest-logo"><SquareParking size={20} strokeWidth={2} aria-hidden="true" /> BãiXe</span>
         <span className="topbar-title">Sơ đồ chỗ trống</span>
         <div className="topbar-right">
@@ -226,10 +232,10 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
               <ArrowLeft size={16} strokeWidth={2} aria-hidden="true" /> Trở lại
             </button>
           )}
-          <span className="mono" style={{ fontSize: 14 }} aria-label="Giờ hiện tại">{lastUpdated || '--:--:--'}</span>
-          <span style={{ fontSize: 12, color: 'var(--color-text-60)' }}>Tự động làm mới 30s</span>
+          <span className="mono guest-clock" style={{ fontSize: 14 }} aria-label="Giờ hiện tại">{lastUpdated || '--:--:--'}</span>
+          <span className="guest-hint" style={{ fontSize: 12, color: 'var(--color-text-60)' }}>Tự động làm mới 30s</span>
           <button className="btn btn-neutral btn-sm" onClick={() => void load(true)} disabled={refreshing} aria-busy={refreshing}>
-            {refreshing ? 'Đang mới…' : 'Làm mới'}
+            {refreshing ? 'Đang làm mới…' : 'Làm mới'}
           </button>
           <button className="btn btn-ghost btn-sm" aria-pressed={kiosk} onClick={() => setKiosk((v) => !v)} title="Chế độ kiosk tương phản cao">
             {kiosk ? 'Kiosk: Bật' : 'Kiosk: Tắt'}
@@ -268,6 +274,10 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
           <MyVehiclesPage
             phone={phone}
             onGoMap={() => requestTab('map')}
+          />
+        )}
+        {isCustomer && tab === 'passes' && (
+          <MyPassesPage
             highlightPassCode={deepLink?.tab === 'passes' ? (deepLink.pass_code ?? null) : null}
           />
         )}
@@ -295,10 +305,17 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
           <>
             {allFull && (
               <div className="alert alert-danger" role="alert" style={{ marginBottom: 12 }}>
-                Tất cả các khu đã đầy — vui lòng quay lại sau hoặc liên hệ quầy. Gợi ý: khu vực lân cận còn chỗ trong 15 phút tới.
+                Tất cả các khu đã đầy — vui lòng quay lại sau hoặc liên hệ quầy. Chọn khu còn chỗ bên dưới.{' '}
+                <button
+                  type="button"
+                  className="btn btn-neutral btn-sm"
+                  onClick={() => document.getElementById('guest-zone-chips')?.scrollIntoView({ block: 'center' })}
+                >
+                  Xem khu còn chỗ
+                </button>
               </div>
             )}
-            <div className="zone-chips" role="group" aria-label="Chọn khu vực">
+            <div className="zone-chips" id="guest-zone-chips" role="group" aria-label="Chọn khu vực">
               <button className="chip" aria-pressed={activeZone === 'all'} onClick={() => setActiveZone('all')}>Tất cả</button>
               {zones.map((z) => (
                 <button
@@ -327,12 +344,13 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
               <div className="card">
                 <div className="slot-grid" role="grid" aria-label={`Sơ đồ khu ${shownZoneCode}`}>
                   {cells.map((c) => (
+                    // FE-030 B5: ô read-only chỉ xem — bỏ tabIndex (không bấm được),
+                    // giữ aria-label mô tả trạng thái cho SR.
                     <div
                       key={c.spot_id}
                       role="gridcell"
                       aria-label={slotLabel(c)}
                       aria-disabled={c.status !== 'available'}
-                      tabIndex={c.status === 'available' ? 0 : -1}
                       className={`slot ${slotClass(c)}`}
                       style={kiosk ? { borderWidth: 3, fontSize: 13 } : undefined}
                       title={slotLabel(c)}

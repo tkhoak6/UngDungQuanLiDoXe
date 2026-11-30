@@ -2,8 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../core/tokens.dart';
+import '../core/format.dart';
 import '../core/retained_future.dart';
+import '../core/tokens.dart';
 import '../models/entities.dart';
 import '../notifications/notifications.dart';
 import '../repos/staff_repo.dart';
@@ -35,6 +36,9 @@ class _AttendanceScreenState
   final _todayRet = RetainedFuture<AttendanceRow?>();
   final _yesterdayRet = RetainedFuture<String?>();
   final _historyRet = RetainedFuture<List<AttendanceRow>>();
+  // M1 — két bàn giao: closing ca trước → prefill opening (1 lần/ca mở).
+  final _handoverRet = RetainedFuture<int?>();
+  bool _handoverApplied = false;
 
   /// Tải lại ca hôm nay (retry, sau vào/chốt ca). Giữ value cũ lúc chờ.
   void _refresh() {
@@ -46,6 +50,8 @@ class _AttendanceScreenState
       _todayRet.refresh(() => repo.today(me.id));
       _yesterdayRet.refresh(() => repo.yesterdayOpen(me.id));
       _historyRet.refresh(() => repo.history(me.id));
+      _handoverRet.refresh(() => repo.lastClosingCash(me.id));
+      _handoverApplied = false;
     });
   }
 
@@ -133,6 +139,45 @@ class _AttendanceScreenState
                       ],
                       const SizedBox(height: AppGaps.s12),
                       if (att == null) ...[
+                        // M1 — prefill opening từ closing ca trước + note
+                        // "Két bàn giao" (không ghi đè nếu user đã sửa).
+                        FutureBuilder<int?>(
+                          future: _handoverRet.of(
+                              'handover-${me.id}',
+                              () => repo.lastClosingCash(me.id)),
+                          builder: (context, hSnap) {
+                            final handed = hSnap.data ?? _handoverRet.value;
+                            if (handed != null && !_handoverApplied) {
+                              _handoverApplied = true;
+                              WidgetsBinding.instance
+                                  .addPostFrameCallback((_) {
+                                if (!mounted) return;
+                                // Chỉ prefill khi user chưa gõ (giữ '0' mặc
+                                // định hoặc trống đều thay — đã nhập số khác
+                                // thì tôn trọng).
+                                final cur =
+                                    _opening.text.trim();
+                                if (cur.isEmpty || cur == '0') {
+                                  _opening.text = '$handed';
+                                }
+                              });
+                            }
+                            if (handed == null) {
+                              return const SizedBox.shrink();
+                            }
+                            return Padding(
+                              padding: const EdgeInsets.only(
+                                  bottom: AppGaps.s8),
+                              child: Text(
+                                'Két bàn giao: ${vnd(handed)} từ ca trước.',
+                                style: AppText.helper.copyWith(
+                                  color: AppColors.warningText,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                         TextField(
                           controller: _opening,
                           keyboardType:

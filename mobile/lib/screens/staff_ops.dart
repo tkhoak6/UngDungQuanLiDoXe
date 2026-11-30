@@ -299,6 +299,8 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
     final raw = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
+      // N1 — tôn trọng gesture-bar máy tai thỏ.
+      useSafeArea: true,
       showDragHandle: true,
       constraints: const BoxConstraints(maxWidth: 640),
       builder: (_) => const QrScannerSheet(),

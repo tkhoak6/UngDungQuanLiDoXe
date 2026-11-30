@@ -80,6 +80,16 @@ const MIGRATION_007_BACKUP_SUFFIX = '.bak-007';
 const MIGRATION_008_FILE = 'migration-008-reservations-24h.sql';
 const MIGRATION_008_BACKUP_SUFFIX = '.bak-008';
 
+const MIGRATION_009_FILE = 'migration-009-discount-reason.sql';
+const MIGRATION_009_BACKUP_SUFFIX = '.bak-009';
+
+function needsMigration009(db: AppDb): boolean {
+  // DB mới (bootstrap schema.sql đã gộp v009) có sẵn cột → skip.
+  // DB cũ thiếu cột → migrate (1 câu ALTER, không cần strip như 002/005/007).
+  const cols = db.prepare(`SELECT name FROM pragma_table_info('parking_sessions')`).all() as Array<{ name: string }>;
+  return !cols.some((c) => c.name === 'discount_reason');
+}
+
 function needsMigration008(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v008) có CHECK mới → skip.
   // DB cũ CHECK cũ (1–4h cùng ngày, khung 06–22) → migrate.
@@ -130,6 +140,37 @@ function needsMigration004(db: AppDb): boolean {
   return !tbl;
 }
 
+/**
+ * Migration 009 — lý do giảm giá check-out (specs/migration-009-discount-reason.sql).
+ * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v009).
+ * Idempotent 2 lớp: runner detect cột discount_reason thì skip (lớp chính);
+ * exec bọc try/catch bỏ qua lỗi `duplicate column name` khi cột đã tồn tại
+ * (lớp phụ — SQLite không có ADD COLUMN IF NOT EXISTS).
+ * Backup file-level `.bak-009` trước khi chạy. Sau exec: foreign_key_check.
+ */
+function runMigration009(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration009(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_009_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_009_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_009_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  try {
+    db.exec(sql);
+  } catch (e) {
+    // Chạy dở/check race: cột đã có → coi như migrate xong, không fail app quầy.
+    if (e instanceof Error && /duplicate column name/i.test(e.message)) return;
+    throw e;
+  }
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 009');
+}
 /**
  * Migration 008 — reservations 24/24 + qua đêm (specs/migration-008-reservations-24h.sql).
  * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v008).
@@ -380,6 +421,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration006(db, dbFilePath);
     runMigration007(db, dbFilePath);
     runMigration008(db, dbFilePath);
+    runMigration009(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list

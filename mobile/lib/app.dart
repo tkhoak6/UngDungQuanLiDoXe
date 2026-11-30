@@ -361,7 +361,15 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     });
     final base = ThemeData(
       useMaterial3: true,
-      colorScheme: ColorScheme.fromSeed(seedColor: AppColors.primary),
+      // M2 — colorScheme dẫn xuất từ tokens (không để seed sinh hue lạ
+      // cho switch/progress/snackbar).
+      colorScheme: ColorScheme.fromSeed(seedColor: AppColors.primary)
+          .copyWith(
+        primary: AppColors.primary,
+        secondary: AppColors.secondary,
+        error: AppColors.danger,
+        surface: AppColors.surface,
+      ),
     );
     // MO-018: đang verify remember token → splash, chưa dựng router để
     // không nháy màn guest trước khi session resume xong.
@@ -394,9 +402,14 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
+        // M2 — dark scheme giữ primary/secondary/error theo tokens.
         colorScheme: ColorScheme.fromSeed(
           seedColor: AppColors.primary,
           brightness: Brightness.dark,
+        ).copyWith(
+          primary: AppColors.primary,
+          secondary: AppColors.secondary,
+          error: const Color(0xFFF87171),
         ),
       ),
       routerConfig: router,

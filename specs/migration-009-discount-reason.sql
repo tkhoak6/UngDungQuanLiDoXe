@@ -1,0 +1,50 @@
+-- ============================================================================
+-- Migration 009 — lý do giảm giá lúc check-out (nối FE-030 C4 / BE-025)
+-- File: specs/migration-009-discount-reason.sql
+-- ----------------------------------------------------------------------------
+-- Mục tiêu: `parking_sessions` + 1 cột NULLABLE `discount_reason` TEXT để lưu
+--   lý do giảm giá khi thu phí (giảm >0 bắt buộc nhập ở UI + validate ở app),
+--   phục vụ đối soát ca (đọc lại qua receipt `sessions:check-out` +
+--   `sessions:history`).
+--
+--   * NULL = không giảm giá (mọi row cũ + mọi lượt giảm = 0 đều NULL,
+--     không backfill — đúng ngữ nghĩa ngay).
+--   * Quy tắc "giảm >0 bắt buộc non-empty ≤200 ký tự" ÉP Ở APP
+--     (`src/shared/discount-reason.ts` + handler `sessions:check-out`),
+--     DB giữ TEXT thuần (cùng quy ước `users.address`/`notes` v005:
+--     max-length validate ở app, không CHECK) để migration chỉ là 1 câu
+--     ALTER an toàn trên DB đang có dữ liệu.
+--   * KHÔNG đổi cột/bảng/khác, KHÔNG seed, KHÔNG đụng index/trigger
+--     (cột mới không tham gia query pattern nào).
+--
+-- CÁCH CHẠY (dành cho @node-developer — migration runner):
+--   * DB mới (bootstrap schema.sql đã gộp v009): KHÔNG chạy file này — runner
+--     detect cột `discount_reason` trong `pragma_table_info('parking_sessions')`
+--     thì skip, không backup.
+--   * DB đã có dữ liệu (thiếu cột): checkpoint WAL + copy file parking.db ->
+--     parking.db.bak-009, rồi db.exec() nguyên file. Toàn bộ là 1 câu ALTER
+--     (atomic, lỗi -> cột chưa thêm, bảng cũ nguyên vẹn).
+--
+-- IDEMPOTENT 2 lớp (giống DB-005/007):
+--   (a) Runner detect cột đã tồn tại thì skip (lớp chính).
+--   (b) Runner bọc exec: lỗi `duplicate column name` (chạy dở/check race) thì
+--       bỏ qua, coi như đã migrate (lớp phụ — SQLite không có
+--       ADD COLUMN IF NOT EXISTS).
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- STEP 0 — backup (LÀM TAY / RUNNER TRƯỚC KHI CHẠY, không phải câu SQL):
+--   copy parking.db -> parking.db.bak-009
+-- ----------------------------------------------------------------------------
+
+-- STEP 1 — thêm cột lý do giảm giá (NULLABLE, không default cứng —
+-- better-sqlite3 đọc row cũ ra `null`, đúng ngữ nghĩa "không giảm").
+ALTER TABLE parking_sessions ADD COLUMN discount_reason TEXT NULL;
+
+-- ============================================================================
+-- ROLLBACK (làm tay): SQLite không có DROP COLUMN an toàn trên mọi bản cũ nên
+--   ưu tiên restore file parking.db.bak-009 đè parking.db rồi mở app lại
+--   (runner detect thiếu cột → migrate lại từ đầu).
+-- Dữ liệu mất (cách này): mọi lý do đã nhập sau migration (không đáng kể —
+--   cột mới, chưa có nghiệp vụ phụ thuộc).
+-- ============================================================================

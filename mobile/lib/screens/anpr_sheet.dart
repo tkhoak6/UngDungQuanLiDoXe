@@ -19,6 +19,8 @@ Future<String?> openAnprSheet(BuildContext context) {
   return showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
+    // N1 — tôn trọng gesture-bar máy tai thỏ.
+    useSafeArea: true,
     showDragHandle: true,
     constraints: const BoxConstraints(maxWidth: 640),
     builder: (_) => const FractionallySizedBox(

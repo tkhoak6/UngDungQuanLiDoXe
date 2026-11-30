@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import type { ButtonHTMLAttributes, InputHTMLAttributes, JSX, ReactNode } from 'react';
 
 /* shadcn-style minimal primitives bound to DESIGN.md tokens. */
@@ -30,8 +30,21 @@ interface FieldProps extends InputHTMLAttributes<HTMLInputElement> {
   mono?: boolean;
 }
 
+/** J1 — slugify nhãn tiếng Việt thành id an toàn (lowercase, bỏ dấu,
+ *  khoảng trắng → `-`), hậu tố useId chống trùng khi 2 Field cùng nhãn. */
+function slugifyLabel(label: string): string {
+  const slug = label
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug === '' ? 'field' : slug;
+}
+
 export function Field({ label, hint, error, mono = false, id, ...rest }: FieldProps): JSX.Element {
-  const fieldId = id ?? `field-${label}`;
+  const reactId = useId().replace(/[^a-zA-Z0-9]/g, '');
+  const fieldId = id ?? `field-${slugifyLabel(label)}-${reactId}`;
   return (
     <div className="field">
       <label htmlFor={fieldId}>{label}</label>
@@ -54,8 +67,9 @@ export function Alert({ tone, children, role }: { tone: 'danger' | 'warning' | '
 }
 
 export function SkeletonRows({ rows = 4, height = 20 }: { rows?: number; height?: number }): JSX.Element {
+  // J2 — role="status" để SR công bố "Đang tải".
   return (
-    <div aria-busy="true" aria-label="Đang tải">
+    <div role="status" aria-busy="true" aria-label="Đang tải">
       {Array.from({ length: rows }, (_, i) => (
         <div key={i} className="skeleton" style={{ height, marginBottom: 8 }} />
       ))}
