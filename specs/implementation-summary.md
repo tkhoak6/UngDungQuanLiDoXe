@@ -915,3 +915,31 @@ Chỉ `src/renderer/*` (+ append file này). Đọc `./specs/review-customer-des
 - Chưa chạy: click-through Electron (bấm QR từ Vé của tôi với vé tháng
   có/không xe đang đỗ + vé người khác → lỗi mine-only; nhãn active trên DB
   cũ) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-039 — Đồng hồ live ở Sơ đồ (nối RV04-15)
+
+Chỉ `src/renderer/pages/GuestPage.tsx` (+ append file này). Không đụng
+main/DB/mobile, không restart app, không đổi poll dữ liệu.
+
+- Vấn đề (screenshot user): đồng hồ topbar đứng yên 13:03:00. Nguyên nhân:
+  hiện `lastUpdated` (chỉ đổi khi poll 30s), trong khi aria-label ghi
+  "Giờ hiện tại" — sai ngữ nghĩa.
+- Fix: thêm state `now` (init `new Date()`), tick 1s chung interval với
+  `secondsAgo` (1 timer, cleanup khi unmount). Topbar `guest-clock` (class
+  `mono guest-clock` giữ nguyên) render giờ máy local HH:MM:SS từ `now`,
+  aria-label "Giờ hiện tại" nay đúng nghĩa; `title` tooltip ghi nguồn dữ
+  liệu poll.
+- Giữ thông tin làm mới riêng: hint "Tự động làm mới 30s" giữ nguyên +
+  thêm span nhỏ cạnh nút Làm mới `Dữ liệu lúc HH:MM:SS` (render khi có
+  `lastUpdated`, aria-label "Dữ liệu cập nhật lúc") — không nhồi topbar.
+  Poll 30s + `load`/refresh giữ nguyên.
+
+### Verification (FE-039)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- `npm run build:renderer` (vite) → **built in 10.46s** (chunk >500kB
+  warning có sẵn từ trước), không restart app.
+- Chưa chạy: nhìn tay đồng hồ tick mỗi giây + "Dữ liệu lúc" chỉ đổi khi
+  poll/refresh — chờ designer QA tay (Phase 3).

@@ -51,6 +51,7 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
   const [cells, setCells] = useState<SpotMapCell[]>([]);
   const [shownZoneCode, setShownZoneCode] = useState('');
   const [lastUpdated, setLastUpdated] = useState('');
+  const [now, setNow] = useState(() => new Date());
   const [secondsAgo, setSecondsAgo] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [retryIn, setRetryIn] = useState(0);
@@ -157,7 +158,10 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
   }, [load]);
 
   useEffect(() => {
-    const t = window.setInterval(() => setSecondsAgo((s) => s + 1), 1000);
+    const t = window.setInterval(() => {
+      setSecondsAgo((s) => s + 1);
+      setNow(new Date());
+    }, 1000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -237,11 +241,20 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
               <ArrowLeft size={16} strokeWidth={2} aria-hidden="true" /> Trở lại
             </button>
           )}
-          <span className="mono guest-clock" style={{ fontSize: 14 }} aria-label="Giờ hiện tại">{lastUpdated || '--:--:--'}</span>
+          {/* FE-039 (nối RV04-15): đồng hồ tick live mỗi giây theo giờ máy local —
+              trước đây hiện lastUpdated (chỉ đổi khi poll 30s) khiến user tưởng
+              giờ chết. Dữ liệu poll giữ riêng ở title + dòng "Dữ liệu lúc" cạnh
+              nút Làm mới. */}
+          <span className="mono guest-clock" style={{ fontSize: 14 }} aria-label="Giờ hiện tại" title={lastUpdated ? `Dữ liệu sơ đồ lúc ${lastUpdated} — tự động làm mới 30s` : 'Tự động làm mới 30s'}>
+            {`${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`}
+          </span>
           <span className="guest-hint" style={{ fontSize: 12, color: 'var(--color-text-60)' }}>Tự động làm mới 30s</span>
           <button className="btn btn-neutral btn-sm" onClick={() => void load(true)} disabled={refreshing} aria-busy={refreshing}>
             {refreshing ? 'Đang làm mới…' : 'Làm mới'}
           </button>
+          {lastUpdated !== '' && (
+            <span className="mono" style={{ fontSize: 12, color: 'var(--color-text-60)' }} aria-label="Dữ liệu cập nhật lúc">Dữ liệu lúc {lastUpdated}</span>
+          )}
           <button className="btn btn-ghost btn-sm" aria-pressed={kiosk} onClick={() => setKiosk((v) => !v)} title="Chế độ kiosk tương phản cao">
             {kiosk ? 'Kiosk: Bật' : 'Kiosk: Tắt'}
           </button>
