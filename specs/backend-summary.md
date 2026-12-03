@@ -1290,3 +1290,7 @@ DB packaged app nằm ở `<userData>/parking.db`.
 - `specs/migration-013-zone-names.sql` (mới): 3 `UPDATE ... WHERE name = <cũ thiếu dấu>` — chỉ đổi đúng 3 giá trị seed cũ (`Khu A - O to`/`Khu B - Xe may`/`Khu C - Hon hop`), khu user tự đặt tên KHÔNG đụng (match theo `name` cũ, không theo code/id).
 - `src/main/db.ts` → `runMigration013()` sau 012 (`openDatabase()` thứ tự 002 → … → 013): detect còn row tên cũ → checkpoint WAL + copy `parking.db` → `parking.db.bak-013`, `exec` file, `foreign_key_check` sạch; đã đúng hết → skip, không backup. Idempotent — chạy N lần không lỗi. KHÔNG đụng renderer/mobile, KHÔNG restart app.
 - ### Verification (BE-036): `npx tsc --noEmit` → **pass**; SQL-level **pass** (`node:sqlite`, DB copy: seed cũ → migrate → đúng 3 tên mới, tên custom giữ nguyên, rerun idempotent); **Status: partially_verified** (chưa click-through Electron thật).
+
+## BE-037 — Staff được tự đổi pass mình (nối must-change C1/BE-026)
+- `src/main/ipc-handlers.ts` (`users:update`): dời guard `Chỉ Admin…` xuống sau `hasProfilePatch`, thêm bypass `selfPwOnly = isSelf && hasPassword && !hasUsername && !hasFullName && !hasProfilePatch` (verify `current_password` + rule ≥6/khác pass cũ + tắt `must_change_password` ở dưới giữ nguyên; staff sửa người khác/field khác vẫn chặn).
+- ### Verification (BE-037): `npx tsc --noEmit` → **pass**; logic simulation **pass** (staff tự đổi pass đúng current → OK + tắt cờ; staff sửa user khác → vẫn chặn; admin reset người khác → vẫn OK không cần current); **Status: partially_verified** (chưa click-through Electron thật).

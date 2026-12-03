@@ -1420,7 +1420,6 @@ export function registerIpcHandlers(db: AppDb): void {
     }
     const isCustomer = me.role_name === 'customer';
     if (isCustomer && !isSelf) throw new AppError('Bạn chỉ được cập nhật hồ sơ của chính mình');
-    if (!isCustomer && me.role_name !== 'admin') throw new AppError('Chỉ Admin được thực hiện thao tác này');
     if (isCustomer && input.username !== undefined && input.username.trim() !== '' && input.username.trim() !== me.username) {
       throw new AppError('Số điện thoại đăng nhập không thể đổi — vui lòng ra quầy');
     }
@@ -1452,6 +1451,10 @@ export function registerIpcHandlers(db: AppDb): void {
         : undefined;
     const hasProfilePatch =
       newPhone !== undefined || newAddress !== undefined || newStartDate !== undefined || newNotes !== undefined || newPermissions !== undefined;
+    // BE-037: staff được TỰ đổi pass của chính mình (nối must-change C1) —
+    // chỉ cho qua khi đúng self-pw-only; staff sửa người khác/field khác vẫn chặn.
+    const selfPwOnly = isSelf && hasPassword && !hasUsername && !hasFullName && !hasProfilePatch;
+    if (!isCustomer && me.role_name !== 'admin' && !selfPwOnly) throw new AppError('Chỉ Admin được thực hiện thao tác này');
     if (!hasUsername && !hasFullName && !hasPassword && !hasProfilePatch) throw new AppError('Không có gì để cập nhật');
     if (input.username !== undefined && !isCustomer && input.username.trim().length < 3) {
       throw new ValidationError({ username: ['Tên đăng nhập từ 3 ký tự'] });
