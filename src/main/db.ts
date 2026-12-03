@@ -93,6 +93,9 @@ const MIGRATION_011_BACKUP_SUFFIX = '.bak-011';
 const MIGRATION_012_FILE = 'migration-012-reservation-active.sql';
 const MIGRATION_012_BACKUP_SUFFIX = '.bak-012';
 
+const MIGRATION_013_FILE = 'migration-013-zone-names.sql';
+const MIGRATION_013_BACKUP_SUFFIX = '.bak-013';
+
 function needsMigration011(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v011) có đủ cột + bảng → skip.
   // DB cũ thiếu ≥1 trong 2 → migrate phần còn thiếu.
@@ -556,6 +559,46 @@ function runMigration012(db: AppDb, dbFilePath: string): void {
   if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 012');
 }
 
+/**
+ * Migration 013 — sửa tên khu có dấu (BE-036 nối FE-040).
+ * DB cũ seed thiếu dấu (`Khu A - O to`, …) → đổi sang chuẩn có dấu
+ * (`Khu A - Ô Tô`, `Khu B - Xe Máy`, `Khu C - Hỗn Hợp`).
+ * Chỉ đổi đúng 3 giá trị seed cũ (match theo `name` cũ) — khu user tự đặt
+ * tên KHÔNG đụng. Idempotent: đã đúng hết → skip, không backup;
+ * còn row sai → backup `.bak-013` rồi UPDATE. Sau exec: foreign_key_check.
+ */
+function needsMigration013(db: AppDb): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM parking_zones WHERE name IN ('Khu A - O to', 'Khu B - Xe may', 'Khu C - Hon hop')`,
+      )
+      .get() as { c: number };
+    return row.c > 0;
+  } catch {
+    // Bảng chưa có (DB rất cũ) → bootstrap/schema lo tạo trước, skip ở đây.
+    return false;
+  }
+}
+
+function runMigration013(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration013(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_013_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_013_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_013_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  db.exec(sql);
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 013');
+}
+
 export function openDatabase(dbFilePath: string): AppDb {
   const dir = path.dirname(dbFilePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -585,6 +628,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration010(db, dbFilePath);
     runMigration011(db, dbFilePath);
     runMigration012(db, dbFilePath);
+    runMigration013(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list

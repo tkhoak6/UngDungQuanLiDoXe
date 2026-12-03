@@ -943,3 +943,53 @@ main/DB/mobile, không restart app, không đổi poll dữ liệu.
   warning có sẵn từ trước), không restart app.
 - Chưa chạy: nhìn tay đồng hồ tick mỗi giây + "Dữ liệu lúc" chỉ đổi khi
   poll/refresh — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-040 — Viết hoa legend Dashboard (nối DS-015)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `DashboardPage.tsx`
+(legend ~6 mục) + `GuestPage.tsx` (legend map) TRỰC TIẾP. Không đụng
+main/DB/mobile, không restart app. Rebuild renderer.
+
+### Legend 6 mục chuẩn chữ (dùng chung 2 màn)
+
+- Mới `src/renderer/components/StatusLegend.tsx`: component 6 mục —
+  "Trống" · "Đang Đỗ" · "Đang Giữ" · "Sắp Hết (≥85%)" · "Đầy" · "Bảo Trì"
+  (swatch bám token DESIGN.md §10.1, không thêm màu mới). Prop `ariaLabel`
+  giữ nguyên aria-label cũ từng màn.
+- `DashboardPage.tsx`: thay block legend inline (chữ thường) bằng
+  `<StatusLegend ariaLabel="Chú thích trạng thái" />`.
+- `GuestPage.tsx`: thay legend map 4 mục (thiếu Sắp Hết/Đầy) bằng
+  `<StatusLegend ariaLabel="Chú thích" />` → 2 màn đồng nhất 6 mục.
+- `slotLabel` (aria-label/title từng ô: "trống/đang đỗ/đang giữ chỗ/bảo trì")
+  giữ nguyên — ngoài phạm vi contract (chỉ chuẩn hóa legend).
+
+### Tên khu: fallback `vehicle_type_allowed`, không hard-code tên mới
+
+- Mới `src/renderer/lib/zones.ts`: `zoneTypeLabel(t)` →
+  `car → "Ô Tô"`, `motorbike → "Xe Máy"`, `both → "Hỗn Hợp"`;
+  `zoneDisplayName(z)` → `zone_name` từ DB (BE migration sẽ đổi),
+  DB chưa migrate (name rỗng) → `Khu {code} — {Ô Tô|Xe Máy|Hỗn Hợp}`.
+- `DashboardPage.tsx`: tiêu đề card khu + `aria-label` progress dùng
+  `zoneDisplayName(z)` (trước đây `z.zone_name` trần).
+- `GuestPage.tsx`: chip khu `Khu {code} · còn {free}` →
+  `Khu {code} · {Ô Tô|Xe Máy|Hỗn Hợp} · còn {free}` (label suy từ
+  `vehicle_type_allowed`, không hard-code tên khu mới).
+
+### Files
+
+- `src/renderer/components/StatusLegend.tsx` (mới).
+- `src/renderer/lib/zones.ts` (mới: `zoneTypeLabel` + `zoneDisplayName`).
+- `src/renderer/pages/DashboardPage.tsx` (legend + tên khu fallback).
+- `src/renderer/pages/GuestPage.tsx` (legend + chip khu có nhãn loại xe).
+
+### Verification (FE-040)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Không `console.log` (grep 3 file mới/sửa: 0 match).
+- `npm run build:renderer` (vite) → **built in 7.51s** (chunk >500kB
+  warning có sẵn từ trước), không restart app.
+- Chưa chạy: nhìn tay 2 legend 6 mục viết hoa đúng chuẩn + chip khu có
+  nhãn Ô Tô/Xe Máy/Hỗn Hợp + fallback tên khi DB chưa migrate —
+  chờ designer QA tay (Phase 3).

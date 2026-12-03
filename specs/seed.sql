@@ -26,9 +26,9 @@ ON CONFLICT(username) DO NOTHING;
 
 -- 3. Zones mẫu: A ô-tô / B xe-máy / C hỗn hợp (giá VND)
 INSERT INTO parking_zones (code, name, vehicle_type_allowed, capacity, price_per_hour, price_per_day, is_active) VALUES
-  ('A', 'Khu A - O to',  'car',       50,  20000, 150000, 1),
-  ('B', 'Khu B - Xe may', 'motorbike', 100, 5000,  40000,  1),
-  ('C', 'Khu C - Hon hop', 'both',     30,  10000, 80000,  1)
+  ('A', 'Khu A - Ô Tô',  'car',       50,  20000, 150000, 1),
+  ('B', 'Khu B - Xe Máy', 'motorbike', 100, 5000,  40000,  1),
+  ('C', 'Khu C - Hỗn Hợp', 'both',     30,  10000, 80000,  1)
 ON CONFLICT(code) DO NOTHING;
 
 -- 4. Spots mẫu (subset minh họa; app/prod chèn đủ theo capacity của zone)

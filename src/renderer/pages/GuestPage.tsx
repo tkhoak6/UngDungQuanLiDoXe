@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { ArrowLeft, Bookmark, Car, CircleUserRound, CreditCard, Map, ScrollText, SquareParking, Wrench } from 'lucide-react';
 import { Button, Dialog, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
+import { StatusLegend } from '../components/StatusLegend';
+import { zoneTypeLabel } from '../lib/zones';
 import { useAuth } from '../store/auth';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
@@ -342,17 +344,16 @@ export function GuestPage({ onBack, deepLink = null }: GuestPageProps = {}): JSX
                   aria-pressed={activeZone === z.zone_id || (activeZone === 'all' && zones[0]?.zone_id === z.zone_id)}
                   onClick={() => setActiveZone(z.zone_id)}
                 >
-                  Khu {z.zone_code} · còn {z.free_spots}
+                  {/* FE-040: nhãn loại xe suy từ vehicle_type_allowed (chuẩn chữ
+                      Ô Tô/Xe Máy/Hỗn Hợp) — không hard-code tên khu mới, tên
+                      khu do BE migration đổi trong DB. */}
+                  Khu {z.zone_code} · {zoneTypeLabel(z.vehicle_type_allowed)} · còn {z.free_spots}
                 </button>
               ))}
             </div>
 
-            <div className="legend" aria-label="Chú thích">
-              <span><span className="swatch" style={{ background: 'var(--color-success-tint)', border: '1px solid var(--color-success)' }} />trống</span>
-              <span><span className="swatch" style={{ background: 'var(--color-primary)' }} />đang đỗ</span>
-              <span><span className="swatch" style={{ background: 'var(--color-warning-tint)', border: '1px solid var(--color-warning)' }} />đang giữ</span>
-              <span><span className="swatch" style={{ background: 'repeating-linear-gradient(45deg, var(--color-surface), var(--color-surface) 2px, var(--color-bg) 2px, var(--color-bg) 4px)', border: '1px solid var(--color-border-strong)' }} />bảo trì</span>
-            </div>
+            {/* FE-040 (nối DS-015): legend 6 mục chuẩn chữ, dùng chung với Dashboard. */}
+            <StatusLegend ariaLabel="Chú thích" />
 
             {cells.length === 0 ? (
               <div className="card">

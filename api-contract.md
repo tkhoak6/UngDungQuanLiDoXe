@@ -141,7 +141,7 @@ export const STAFF_DEFAULTS: StaffPermissions =
 export interface ParkingZone {
   id: number;
   code: string;                       // UNIQUE, vd 'A'
-  name: string;                       // vd 'Khu A - Ô tô'
+  name: string;                       // vd 'Khu A - Ô Tô'
   vehicle_type_allowed: ZoneVehicleAllowed;
   capacity: number;                   // > 0
   price_per_hour: number;             // VND

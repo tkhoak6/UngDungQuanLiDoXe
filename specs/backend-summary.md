@@ -1283,3 +1283,10 @@ DB packaged app nằm ở `<userData>/parking.db`.
 ## BE-035 — Preload tự chứa, không `require()` shared (nối login fail: asar 0.3.0 `Unable to load preload` + `module not found: ../shared/types` → `window.api` undefined → login báo sai pass oan)
 - `src/preload/index.ts`: inline literal `NOTIFY_DEEP_LINK_CHANNEL = 'notify:deep-link'` (đồng bộ tay với `src/shared/types.ts`), chỉ giữ type-only import; giữ nguyên `invoke` + `onNotifyDeepLink` + `exposeInMainWorld('api', …)`.
 - ### Verification (BE-035): `npx tsc --noEmit` → **pass**; `dist/preload/index.js` chỉ còn `require("electron")` (grep kiểm, không còn `require("../shared/types")`); **Status: partially_verified** (chưa click-through trên bản asar cài thật).
+
+## BE-036 — Sửa tên khu có dấu (nối FE-040)
+- CHUẨN CHỮ: `Khu A - Ô Tô`, `Khu B - Xe Máy`, `Khu C - Hỗn Hợp` (FE-040 legend).
+- `specs/seed.sql`: 3 row `parking_zones` dùng đúng tên có dấu (cài mới ra đúng luôn; capacity/giá/`code` giữ nguyên). `specs/schema.sql` + `api-contract.md` §4: comment ví dụ đồng bộ `'Khu A - Ô Tô'`. Không thêm cột, types không đổi.
+- `specs/migration-013-zone-names.sql` (mới): 3 `UPDATE ... WHERE name = <cũ thiếu dấu>` — chỉ đổi đúng 3 giá trị seed cũ (`Khu A - O to`/`Khu B - Xe may`/`Khu C - Hon hop`), khu user tự đặt tên KHÔNG đụng (match theo `name` cũ, không theo code/id).
+- `src/main/db.ts` → `runMigration013()` sau 012 (`openDatabase()` thứ tự 002 → … → 013): detect còn row tên cũ → checkpoint WAL + copy `parking.db` → `parking.db.bak-013`, `exec` file, `foreign_key_check` sạch; đã đúng hết → skip, không backup. Idempotent — chạy N lần không lỗi. KHÔNG đụng renderer/mobile, KHÔNG restart app.
+- ### Verification (BE-036): `npx tsc --noEmit` → **pass**; SQL-level **pass** (`node:sqlite`, DB copy: seed cũ → migrate → đúng 3 tên mới, tên custom giữ nguyên, rerun idempotent); **Status: partially_verified** (chưa click-through Electron thật).

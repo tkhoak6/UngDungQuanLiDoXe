@@ -19,6 +19,20 @@ class AppDb {
   static bool _factoryInitDone = false;
 
   /// Tài khoản staff demo dùng chung credential với desktop ở phạm vi local.
+  /// Chuẩn chữ MO-022 (nối FE-040): seed cài mới dùng 3 tên có dấu này.
+  /// Migration v6 chỉ đổi đúng 3 giá trị legacy (map dưới) → tên custom giữ nguyên.
+  static const Map<String, String> zoneSeedNames = {
+    'A': 'Khu A - Ô Tô',
+    'B': 'Khu B - Xe Máy',
+    'C': 'Khu C - Hỗn Hợp',
+  };
+
+  /// Giá trị seed cũ (không dấu) cần migration — KHÔNG dùng cho seed mới.
+  static const Map<String, String> zoneLegacyNames = {
+    'A': 'Khu A - O to',
+    'B': 'Khu B - Xe may',
+    'C': 'Khu C - Hon hop',
+  };
   /// Desktop lưu bcrypt trong `D:/DA/data/parking.db`, mobile lưu scheme
   /// `demo:<pw>` trong DB riêng (sqflite / IndexedDB trên web) — hai DB độc
   /// lập nên mỗi bên cần seed riêng với CÙNG username + plaintext password.
@@ -55,7 +69,8 @@ class AppDb {
       // v3 (MO-009): thêm `qr_text` cho vé QR V1a.
       // v4 (MO-018): thêm `remember_tokens` (hash-only, mirror BE-023).
       // v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync`.
-      version: 5,
+      // v6 (MO-022): chuẩn chữ khu có dấu (nối FE-040) — migration idempotent.
+      version: 6,
       onCreate: _create,
       onUpgrade: _upgrade,
     );
@@ -241,6 +256,8 @@ CREATE INDEX idx_remember_user ON remember_tokens(user_id)''');
   /// v2 → v3 (MO-009): thêm `qr_text` cho vé QR V1a (idempotent).
   /// v3 → v4 (MO-018): tạo `remember_tokens` (hash-only, mirror BE-023).
   /// v4 → v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync` (idempotent).
+  /// v5 → v6 (MO-022): chuẩn chữ tên khu có dấu (nối FE-040, idempotent,
+  /// chỉ đổi đúng 3 giá trị legacy — tên custom giữ nguyên).
   Future<void> _upgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
       await _ensureDemoStaff(db);
@@ -273,6 +290,22 @@ ON remember_tokens(user_id)''');
         await db.execute(
             'ALTER TABLE users ADD COLUMN needs_server_sync INTEGER NOT NULL DEFAULT 0');
       }
+    }
+    if (oldVersion < 6) {
+      await _migrateZoneNamesToAccented(db);
+    }
+  }
+
+  /// MO-022: đổi đúng 3 giá trị seed cũ không dấu → có dấu (nối FE-040).
+  /// Idempotent: WHERE khớp `code` + tên legacy cũ nên chạy lại 0 row;
+  /// tên custom (user đã sửa) không khớp WHERE nên giữ nguyên.
+  Future<void> _migrateZoneNamesToAccented(Database db) async {
+    for (final code in zoneSeedNames.keys) {
+      await db.rawUpdate(
+        "UPDATE parking_zones SET name = ?, updated_at = datetime('now') "
+        'WHERE code = ? AND name = ?',
+        [zoneSeedNames[code], code, zoneLegacyNames[code]],
+      );
     }
   }
 
@@ -327,7 +360,7 @@ ON remember_tokens(user_id)''');
 
     final zoneA = await db.insert('parking_zones', {
       'code': 'A',
-      'name': 'Khu A - O to',
+      'name': zoneSeedNames['A'],
       'vehicle_type_allowed': 'car',
       'capacity': 10,
       'price_per_hour': 20000,
@@ -336,7 +369,7 @@ ON remember_tokens(user_id)''');
     });
     final zoneB = await db.insert('parking_zones', {
       'code': 'B',
-      'name': 'Khu B - Xe may',
+      'name': zoneSeedNames['B'],
       'vehicle_type_allowed': 'motorbike',
       'capacity': 10,
       'price_per_hour': 5000,
@@ -345,7 +378,7 @@ ON remember_tokens(user_id)''');
     });
     final zoneC = await db.insert('parking_zones', {
       'code': 'C',
-      'name': 'Khu C - Hon hop',
+      'name': zoneSeedNames['C'],
       'vehicle_type_allowed': 'both',
       'capacity': 8,
       'price_per_hour': 10000,

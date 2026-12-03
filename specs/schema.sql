@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS parking_zones (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
   code                 TEXT NOT NULL UNIQUE CHECK (length(code) <= 10), -- vd: 'A','B','C'
-  name                 TEXT NOT NULL,                                   -- vd: 'Khu A - O to'
+  name                 TEXT NOT NULL,                                   -- vd: 'Khu A - Ô Tô'
   vehicle_type_allowed TEXT NOT NULL CHECK (vehicle_type_allowed IN ('car', 'motorbike', 'both')),
   capacity             INTEGER NOT NULL CHECK (capacity > 0 AND capacity <= 2000), -- max 2000 theo spec UI (stepper)
   price_per_hour       INTEGER NOT NULL CHECK (price_per_hour >= 0),    -- VND

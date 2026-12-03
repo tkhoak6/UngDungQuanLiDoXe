@@ -276,7 +276,11 @@ class _MapScreenState extends ConsumerState<MapScreen>
                   Container(
                     padding: const EdgeInsets.symmetric(
                         horizontal: AppGaps.s16, vertical: AppGaps.s8),
-                    // L1 — legend đủ 4 trạng thái (đồng nhất desktop §10.1).
+                    // MO-022 — legend đủ 6 mục chuẩn chữ FE-040: 4 trạng thái
+                    // ô (Trống/Đang Đỗ/Đang Giữ/Bảo Trì) + 2 mức occupancy
+                    // khu (Sắp Hết ≥85%/Đầy). Sắp Hết dùng warningText
+                    // (nâu-amber đậm, phân biệt Đang Giữ warning) để
+                    // không thêm màu ngoài tokens.
                     child: const Wrap(
                       alignment: WrapAlignment.center,
                       spacing: AppGaps.s16,
@@ -286,13 +290,18 @@ class _MapScreenState extends ConsumerState<MapScreen>
                             color: AppColors.success, label: 'Trống'),
                         _Legend(
                             color: AppColors.primary,
-                            label: 'Đang đỗ'),
+                            label: 'Đang Đỗ'),
                         _Legend(
                             color: AppColors.warning,
-                            label: 'Đang giữ chỗ'),
+                            label: 'Đang Giữ'),
+                        _Legend(
+                            color: AppColors.warningText,
+                            label: 'Sắp Hết (≥85%)'),
+                        _Legend(
+                            color: AppColors.danger, label: 'Đầy'),
                         _Legend(
                             color: AppColors.maintenance,
-                            label: 'Bảo trì'),
+                            label: 'Bảo Trì'),
                       ],
                     ),
                   ),

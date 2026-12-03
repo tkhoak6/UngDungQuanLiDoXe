@@ -474,3 +474,47 @@
 
 ---
 
+# MO-022 — Tên khu + legend mobile có dấu/viết hoa (nối FE-040)
+
+## Phạm vi (theo contract MO-022)
+
+- Chỉ `mobile/*`. Đọc `lib/screens/map_screen.dart` (legend),
+  `lib/core/tokens.dart`, `lib/db/app_db.dart` (seed zones) TRỰC TIẾP.
+- KHÔNG đụng desktop, KHÔNG chạy app, KHÔNG Firebase.
+- Chuẩn chữ giữ nguyên: khu "Khu A - Ô Tô", "Khu B - Xe Máy",
+  "Khu C - Hỗn Hợp"; legend "Trống", "Đang Đỗ", "Đang Giữ",
+  "Sắp Hết (≥85%)", "Đầy", "Bảo Trì".
+
+## Quyết định
+
+- Seed cài mới (`_seed`) dùng `AppDb.zoneSeedNames` (3 tên có dấu) —
+  cài mới đúng luôn, không cần migration.
+- Migration local v5 → **v6** (`_migrateZoneNamesToAccented`, idempotent):
+  `UPDATE parking_zones SET name = ?, updated_at = datetime('now')`
+  `WHERE code = ? AND name = ?` (legacy không dấu) cho từng mã A/B/C.
+  Chạy lại 0 row; tên custom (user đã sửa) không khớp WHERE → giữ nguyên.
+- Legend map (`map_screen.dart`): từ 4 mục → **6 mục** đúng hợp đồng
+  (viết hoa): Trống (success) · Đang Đỗ (primary) · Đang Giữ (warning) ·
+  Sắp Hết (≥85%) (warningText nâu-amber đậm — phân biệt Đang Giữ mà
+  không thêm màu ngoài tokens) · Đầy (danger) · Bảo Trì (maintenance).
+  Giữ nguyên semantic/detail ô ("đang giữ chỗ", sheet "Ô đang giữ chỗ…")
+  — ngoài scope legend.
+
+## File đã tạo/sửa (chỉ `mobile/`)
+
+| File | Thay đổi |
+|---|---|
+| `lib/db/app_db.dart` | + `zoneSeedNames` / `zoneLegacyNames`; `version` 5→6; `_upgrade` nhánh `oldVersion < 6` → `_migrateZoneNamesToAccented`; `_seed` dùng `zoneSeedNames` |
+| `lib/screens/map_screen.dart` | Legend 4→6 mục đúng chuẩn chữ + comment MO-022 (màu Sắp Hết = `warningText`) |
+| `test/zone_names_mo022_test.dart` (mới, 3 tests) | Seed khớp 3 tên có dấu; legacy giữ đúng 3 giá trị cũ; seed ≠ legacy |
+
+## Verification (03/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (146 tests: 143 cũ + 3 mới MO-022)**
+- grep `print(|debugPrint(` trong `lib/` → 3 hit đều là tên hàm `fingerprint`, không phải log
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): cài mới kiểm tra 3 tên khu có dấu;
+  máy cũ (DB v5) mở app → migration v6 đổi đúng 3 tên legacy, tên custom
+  giữ nguyên; legend 6 mục hiển thị đủ trên màn nhỏ (wrap 2 hàng).
+

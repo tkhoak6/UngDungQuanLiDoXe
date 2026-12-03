@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { Alert, Badge, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
+import { StatusLegend } from '../components/StatusLegend';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { formatDateTime, formatVND, todayLocal } from '../lib/format';
 import { occupancyBucket } from '../lib/fee';
+import { zoneDisplayName } from '../lib/zones';
 import { useAuth } from '../store/auth';
 import type { ZoneAvailability } from '../types';
 
@@ -191,30 +193,27 @@ export function DashboardPage({ onGoZones }: { onGoZones: () => void }): JSX.Ele
         ))}
       </dl>
 
-      <div className="legend" aria-label="Chú thích trạng thái">
-        <span><span className="swatch" style={{ background: 'var(--color-success-tint)', border: '1px solid var(--color-success)' }} />trống</span>
-        <span><span className="swatch" style={{ background: 'var(--color-primary)' }} />đang đỗ</span>
-        <span><span className="swatch" style={{ background: 'var(--color-warning-tint)', border: '1px solid var(--color-warning)' }} />đang giữ</span>
-        <span><span className="swatch" style={{ background: 'var(--color-warning-tint)', border: '1px solid var(--color-warning)' }} />sắp hết (≥85%)</span>
-        <span><span className="swatch" style={{ background: 'var(--color-danger-tint)', border: '1px solid var(--color-danger)' }} />đầy</span>
-        <span><span className="swatch" style={{ background: 'repeating-linear-gradient(45deg, var(--color-surface), var(--color-surface) 2px, var(--color-bg) 2px, var(--color-bg) 4px)', border: '1px solid var(--color-border-strong)' }} />bảo trì</span>
-      </div>
+      {/* FE-040 (nối DS-015): legend 6 mục chuẩn chữ, dùng chung với Guest. */}
+      <StatusLegend ariaLabel="Chú thích trạng thái" />
 
       <div className="two-col two-col-flip">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {zones.map((z) => {
             const rate = z.capacity === 0 ? 0 : z.occupied_spots / z.capacity;
             const bucket = occupancyBucket(rate);
+            // FE-040: tên từ DB (BE migration đổi); DB chưa migrate → fallback
+            // `Khu {code} — {Ô Tô|Xe Máy|Hỗn Hợp}` (không hard-code tên mới).
+            const displayName = zoneDisplayName(z);
             return (
               <div key={z.zone_id} className="card">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <strong style={{ fontSize: 16 }}>{z.zone_name}</strong>
+                  <strong style={{ fontSize: 16 }}>{displayName}</strong>
                   <span style={{ flex: 1 }} />
                   {bucket === 'full' ? <Badge tone="danger">Đã đầy</Badge>
                     : bucket === 'warning' ? <Badge tone="warning">Sắp hết</Badge>
                     : <Badge tone="success">Còn chỗ</Badge>}
                 </div>
-                <div className="progress" role="progressbar" aria-valuenow={Math.round(rate * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${z.zone_name}: còn ${z.free_spots}/${z.capacity}`} style={{ margin: '12px 0 6px' }}>
+                <div className="progress" role="progressbar" aria-valuenow={Math.round(rate * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${displayName}: còn ${z.free_spots}/${z.capacity}`} style={{ margin: '12px 0 6px' }}>
                   <div style={{ width: `${Math.round(rate * 100)}%`, background: bucket === 'full' ? 'var(--color-danger)' : bucket === 'warning' ? 'var(--color-warning)' : 'var(--color-success)' }} />
                 </div>
                 <div className="mono" style={{ fontSize: 14 }}>còn {z.free_spots}/{z.capacity}</div>
