@@ -1,6 +1,6 @@
 {
   "name": "parking-desktop",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "author": "Bãi xe thông minh",
   "description": "Parking Management — Electron + better-sqlite3 (local-first)",
