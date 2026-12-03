@@ -214,6 +214,10 @@ CREATE TABLE IF NOT EXISTS payments (
   paid_at         TEXT NOT NULL DEFAULT (datetime('now')),
   received_by     INTEGER NULL REFERENCES users(id) ON DELETE SET NULL ON UPDATE CASCADE,
   note            TEXT NOT NULL DEFAULT '',
+  -- v014 (BE-038 P2.3): tiền khách đưa / tiền thối — chỉ cash mới có số
+  -- (nullable; hóa đơn cũ = NULL → in "—"); transfer/card/e_wallet luôn NULL.
+  tendered_amount INTEGER NULL CHECK (tendered_amount IS NULL OR tendered_amount >= 0),
+  change_amount   INTEGER NULL CHECK (change_amount IS NULL OR change_amount >= 0),
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   CHECK (session_id IS NOT NULL OR monthly_pass_id IS NOT NULL)
 );
@@ -381,6 +385,9 @@ CREATE TABLE IF NOT EXISTS attendance (
   opening_cash  INTEGER NOT NULL DEFAULT 0 CHECK (opening_cash >= 0),
   closing_cash  INTEGER NULL CHECK (closing_cash IS NULL OR closing_cash >= 0),
   handover_note TEXT NULL,
+  -- v014 (BE-038 P3.3): ghi chú giải trình chênh lệch — bắt buộc (≥10 ký tự,
+  -- validate ở app) khi chốt mà variance ≠ 0; NULL khi khớp hoặc ca cũ thiếu số.
+  variance_note TEXT NULL,
   status        TEXT NOT NULL DEFAULT 'present'
                 CHECK (status IN ('present', 'late', 'missing')),
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),

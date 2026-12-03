@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type JSX } from 'react';
 import { Alert, Badge, Button, EmptyState, RetryPanel, SkeletonRows } from '../components/ui';
 import type { AttendanceRow, AttendanceStatus, UserDTO } from '../types';
-import { elapsedHM, fmtHM, fmtSigned } from '../lib/attendance';
+import { elapsedHM, fmtHM } from '../lib/attendance';
 import { formatDateShort, formatVND } from '../lib/format';
 
 export type AttendanceRange = 'today' | '7d' | '30d' | 'custom';
@@ -165,13 +165,21 @@ export function AttendanceTable(props: Props): JSX.Element {
                       <th scope="col">Giờ trực</th>
                       <th scope="col" style={{ textAlign: 'right' }}>Đầu ca</th>
                       <th scope="col" style={{ textAlign: 'right' }}>Cuối ca</th>
-                      <th scope="col" style={{ textAlign: 'right' }}>Chênh lệch</th>
+                      <th scope="col" style={{ textAlign: 'right' }}>Đối soát</th>
                       <th scope="col">Trạng thái</th>
                     </tr>
                   </thead>
                   <tbody>
                     {pageRows.map((r) => {
-                      const diff = r.closing_cash === null ? null : r.closing_cash - r.opening_cash;
+                      // FE-041 P3.4: cột Đối soát — khớp / lệch / — (chưa đếm).
+                      // `attendance:list` không trả thu trong ca từng row nên
+                      // trạng thái suy từ `variance_note` (BE-038: lệch ≠ 0 mới
+                      // có note): có note = lệch, không note = khớp.
+                      const recon = r.closing_cash === null
+                        ? 'none'
+                        : r.variance_note !== null && r.variance_note !== undefined && r.variance_note !== ''
+                          ? 'diff'
+                          : 'match';
                       return (
                         <tr
                           key={r.id}
@@ -201,7 +209,15 @@ export function AttendanceTable(props: Props): JSX.Element {
                           <td className="mono" style={{ textAlign: 'right' }}>{formatVND(r.opening_cash)}</td>
                           <td className="mono" style={{ textAlign: 'right' }}>{r.closing_cash === null ? '—' : formatVND(r.closing_cash)}</td>
                           <td className="mono" style={{ textAlign: 'right' }}>
-                            {diff === null ? '—' : diff === 0 ? <Badge tone="success">khớp</Badge> : fmtSigned(diff)}
+                            {recon === 'none' ? (
+                              <span style={{ color: 'var(--color-text-60)' }}>— (chưa đếm)</span>
+                            ) : recon === 'match' ? (
+                              <Badge tone="success">khớp</Badge>
+                            ) : (
+                              <span title={r.variance_note ?? undefined}>
+                                <Badge tone="warning">lệch — xem ghi chú</Badge>
+                              </span>
+                            )}
                           </td>
                           <td><Badge tone={STATUS_META[r.status].tone}>{STATUS_META[r.status].label}</Badge></td>
                         </tr>
@@ -211,7 +227,8 @@ export function AttendanceTable(props: Props): JSX.Element {
                 </table>
               </div>
               <p className="field-hint" style={{ marginTop: 8 }}>
-                Chênh lệch = cuối − đầu (tiền két). Đối soát trừ thu trong ca hiển thị ngay sau khi chốt ca — lệch chỉ Warning, không chặn.
+                Đối soát = cuối két − đầu ca − thu trong ca (mở dialog “Ra ca” để xem chi tiết).
+                Ca đã chốt không sửa được — “lệch” kèm ghi chú giải trình.
               </p>
               <div className="pager">
                 <span className="spacer" />

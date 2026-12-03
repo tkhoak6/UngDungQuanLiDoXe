@@ -2,7 +2,7 @@
 // (browser dev via `vite`, or backend IPC not yet implemented).
 // Shapes mirror seed.sql so UI can develop against realistic data.
 
-import type { RendererApi, ApiResult, RegisterInput, AuthUser } from './api';
+import type { RendererApi, ApiResult, CheckOutResult, RegisterInput, AuthUser } from './api';
 import type { CustomerTicketQrInput } from '../../shared/types';
 import { removeMyPassRequest, saveMyPassRequest } from './api';
 import type {
@@ -24,6 +24,7 @@ import type {
   ParkingSession,
   ParkingZone,
   PassConfirmInput,
+  PaymentMethod,
   Reservation,
   RevenueDaily,
   SessionsDaily,
@@ -33,6 +34,7 @@ import type {
   StaffPermissions,
   StaffProfileUpdateInput,
   StaffSelfProfile,
+  ShiftRevenueOutput,
   UserDTO,
   ZoneAvailability,
   ActivityListInput,
@@ -98,6 +100,11 @@ const sessions: ParkingSession[] = [
 ];
 
 const plates: Record<number, string> = { 1: '51H-12345' };
+
+// FE-041 (nối BE-038): receipt cũ cho retry idempotent (ticket → tendered/change/method)
+// + ledger thu trong ca (nguồn shiftRevenue + checkOutShift mock).
+const completedReceipts = new Map<string, { tendered: number | null; change: number | null; method: PaymentMethod }>();
+const mockPayments: Array<{ by: number; amount: number; method: PaymentMethod; at: string }> = [];
 
 const passes: MonthlyPass[] = [
   {
@@ -399,6 +406,13 @@ let mockSettings: ParkingSettings = {
   fee_day_threshold_hours: 12,
   pb_url: 'https://mqaue7.bot-keep.xyz', // BE-016 default (browser dev vẫn local-only)
   pb_parking_lot: null, // BE-017: null = chưa cấu hình = local-only
+  // FE-041 (nối BE-038): config VietQR demo — đủ 3 field + bật để QA luồng QR
+  // trên bản web (quét ra payload mẫu, không phải QR ngân hàng thật).
+  bank_name: 'Vietcombank',
+  bank_bin: '970436',
+  bank_account: '19031234567888',
+  bank_owner: 'BAI XE NGA TU',
+  vietqr_enabled: true,
   updated_at: '2026-10-24T08:00:00Z',
 };
 
@@ -410,7 +424,7 @@ const attendance: Attendance[] = (() => {
       id: attendanceSeq++, user_id: 2, shift_id: 2, work_date: yd,
       check_in_at: `${yd} 13:58:00`, check_out_at: `${yd} 22:03:00`,
       opening_cash: 1000000, closing_cash: 1320000,
-      handover_note: 'Bàn giao két đủ, ca tối kiểm kê.', status: 'present',
+      handover_note: 'Bàn giao két đủ, ca tối kiểm kê.', variance_note: null, status: 'present',
       created_at: `${yd} 13:58:00`, updated_at: `${yd} 22:03:00`,
     },
     {
@@ -419,14 +433,14 @@ const attendance: Attendance[] = (() => {
       id: attendanceSeq++, user_id: 2, shift_id: 3, work_date: yd,
       check_in_at: `${yd} 22:12:00`, check_out_at: null,
       opening_cash: 1320000, closing_cash: null,
-      handover_note: null, status: 'late',
+      handover_note: null, variance_note: null, status: 'late',
       created_at: `${yd} 22:12:00`, updated_at: `${yd} 22:12:00`,
     },
     {
       id: attendanceSeq++, user_id: 1, shift_id: 1, work_date: yd,
       check_in_at: `${yd} 06:02:00`, check_out_at: `${yd} 14:00:00`,
       opening_cash: 800000, closing_cash: 950000,
-      handover_note: null, status: 'present',
+      handover_note: null, variance_note: null, status: 'present',
       created_at: `${yd} 06:02:00`, updated_at: `${yd} 14:00:00`,
     },
   ];
@@ -475,6 +489,55 @@ function mockConsumeToken(token: string): number | null {
   } catch {
     return null;
   }
+}
+
+// FE-041 (nối BE-038): dựng payload EMVCo VietQR mẫu + CRC16-CCITT đúng để
+// QA quét thử trên bản web (app thật NHẬN qr_payload từ backend, không build).
+// Cấu trúc: 00/01 + field 26 (GUID A000000727 + 01=BIN+STK + 02=QRIBFTTA) +
+// 52/53 (704 VND)/54 (số tiền)/58 VN + 62-08 (nội dung) + 63 CRC.
+function mockEmvField(id: string, value: string): string {
+  return `${id}${String(value.length).padStart(2, '0')}${value}`;
+}
+
+function mockCrc16(str: string): string {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x1021) : crc << 1;
+      crc &= 0xffff;
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function mockVietqrContent(raw: string): string {
+  return raw.toUpperCase().replace(/\s+/g, '').slice(0, 25);
+}
+
+export function mockVietqrPayload(bankBin: string, bankAccount: string, amount: number, content: string): string {
+  const acct = mockEmvField('00', 'A000000727') + mockEmvField('01', `${bankBin}${bankAccount}`) + mockEmvField('02', 'QRIBFTTA');
+  const body =
+    mockEmvField('00', '01') +
+    mockEmvField('01', '12') +
+    mockEmvField('26', acct) +
+    mockEmvField('52', '0000') +
+    mockEmvField('53', '704') +
+    mockEmvField('54', String(Math.round(amount))) +
+    mockEmvField('58', 'VN') +
+    mockEmvField('62', mockEmvField('08', mockVietqrContent(content)));
+  return `${body}6304${mockCrc16(`${body}6304`)}`;
+}
+
+// FE-041: Σ thu mock theo kỳ thực tế (mirror BE-038 kỳ [from, to] + ép me).
+function mockShiftRevenue(me: number, from: string, to: string): { cash: number; transfer: number; card: number; e_wallet: number; total: number } {
+  const out = { cash: 0, transfer: 0, card: 0, e_wallet: 0, total: 0 };
+  for (const p of mockPayments) {
+    if (p.by !== me || p.at < from || p.at > to) continue;
+    out[p.method] += p.amount;
+    out.total += p.amount;
+  }
+  return out;
 }
 
 export const mockApi: RendererApi = {
@@ -659,17 +722,52 @@ export const mockApi: RendererApi = {
     return { ok: true, data: sessions.filter((s) => s.status === 'parked') };
   },
 
-  async checkOut(input): Promise<ApiResult<{ session: ParkingSession; amount: number }>> {
+  async checkOut(input): Promise<ApiResult<CheckOutResult>> {
     await delay(600);
     // FE-020 S4: guard checkin (mirror BE-014 sessions:check-out → checkin).
     const denied = mockRequirePerm(currentStaffId, 'checkin');
     if (denied) return { ok: false, error: denied };
+    // FE-041 (nối BE-038 BE-5): idempotent — vé đã check-out → trả receipt cũ
+    // + cờ alreadyCheckedOut (caller hiện như thu thành công, KHÔNG thu lại).
+    const done = sessions.find((x) => x.ticket_code === input.ticket_code && x.status !== 'parked');
+    if (done) {
+      const prev = completedReceipts.get(done.ticket_code);
+      return {
+        ok: true,
+        data: {
+          session: done,
+          amount: done.total_fee ?? 0,
+          paymentMethod: prev?.method ?? input.payment_method,
+          tendered: prev?.tendered ?? null,
+          change: prev?.change ?? null,
+          alreadyCheckedOut: true,
+        },
+      };
+    }
     const s = sessions.find((x) => x.ticket_code === input.ticket_code && x.status === 'parked');
     if (!s) return { ok: false, error: 'Không tìm thấy xe đang đỗ' };
     const amount = Math.max(0, s.hourly_rate_applied * 3 - (input.discount_amount ?? 0));
-    const done: ParkingSession = { ...s, status: 'completed', check_out_at: '2026-10-16 13:45:00', total_fee: amount, discount_amount: input.discount_amount ?? 0, discount_reason: (input.discount_amount ?? 0) > 0 ? (input.discount_reason ?? null) : null };
-    sessions.splice(sessions.indexOf(s), 1, done);
-    return { ok: true, data: { session: done, amount } };
+    // FE-041 (nối BE-038 P2.3): tiền khách đưa — chỉ cash; rỗng = đúng số tiền.
+    let tendered: number | null = null;
+    let change: number | null = null;
+    if (input.payment_method === 'cash' && input.amount_given !== undefined && input.amount_given !== null) {
+      const given = input.amount_given;
+      if (!Number.isInteger(given) || given < 0) {
+        return { ok: false, error: 'Tiền khách đưa phải là số nguyên ≥ 0.', fields: { amount_given: 'Tiền khách đưa phải là số nguyên ≥ 0.' } as Record<string, string> };
+      }
+      if (given < amount) {
+        const lack = amount - given;
+        return { ok: false, error: `Tiền khách đưa thiếu ${lack.toLocaleString('vi-VN')} ₫.`, fields: { amount_given: `Tiền khách đưa thiếu ${lack.toLocaleString('vi-VN')} ₫.` } as Record<string, string> };
+      }
+      tendered = given;
+      change = given - amount;
+    }
+    const finished: ParkingSession = { ...s, status: 'completed', check_out_at: '2026-10-16 13:45:00', total_fee: amount, discount_amount: input.discount_amount ?? 0, discount_reason: (input.discount_amount ?? 0) > 0 ? (input.discount_reason ?? null) : null };
+    sessions.splice(sessions.indexOf(s), 1, finished);
+    completedReceipts.set(s.ticket_code, { tendered, change, method: input.payment_method });
+    // FE-041: mock ledger thu trong ca (nguồn shiftRevenue + checkOutShift).
+    mockPayments.push({ by: currentStaffId ?? 2, amount, method: input.payment_method, at: '2026-10-16 13:45:00' });
+    return { ok: true, data: { session: finished, amount, paymentMethod: input.payment_method, tendered, change, alreadyCheckedOut: false } };
   },
 
   async listPasses(): Promise<ApiResult<MonthlyPass[]>> {
@@ -777,6 +875,14 @@ export const mockApi: RendererApi = {
     const billed = minutes <= grace ? 0 : Math.ceil(minutes / 60);
     const daily = billed >= 12;
     const gross = s.monthly_pass_id !== null || minutes <= grace ? 0 : daily ? s.daily_rate_applied : billed * s.hourly_rate_applied;
+    const total = Math.max(0, gross - discountAmount);
+    // FE-041 (nối BE-038 option B): qr_payload build sẵn — null khi tắt VietQR,
+    // thiếu config, hoặc miễn phí (0đ). FE chỉ render, KHÔNG nhúng logic EMVCo
+    // ở app thật (backend build); mock tự dựng payload + CRC đúng để QA quét thử.
+    const qrPayload =
+      mockSettings.vietqr_enabled && mockSettings.bank_bin && mockSettings.bank_account && mockSettings.bank_owner && total > 0
+        ? mockVietqrPayload(mockSettings.bank_bin, mockSettings.bank_account, total, s.ticket_code)
+        : null;
     return {
       ok: true,
       data: {
@@ -785,8 +891,9 @@ export const mockApi: RendererApi = {
         day_count: daily ? Math.max(1, Math.ceil(minutes / 1440)) : 0,
         hourly_rate: s.hourly_rate_applied, daily_rate: s.daily_rate_applied,
         gross_fee: gross, discount_amount: discountAmount,
-        total_fee: Math.max(0, gross - discountAmount),
+        total_fee: total,
         uses_monthly_pass: s.monthly_pass_id !== null, pass_code: null,
+        qr_payload: qrPayload,
       },
     };
   },
@@ -1462,6 +1569,7 @@ export const mockApi: RendererApi = {
       id: attendanceSeq++, user_id: me, shift_id: shift.id, work_date: wd,
       check_in_at: stamp, check_out_at: null,
       opening_cash: cash, closing_cash: null, handover_note: null,
+      variance_note: null,
       // Bù ngày quá khứ → luôn late (ghi nhận trễ, mirror BE-027).
       status: (input.work_date !== undefined && wd !== todayLocal()) || mockLateMinutes(shift, stamp) > 10 ? 'late' : 'present',
       created_at: stamp, updated_at: stamp,
@@ -1477,25 +1585,65 @@ export const mockApi: RendererApi = {
       .filter((a) => a.user_id === me && a.check_out_at === null)
       .sort((x, y) => (x.work_date < y.work_date ? -1 : x.work_date > y.work_date ? 1 : x.id - y.id));
     const row = open[0];
-    if (!row) return { ok: false, error: 'Bạn chưa vào ca — bấm "Vào ca" trước' };
+    // FE-041 (nối BE-038 P3.4): không còn ca mở nhưng đã từng chốt → khóa ca.
+    if (!row) {
+      const closed = attendance.some((a) => a.user_id === me && a.check_out_at !== null);
+      if (closed) return { ok: false, error: 'Ca này đã chốt (ALREADY_CLOSED) — không thể chốt lại.' };
+      return { ok: false, error: 'Bạn chưa vào ca — bấm "Vào ca" trước' };
+    }
     const stamp = mockNowStamp();
     if (stamp <= (row.check_in_at ?? '')) return { ok: false, error: 'Vừa bấm vào ca — thử lại sau ít giây' };
+    // FE-041 (nối BE-038 P3.3): closing_cash BẮT BUỘC (trừ ca cũ) — mock mirror.
     const closing = input.closing_cash ?? null;
-    if (closing !== null && (!Number.isInteger(closing) || closing < 0)) {
-      return { ok: false, error: 'Tiền cuối ca phải là số nguyên ≥ 0.' };
+    if (closing === null || closing === undefined) {
+      return { ok: false, error: 'Vui lòng nhập tiền cuối két — bắt buộc để đối soát.', fields: { closing_cash: 'Vui lòng nhập tiền cuối két — bắt buộc để đối soát.' } as Record<string, string> };
+    }
+    if (!Number.isInteger(closing) || closing < 0 || closing > 9007199254740991) {
+      return { ok: false, error: 'Tiền cuối ca phải là số nguyên ≥ 0.', fields: { closing_cash: 'Tiền cuối ca phải là số nguyên ≥ 0.' } as Record<string, string> };
     }
     const rawNote = input.handover_note;
     if (rawNote !== undefined && rawNote !== null && rawNote.trim().length > 500) {
       return { ok: false, error: 'Ghi chú bàn giao tối đa 500 ký tự.' };
     }
+    // FE-041: thu trong ca từ mock ledger (kỳ [check_in_at, now], chỉ thu của mình).
+    const rev = mockShiftRevenue(me, row.check_in_at ?? '', stamp);
+    const variance = closing - row.opening_cash - rev.total;
+    // FE-041 (nối BE-038 P3.3): lệch ≠ 0 bắt buộc variance_note ≥10 ký tự.
+    const vNote = (input.variance_note ?? '').trim();
+    if (variance !== 0 && vNote.length < 10) {
+      return {
+        ok: false,
+        error: 'Ghi rõ lý do lệch (tối thiểu 10 ký tự) — VD: thối thừa khách 20k.',
+        fields: { variance_note: 'Ghi rõ lý do lệch (tối thiểu 10 ký tự) — VD: thối thừa khách 20k.' } as Record<string, string>,
+      };
+    }
     row.check_out_at = stamp;
     row.closing_cash = closing;
     if (rawNote !== undefined) row.handover_note = rawNote === null || rawNote.trim() === '' ? null : rawNote.trim();
+    row.variance_note = variance === 0 ? null : vNote;
     row.updated_at = stamp;
-    // Mock không có payments → revenue = 0, variance = closing − opening.
-    const revenue = 0;
-    const variance = closing === null ? null : closing - row.opening_cash - revenue;
-    return { ok: true, data: { attendance: { ...row }, revenue_in_shift: revenue, variance } };
+    return { ok: true, data: { attendance: { ...row }, revenue_in_shift: rev.total, revenue_by_method: { cash: rev.cash, transfer: rev.transfer, card: rev.card, e_wallet: rev.e_wallet }, variance } };
+  },
+
+  // FE-041 (nối BE-038 BE-2): mock `attendance:shift-revenue` — Σ theo kỳ thực
+  // tế [check_in_at, check_out(now)] + ép me (staff_id gửi kèm bị bỏ qua).
+  async shiftRevenue(input): Promise<ApiResult<ShiftRevenueOutput>> {
+    await delay(250);
+    const me = currentStaffId ?? 2;
+    const mine = attendance.filter((a) => a.user_id === me);
+    const row = (input?.attendance_id !== undefined
+      ? mine.find((a) => a.id === input.attendance_id)
+      : mine.filter((a) => a.check_out_at === null).sort((x, y) => (x.work_date < y.work_date ? -1 : x.work_date > y.work_date ? 1 : x.id - y.id))[0]) ?? null;
+    if (!row) return { ok: false, error: 'Bạn chưa vào ca — bấm "Vào ca" trước' };
+    const rev = mockShiftRevenue(me, row.check_in_at ?? '', row.check_out_at ?? mockNowStamp());
+    return {
+      ok: true,
+      data: {
+        attendance_id: row.id,
+        cash: rev.cash, transfer: rev.transfer, card: rev.card, e_wallet: rev.e_wallet,
+        total: rev.total, from: row.check_in_at ?? '', to: row.check_out_at ?? mockNowStamp(),
+      },
+    };
   },
 
   async listAttendance(input: AttendanceListInput) {
@@ -1651,6 +1799,42 @@ export const mockApi: RendererApi = {
     }
     if (next.fee_day_threshold_hours * 60 <= next.fee_grace_minutes) {
       return { ok: false, error: 'Ngưỡng ngày phải lớn hơn thời gian tối thiểu.' };
+    }
+    // FE-041 (nối BE-038 §1 + M2): 5 keys VietQR — validate field-level +
+    // cross-rule VIETQR_INCOMPLETE (bật khi thiếu BIN/STK/chủ TK → chặn).
+    if (patch.bank_name !== undefined) {
+      const raw = (patch.bank_name ?? '').trim();
+      if (raw !== '' && (raw.length < 2 || raw.length > 50)) {
+        return { ok: false, error: 'Tên ngân hàng 2–50 ký tự.', fields: { bank_name: 'Tên ngân hàng 2–50 ký tự.' } as Record<string, string> };
+      }
+      next.bank_name = raw === '' ? null : raw;
+    }
+    if (patch.bank_bin !== undefined) {
+      const raw = (patch.bank_bin ?? '').trim();
+      if (raw !== '' && !/^\d{6}$/.test(raw)) {
+        return { ok: false, error: 'Mã BIN ngân hàng phải đúng 6 số.', fields: { bank_bin: 'Mã BIN ngân hàng phải đúng 6 số (VD Vietcombank 970436).' } as Record<string, string> };
+      }
+      next.bank_bin = raw === '' ? null : raw;
+    }
+    if (patch.bank_account !== undefined) {
+      const raw = (patch.bank_account ?? '').replace(/[\s-]/g, '');
+      if (raw !== '' && !/^\d{6,19}$/.test(raw)) {
+        return { ok: false, error: 'Số tài khoản 6–19 số.', fields: { bank_account: 'Số tài khoản 6–19 số (đã tự bỏ dấu cách/gạch).' } as Record<string, string> };
+      }
+      next.bank_account = raw === '' ? null : raw;
+    }
+    if (patch.bank_owner !== undefined) {
+      const raw = (patch.bank_owner ?? '').trim().toUpperCase();
+      if (raw !== '' && (raw.length < 2 || raw.length > 100)) {
+        return { ok: false, error: 'Chủ tài khoản 2–100 ký tự.', fields: { bank_owner: 'Chủ tài khoản 2–100 ký tự (tự viết hoa).' } as Record<string, string> };
+      }
+      next.bank_owner = raw === '' ? null : raw;
+    }
+    if (patch.vietqr_enabled !== undefined) {
+      next.vietqr_enabled = patch.vietqr_enabled === true;
+    }
+    if (next.vietqr_enabled && (!next.bank_bin || !next.bank_account || !next.bank_owner)) {
+      return { ok: false, error: 'Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR.' };
     }
     // FE-022 mock `pb_url`/`pb_parking_lot` (mirror BE-016/BE-017 validate):
     // URL http(s) + host có dấu chấm, ≤500 ký tự, strip trailing slash,

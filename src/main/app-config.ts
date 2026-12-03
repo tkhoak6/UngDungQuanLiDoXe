@@ -43,6 +43,14 @@ export const DEFAULT_SETTINGS: Omit<ParkingSettings, 'updated_at'> = {
   // BE-026 (RV-002 H6): null = chưa sao lưu lần nào (renderer hiện banner).
   // Main ghi ISO sau mỗi backup thành công (tay + auto 03:00).
   last_backup_at: null,
+  // BE-038 (payment-upgrade.md §1): config VietQR — null = chưa cấu hình
+  // (quầy hiện "Chưa cấu hình tài khoản nhận"); vietqr_enabled default false
+  // (bật tay sau khi nhập đủ 3 field).
+  bank_name: null,
+  bank_bin: null,
+  bank_account: null,
+  bank_owner: null,
+  vietqr_enabled: false,
 };
 
 /** Config lives next to the DB file (dev: ./data, packaged: userData). */
@@ -88,6 +96,22 @@ function withDefaults(raw: unknown): ParkingSettings {
       typeof r.last_backup_at === 'string' && r.last_backup_at.trim() && !Number.isNaN(Date.parse(r.last_backup_at))
         ? r.last_backup_at
         : null,
+    // BE-038: config VietQR — file cũ thiếu → null/false (quầy báo chưa cấu
+    // hình, không throw để fee preview không vỡ). Chuỗi hỏng → null.
+    bank_name:
+      typeof r.bank_name === 'string' && r.bank_name.trim() && r.bank_name.trim().length <= 50
+        ? r.bank_name.trim()
+        : null,
+    bank_bin: typeof r.bank_bin === 'string' && /^\d{6}$/.test(r.bank_bin.trim()) ? r.bank_bin.trim() : null,
+    bank_account:
+      typeof r.bank_account === 'string' && /^\d{6,19}$/.test(r.bank_account.trim().replace(/[\s-]/g, ''))
+        ? r.bank_account.trim().replace(/[\s-]/g, '')
+        : null,
+    bank_owner:
+      typeof r.bank_owner === 'string' && r.bank_owner.trim() && r.bank_owner.trim().length <= 100
+        ? r.bank_owner.trim().toUpperCase()
+        : null,
+    vietqr_enabled: r.vietqr_enabled === true,
     updated_at: typeof r.updated_at === 'string' && r.updated_at ? r.updated_at : new Date().toISOString(),
   };
 }
@@ -114,12 +138,17 @@ export interface ConfigPatch {
   pb_parking_lot?: unknown; // BE-017: string ID bãi server hoặc null (chưa cấu hình)
   qr_hmac_key_b64?: unknown; // BE-018: base64 key 256-bit (chỉ nội bộ ensureQrHmacKey dùng)
   last_backup_at?: unknown; // BE-026: ISO lần sao lưu cuối (main tự ghi; admin patch cũng validate)
+  bank_name?: unknown; // BE-038: tên ngân hàng (2–50 ký tự khi dùng VietQR)
+  bank_bin?: unknown; // BE-038: mã BIN 6 số
+  bank_account?: unknown; // BE-038: số TK 6–19 số (strip space/dấu '-')
+  bank_owner?: unknown; // BE-038: chủ TK (2–100 ký tự, uppercase auto)
+  vietqr_enabled?: unknown; // BE-038: boolean — true chỉ khi đủ 3 field trên (VIETQR_INCOMPLETE)
 }
 
 /**
  * Validate patch (whitelist keys — key lạ bị bỏ qua im lặng). Throw Error
  * với message chứa mã lỗi để frontend match: INVALID_PHONE | LOGO_TOO_LARGE
- * | INVALID_FEE_RULE (+ ValidationError ở handler cho field-level inline).
+ * | INVALID_FEE_RULE | VIETQR_INCOMPLETE (+ ValidationError ở handler cho field-level inline).
  */
 export function validateParkingPatch(
   patch: ConfigPatch,
@@ -135,6 +164,11 @@ export function validateParkingPatch(
   | 'pb_parking_lot'
   | 'qr_hmac_key_b64'
   | 'last_backup_at'
+  | 'bank_name'
+  | 'bank_bin'
+  | 'bank_account'
+  | 'bank_owner'
+  | 'vietqr_enabled'
 > {
   const errors: Record<string, string[]> = {};
   const out: Record<string, unknown> = {};
@@ -269,6 +303,76 @@ export function validateParkingPatch(
     }
   }
 
+  // BE-038 (payment-upgrade.md §1): config VietQR ở M2 card "Thông tin bãi".
+  // null/rỗng = chưa cấu hình (không throw từng field — rule chéo ở save khi
+  // bật vietqr_enabled mới chặn VIETQR_INCOMPLETE).
+  if (patch.bank_name !== undefined) {
+    if (patch.bank_name === null) {
+      out.bank_name = null;
+    } else {
+      const t = typeof patch.bank_name === 'string' ? patch.bank_name.trim() : '';
+      if (!t) {
+        out.bank_name = null;
+      } else if (t.length < 2 || t.length > 50) {
+        errors.bank_name = ['Tên ngân hàng 2–50 ký tự (VD: Vietcombank).'];
+      } else {
+        out.bank_name = t;
+      }
+    }
+  }
+  if (patch.bank_bin !== undefined) {
+    if (patch.bank_bin === null) {
+      out.bank_bin = null;
+    } else {
+      const t = typeof patch.bank_bin === 'string' ? patch.bank_bin.trim() : '';
+      if (!t) {
+        out.bank_bin = null;
+      } else if (!/^\d{6}$/.test(t)) {
+        errors.bank_bin = ['Mã BIN ngân hàng phải đúng 6 số (VD: 970436).'];
+      } else {
+        out.bank_bin = t;
+      }
+    }
+  }
+  if (patch.bank_account !== undefined) {
+    if (patch.bank_account === null) {
+      out.bank_account = null;
+    } else {
+      const t =
+        typeof patch.bank_account === 'string' ? patch.bank_account.trim().replace(/[\s-]/g, '') : '';
+      if (!t) {
+        out.bank_account = null;
+      } else if (!/^\d{6,19}$/.test(t)) {
+        errors.bank_account = ['Số tài khoản phải 6–19 chữ số.'];
+      } else {
+        out.bank_account = t;
+      }
+    }
+  }
+  if (patch.bank_owner !== undefined) {
+    if (patch.bank_owner === null) {
+      out.bank_owner = null;
+    } else {
+      const t = typeof patch.bank_owner === 'string' ? patch.bank_owner.trim() : '';
+      if (!t) {
+        out.bank_owner = null;
+      } else if (t.length < 2 || t.length > 100) {
+        errors.bank_owner = ['Chủ tài khoản 2–100 ký tự.'];
+      } else {
+        out.bank_owner = t.toUpperCase();
+      }
+    }
+  }
+  // vietqr_enabled: chỉ nhận boolean (string 'true'/'1' cũng nhận cho chắc);
+  // rule chéo đủ 3 field ép ở assertVietqrRule (save) — ở đây không ép để
+  // admin lưu nháp từng field không bị chặn giữa chừng.
+  if (patch.vietqr_enabled !== undefined) {
+    const v = patch.vietqr_enabled;
+    if (v === true || v === 1 || v === '1' || v === 'true') out.vietqr_enabled = true;
+    else if (v === false || v === 0 || v === '0' || v === 'false' || v === null) out.vietqr_enabled = false;
+    else errors.vietqr_enabled = ['Trạng thái VietQR không hợp lệ.'];
+  }
+
   if (Object.keys(errors).length > 0) {
     const err = new Error('Dữ liệu cấu hình không hợp lệ');
     (err as unknown as { errors: Record<string, string[]> }).errors = errors;
@@ -289,12 +393,34 @@ export function assertFeeCrossRule(graceMinutes: number, dayThresholdHours: numb
   }
 }
 
+/**
+ * BE-038 cross-rule VietQR: `vietqr_enabled=true` chỉ lưu được khi đủ
+ * `bank_bin + bank_account + bank_owner` valid — chặn VIETQR_INCOMPLETE +
+ * message "Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR."
+ * (chạy trên giá trị hiệu dụng đã merge với file hiện tại ở save).
+ */
+export function assertVietqrRule(next: Pick<ParkingSettings, 'bank_name' | 'bank_bin' | 'bank_account' | 'bank_owner' | 'vietqr_enabled'>): void {
+  if (!next.vietqr_enabled) return;
+  const binOk = typeof next.bank_bin === 'string' && /^\d{6}$/.test(next.bank_bin);
+  const acctOk = typeof next.bank_account === 'string' && /^\d{6,19}$/.test(next.bank_account);
+  const ownerOk =
+    typeof next.bank_owner === 'string' && next.bank_owner.trim().length >= 2 && next.bank_owner.trim().length <= 100;
+  if (!binOk || !acctOk || !ownerOk) {
+    const err = new Error('Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR. (VIETQR_INCOMPLETE)');
+    (err as unknown as { errors: Record<string, string[]> }).errors = {
+      vietqr_enabled: ['Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR. (VIETQR_INCOMPLETE)'],
+    };
+    throw err;
+  }
+}
+
 /** Merge patch vào file (atomic write tmp + rename). Throw Error có `.errors` khi invalid. */
 export function saveParkingSettings(db: AppDb, patch: ConfigPatch): ParkingSettings {
   const current = loadParkingSettings(db);
   const valid = validateParkingPatch(patch);
   const next: ParkingSettings = { ...current, ...valid, updated_at: new Date().toISOString() };
   assertFeeCrossRule(next.fee_grace_minutes, next.fee_day_threshold_hours);
+  assertVietqrRule(next);
   const p = configPathForDb(db);
   const dir = path.dirname(p);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });

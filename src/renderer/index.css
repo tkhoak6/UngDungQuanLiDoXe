@@ -408,14 +408,26 @@ table.grid tr:last-child td { border-bottom: 0; }
 /* FE-034 L1: in phiếu thu thật (SessionsPage "In vé" → window.print()).
    Chỉ hiện vùng .print-area (phiếu thu), ẩn shell/dialog/toast; nền trắng,
    chữ đen để máy in nhiệt/laser ra rõ. */
+/* FE-041 P2.5: khổ in K80 (80mm) — ghi đè print: width 72mm, font 11px. */
 @media print {
+  @page { size: 80mm auto; margin: 0 4mm; }
   body { background: #fff; }
   body * { visibility: hidden; }
   .print-area, .print-area * { visibility: visible; }
   .print-area {
-    position: absolute; left: 0; top: 0; width: 100%;
+    position: absolute; left: 0; top: 0;
+    width: 72mm; max-width: 72mm;
     border: none; box-shadow: none; color: #000;
+    font-size: 11px; line-height: 1.45;
+    padding: 0;
   }
   .print-area .mono, .print-area .total { color: #000; }
+  .print-area .total { font-size: 16px; }
+  .print-area img.qr { width: 120px; height: 120px; margin: 8px auto; display: block; }
   .no-print { display: none !important; }
+}
+
+/* FE-041 P2.4: vùng in ẩn cho "In lại" — không hiện trên màn hình, chỉ in. */
+@media screen {
+  .print-only { display: none !important; }
 }

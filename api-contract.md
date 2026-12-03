@@ -313,7 +313,21 @@ export interface CheckOutInput {
   discount_reason?: string;           // v009 BE-025 (nối FE-030 C4): giảm >0 bắt buộc
                                       // non-empty ≤200 ký tự; giảm =0 → backend ép null
   payment_method: PaymentMethod;
+  amount_given?: number | null;       // v014 BE-038 (P2.3): tiền khách đưa (VND,
+                                      // cash only, optional — rỗng = đúng số tiền);
+                                      // non-cash gửi kèm bị bỏ qua; thiếu so với
+                                      // tổng → lỗi `amount_given: Tiền khách đưa thiếu X₫.`
+  qr_payload?: string;                // BE-018: quét QR thay gõ tay (verify SIG →
+                                      // resolve ticket_code; lệch mã tay → lỗi)
 }
+// sessions:preview-fee {ticket_code, discount_amount?} → FeePreview + `qr_payload`
+//   v014 BE-038 (option B — BE build): payload EMVCo VietQR build sẵn từ config
+//   server (bank_bin/bank_account + total_fee + ticket_code); null khi VietQR
+//   tắt/chưa đủ config/amount 0. FE chỉ render QR, KHÔNG nhúng logic EMVCo.
+// sessions:check-out {CheckOutInput} → {session, payment} (1 transaction:
+//   UPDATE session + UPDATE spot available + INSERT payment CÙNG tendered/change)
+//   Idempotent v014 BE-038 (BE-5): cùng ticket_code gọi 2 lần (retry mất mạng)
+//   → KHÔNG thu 2 lần, trả receipt cũ + message chứa `ALREADY_CHECKED_OUT`.
 ```
 
 - Công thức phí (khớp spec `./specs/parking-app.md` §d — backend chốt, frontend preview):
@@ -357,6 +371,10 @@ export interface Payment {
   paid_at: string;
   received_by: number | null;         // FK → users.id
   note: string;
+  tendered_amount: number | null;     // v014 BE-038 (P2.3): tiền khách đưa —
+                                      // chỉ cash mới có số; hóa đơn cũ = NULL → in "—";
+                                      // transfer/card/e_wallet luôn NULL
+  change_amount: number | null;       // v014 BE-038: tiền thối (= đưa − tổng)
   created_at: string;
 }
 // Ràng buộc: session_id và monthly_pass_id ít nhất 1 cái NOT NULL.
@@ -594,12 +612,19 @@ export interface Attendance {
   opening_cash: number;             // VND đầu ca, default 0 (prefill từ closing ca trước)
   closing_cash: number | null;      // VND cuối ca (NULL = chưa chốt)
   handover_note: string | null;     // bàn giao, max 500 (app)
+  variance_note: string | null;     // v014 BE-038 (P3.3): ghi chú giải trình lệch —
+                                    // bắt buộc ≥10 ký tự khi chốt mà variance ≠ 0;
+                                    // NULL khi khớp hoặc ca cũ đã chốt thiếu số
   status: AttendanceStatus;         // 'present' (đúng giờ) | 'late' (trễ) | 'missing' (vắng)
   created_at: string;
   updated_at: string;
 }
 // UNIQUE(user_id, shift_id, work_date): 1 NV 1 ca 1 ngày 1 row.
 // Trùng → SQLITE_CONSTRAINT_UNIQUE → app map 'ALREADY_CHECKED_IN'.
+// Migration v014: `./specs/migration-014-payment-shift.sql` (backup `.bak-014`)
+//   — thêm `payments.tendered_amount/change_amount` + `attendance.variance_note`
+//   (idempotent 3 lớp: detect thiếu cột → strip block đã có → catch duplicate
+//   column; sau exec `foreign_key_check`).
 
 // Quy ước CA ĐÊM QUA NGÀY (chốt 1 cách — backend + frontend cùng tuân thủ):
 // work_date = ngày chứa giờ BẮT ĐẦU ca. VD trực NIGHT 22:00 24/10 → 06:00 25/10
@@ -609,9 +634,13 @@ export interface Attendance {
 // 14:00–22:00 → AFTERNOON today; 22:00–24:00 → NIGHT today.
 // Mọi báo cáo GROUP BY work_date (không GROUP BY date(check_in_at)).
 
-// Đối soát (app tính, DB không ép — lệch chỉ Warning, không chặn chốt ca):
-// variance = closing_cash - opening_cash - revenue_trong_ca
-// (revenue từ activity:list / payments cùng khoảng ca); hiển thị "khớp/lệch ±X₫".
+// Đối soát v014 BE-038 (payment-upgrade.md §2 + P3 — backend chốt, FE chỉ render):
+// variance = closing_cash − opening_cash − revenue_trong_ca
+// (revenue = Σ payments.amount của mình trong kỳ THỰC TẾ [check_in_at, check_out(now)],
+//  KHÔNG dùng khung giờ cấu hình ca — chốt bù tính thu đến lúc chốt).
+// Khớp = 0 → chốt ngay. Lệch ≠ 0 → BẮT BUỘC variance_note ≥10 ký tự mới chốt.
+// Chốt xong KHÓA ca: gọi lại → `ALREADY_CLOSED`; không có luồng mở lại cho staff
+// (admin mở lại = P2, chưa làm V1). Ca cũ đã chốt thiếu số → "— (chưa đếm)".
 
 // IPC staff (mine-only: backend ép user_id = me.id, không nhận từ client):
 // shifts:list → {rows: Shift[]} (mọi staff xem giờ ca)
@@ -625,8 +654,17 @@ export interface Attendance {
 //   → check_in_at = giờ bắt đầu ca ngày bù, status luôn 'late' (ghi nhận trễ),
 //   trùng ca/ngày → từ chối (không đè); staff gửi work_date → từ chối.
 //   Vào ca cũng chạy sweep giữ chỗ hết hạn (H4: ca ít check-in xe không treo chỗ).
-// attendance:check-out {closing_cash, handover_note?} → ép me, yêu cầu đã check-in
-//   (chưa → 'NOT_CHECKED_IN'); lệch đối soát → Warning kèm data, vẫn chốt
+// attendance:check-out {closing_cash (!), handover_note?, variance_note?, staff_id?} → ép me,
+//   yêu cầu đã check-in (chưa → 'Bạn chưa vào ca'; chốt 2 lần → 'ALREADY_CLOSED').
+//   v014 BE-038 (P3.3/P3.4): closing_cash BẮT BUỘC (thiếu → lỗi field `closing_cash`);
+//   lệch ≠ 0 thiếu variance_note ≥10 ký tự → lỗi field `variance_note` (không chốt);
+//   UPDATE có điều kiện `check_out_at IS NULL` (double-submit chỉ 1 bên thắng).
+//   → {attendance, revenue_in_shift, revenue_by_method {cash, transfer, card, e_wallet},
+//      variance} + message chốt kèm breakdown (mặt · CK · thẻ/ví).
+// attendance:shift-revenue {attendance_id?, staff_id?} → {attendance_id, cash, transfer,
+//   card, e_wallet, total, from, to} — v014 BE-038 (BE-2): nguồn bảng đối soát P3.2 FE;
+//   kỳ thực tế [check_in_at, check_out(now)] + ép me; admin xem hộ qua staff_id;
+//   attendance_id vắng = ca đang mở gần nhất (rớt xuống ca gần nhất đã chốt).
 // attendance:list {from, to, staff_id?} → staff ép me (pattern mine_only);
 //   admin lọc staff_id; ORDER BY work_date (dùng idx_att_user_date / idx_att_date)
 // attendance:today → row ca hiện tại của me (render nút Vào/Ra + banner "chốt bù"
@@ -686,6 +724,14 @@ export interface ParkingSettings {
   logo_data_url: string | null;         // PNG/JPG dataURL ≤ 512KB
   fee_grace_minutes: number;            // default 30, int 0–120
   fee_day_threshold_hours: number;      // default 12, int 1–24
+  // v014 BE-038 (payment-upgrade.md §1): config VietQR — quầy hiện QR chuyển khoản
+  bank_name: string | null;             // tên NH 2–50 ký tự (VD 'Vietcombank')
+  bank_bin: string | null;              // mã BIN đúng 6 số (VD VCB '970436')
+  bank_account: string | null;          // số TK 6–19 số (strip space/dấu '-')
+  bank_owner: string | null;            // chủ TK 2–100 ký tự (uppercase auto)
+  vietqr_enabled: boolean;              // default false — true chỉ khi đủ 3 field
+                                        // trên, thiếu → chặn `VIETQR_INCOMPLETE`
+                                        // ('Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR.')
   last_backup_at: string | null;        // BE-026 H6: ISO lan sao luu cuoi
                                         // (tay + auto 03:00, main tu ghi);
                                         // null = chua sao luu lan nao.
@@ -696,7 +742,7 @@ export interface ParkingSettings {
 // app-config:set {patch: Partial<…>} → validate + cross-rule
 //   (threshold×60 > grace) + persist → {ParkingSettings}
 // Lỗi mang mã: 'INVALID_PHONE' | 'LOGO_TOO_LARGE' | 'INVALID_FEE_RULE'
-//   (trong message + errors field-level). Fee preview/check-out đọc hằng số
+//   | 'VIETQR_INCOMPLETE' (trong message + errors field-level). Fee preview/check-out đọc hằng số
 //   này thay vì hardcode 30p/12h (refactor nội bộ, không đổi IPC cũ).
 
 // M3 — sao lưu / khôi phục file .db (KHÔNG bảng audit_log ở V1)

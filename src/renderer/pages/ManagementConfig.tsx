@@ -40,6 +40,14 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
   const [phone, setPhone] = useState('');
   const [logo, setLogo] = useState<string | null>(null);
   const [logoError, setLogoError] = useState('');
+  // FE-041 P-§1 (nối BE-038): 5 keys VietQR — BIN/STK/chủ TK + bật ở quầy.
+  // `vietqr_enabled=true` chỉ lưu được khi đủ 3 field (backend chặn VIETQR_INCOMPLETE).
+  const [bankName, setBankName] = useState('');
+  const [bankBin, setBankBin] = useState('');
+  const [bankAccount, setBankAccount] = useState('');
+  const [bankOwner, setBankOwner] = useState('');
+  const [vietqrEnabled, setVietqrEnabled] = useState(false);
+  const [vietqrError, setVietqrError] = useState('');
   // Máy chủ PocketBase (FE-022 — section con tự fetch pb:status + lưu riêng)
   const [pbUrl, setPbUrl] = useState<string | null>(DEFAULT_SETTINGS.pb_url);
   const [pbLot, setPbLot] = useState<string | null>(DEFAULT_SETTINGS.pb_parking_lot);
@@ -66,6 +74,11 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
     setAddress(cached.address ?? '');
     setPhone(cached.phone ?? '');
     setLogo(cached.logo_data_url);
+    setBankName(cached.bank_name ?? '');
+    setBankBin(cached.bank_bin ?? '');
+    setBankAccount(cached.bank_account ?? '');
+    setBankOwner(cached.bank_owner ?? '');
+    setVietqrEnabled(cached.vietqr_enabled === true);
     setGrace(String(cached.fee_grace_minutes));
     setThreshold(String(cached.fee_day_threshold_hours));
     setPbUrl(cached.pb_url);
@@ -88,6 +101,11 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
       setAddress(s.address ?? '');
       setPhone(s.phone ?? '');
       setLogo(s.logo_data_url);
+      setBankName(s.bank_name ?? '');
+      setBankBin(s.bank_bin ?? '');
+      setBankAccount(s.bank_account ?? '');
+      setBankOwner(s.bank_owner ?? '');
+      setVietqrEnabled(s.vietqr_enabled === true);
       setGrace(String(s.fee_grace_minutes));
       setThreshold(String(s.fee_day_threshold_hours));
       setPbUrl(s.pb_url);
@@ -162,6 +180,50 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
     setSavedAt(res.data.updated_at);
     setDirty(false);
     pushToast('success', 'Đã lưu thông tin bãi xe.');
+  }
+
+  // ---- VietQR (FE-041 P-§1) ----
+  const vietqrValid = bankName.trim().length >= 2 && bankName.trim().length <= 50
+    && /^\d{6}$/.test(bankBin.trim())
+    && /^\d{6,19}$/.test(bankAccount.replace(/[\s-]/g, ''))
+    && bankOwner.trim().length >= 2 && bankOwner.trim().length <= 100;
+
+  async function saveVietqr(): Promise<void> {
+    setVietqrError('');
+    setFieldErrors({});
+    const res = await callApi(
+      (a) => a.setAppConfig({
+        bank_name: bankName.trim() === '' ? null : bankName.trim(),
+        bank_bin: bankBin.trim() === '' ? null : bankBin.trim(),
+        bank_account: bankAccount.trim() === '' ? null : bankAccount.trim(),
+        bank_owner: bankOwner.trim() === '' ? null : bankOwner.trim(),
+        vietqr_enabled: vietqrEnabled,
+      }),
+      () => mockApi.setAppConfig({
+        bank_name: bankName.trim() === '' ? null : bankName.trim(),
+        bank_bin: bankBin.trim() === '' ? null : bankBin.trim(),
+        bank_account: bankAccount.trim() === '' ? null : bankAccount.trim(),
+        bank_owner: bankOwner.trim() === '' ? null : bankOwner.trim(),
+        vietqr_enabled: vietqrEnabled,
+      }),
+    );
+    if (!res.ok || !res.data) {
+      if (res.fields) setFieldErrors(res.fields);
+      // VIETQR_INCOMPLETE từ backend khi bật mà thiếu BIN/STK/chủ TK.
+      setVietqrError(res.error ?? 'Lưu VietQR thất bại');
+      pushToast('danger', res.error ?? 'Lưu VietQR thất bại');
+      return;
+    }
+    const s = res.data;
+    setBankName(s.bank_name ?? '');
+    setBankBin(s.bank_bin ?? '');
+    setBankAccount(s.bank_account ?? '');
+    setBankOwner(s.bank_owner ?? '');
+    setVietqrEnabled(s.vietqr_enabled === true);
+    writeSettingsCache(s);
+    setSavedAt(s.updated_at);
+    setDirty(false);
+    pushToast('success', 'Đã lưu cấu hình VietQR.');
   }
 
   function handleLogoFile(file: File | undefined): void {
@@ -339,6 +401,93 @@ export function ManagementConfig({ onGoShifts, onDirtyChange }: Props): JSX.Elem
         {savedAt && (
           <p style={{ fontSize: 12, color: 'var(--color-text-60)' }}>Lưu lần cuối: <span className="mono">{savedAt}</span></p>
         )}
+      </section>
+
+      {/* FE-041 P-§1: VietQR — BIN/STK/chủ TK + bật ở quầy + preview mẫu 10.000₫ TEST. */}
+      <section className="card" aria-labelledby="cfg-vietqr">
+        <h3 id="cfg-vietqr" style={{ margin: '0 0 4px', fontSize: 16 }}>VietQR thu phí</h3>
+        <p style={{ fontSize: 12, color: 'var(--color-text-60)', margin: '0 0 12px' }}>
+          QR tĩnh chứa sẵn số tiền + nội dung là mã vé. Thu ngân bấm “Đã nhận tiền” mới hoàn tất — không tự kiểm tra tiền về.
+        </p>
+        {vietqrError !== '' && (
+          <div style={{ marginBottom: 12 }} role="alert">
+            <Alert tone="danger">{vietqrError}</Alert>
+          </div>
+        )}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div className="field">
+            <label htmlFor="vq-bank">Tên ngân hàng *</label>
+            <input
+              id="vq-bank" className="input" value={bankName}
+              placeholder="VD Vietcombank"
+              onChange={(e) => { setBankName(e.target.value); markDirty(); }}
+              aria-invalid={Boolean(fieldErrors.bank_name)}
+            />
+            {fieldErrors.bank_name && <span className="field-error">{fieldErrors.bank_name}</span>}
+          </div>
+          <div className="field">
+            <label htmlFor="vq-bin">Mã BIN ngân hàng *</label>
+            <input
+              id="vq-bin" className="input mono" inputMode="numeric" value={bankBin}
+              placeholder="VD 970436" autoComplete="off"
+              onChange={(e) => { setBankBin(e.target.value); markDirty(); }}
+              aria-invalid={Boolean(fieldErrors.bank_bin)}
+              aria-describedby="vq-bin-hint"
+            />
+            <span id="vq-bin-hint" className="field-hint">Đúng 6 số — tra cứu BIN trên trang ngân hàng.</span>
+            {fieldErrors.bank_bin && <span className="field-error">{fieldErrors.bank_bin}</span>}
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div className="field">
+            <label htmlFor="vq-acct">Số tài khoản nhận *</label>
+            <input
+              id="vq-acct" className="input mono" inputMode="numeric" value={bankAccount}
+              placeholder="VD 19031234567888" autoComplete="off"
+              onChange={(e) => { setBankAccount(e.target.value); markDirty(); }}
+              aria-invalid={Boolean(fieldErrors.bank_account)}
+            />
+            {fieldErrors.bank_account && <span className="field-error">{fieldErrors.bank_account}</span>}
+          </div>
+          <div className="field">
+            <label htmlFor="vq-owner">Chủ tài khoản *</label>
+            <input
+              id="vq-owner" className="input" value={bankOwner}
+              placeholder="VD NGUYEN VAN A" autoComplete="off"
+              onChange={(e) => { setBankOwner(e.target.value); markDirty(); }}
+              aria-invalid={Boolean(fieldErrors.bank_owner)}
+              aria-describedby="vq-owner-hint"
+            />
+            <span id="vq-owner-hint" className="field-hint">Tự viết hoa khi lưu.</span>
+            {fieldErrors.bank_owner && <span className="field-error">{fieldErrors.bank_owner}</span>}
+          </div>
+        </div>
+        <div className="field" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={vietqrEnabled}
+            aria-label="Bật VietQR ở quầy"
+            className={`switch${vietqrEnabled ? ' on' : ''}`}
+            onClick={() => { setVietqrEnabled((v) => !v); markDirty(); }}
+          >
+            <span className="switch-knob" />
+          </button>
+          <label htmlFor="vq-enabled" style={{ margin: 0 }}>Bật VietQR ở quầy</label>
+        </div>
+        {!vietqrValid && (
+          <Alert tone="warning">Nhập đủ mã BIN (6 số), số TK (6–19 số) và chủ TK trước khi bật VietQR.</Alert>
+        )}
+        {/* Preview mẫu 10.000₫ + nội dung TEST (spec P-§1) — payload thật do
+            máy chủ sinh lúc thu phí, quầy quét thử sau khi bật. */}
+        <div className="card" role="status" aria-label="Xem trước QR mẫu 10.000 đồng" style={{ background: 'var(--color-bg)', margin: '12px 0' }}>
+          <div style={{ fontSize: 12, color: 'var(--color-text-60)', marginBottom: 4 }}>Xem trước mẫu (10.000₫ · nội dung TEST):</div>
+          <div className="mono" style={{ fontSize: 13 }}>
+            {bankOwner.trim() || '(chủ TK)'} — {bankAccount.replace(/[\s-]/g, '') || '(số TK)'} ({bankName.trim() || '(ngân hàng)'})
+          </div>
+          <div className="mono" style={{ fontSize: 13 }}>Số tiền: 10.000 ₫ · Nội dung: TEST</div>
+        </div>
+        <Button onClick={() => void saveVietqr()}>Lưu VietQR</Button>
       </section>
 
       {feeConfirm && (

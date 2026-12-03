@@ -200,6 +200,10 @@ export interface Payment {
   paid_at: string;
   received_by: number | null;
   note: string;
+  // BE-038 (P2.3): tiền khách đưa / tiền thối — chỉ cash mới có số (nullable,
+  // hóa đơn cũ = null → in "—"); transfer/card/e_wallet luôn null.
+  tendered_amount: number | null;
+  change_amount: number | null;
   created_at: string;
 }
 
@@ -258,6 +262,9 @@ export interface CheckOutInput {
   // ≤200 ký tự (message Việt ở app); giảm = 0 → backend ép null (bỏ qua input).
   discount_reason?: string;
   payment_method: PaymentMethod;
+  // BE-038 (P2.3): tiền khách đưa (VND, cash only, optional — rỗng = đúng số
+  // tiền). Non-cash gửi kèm cũng bị bỏ qua. Thiếu so với tổng → lỗi.
+  amount_given?: number | null;
   // BE-018 (qr-anpr.md §1.1B): quét QR thay gõ tay — verify SIG → resolve
   // ticket_code rồi chạy luồng check-out cũ. Gửi kèm hay thay ticket_code
   // đều được (trống + không có qr_payload → lỗi như cũ).
@@ -279,6 +286,11 @@ export interface FeePreview {
   total_fee: number;
   uses_monthly_pass: boolean;
   pass_code: string | null;
+  // BE-038 (P1/P2, option B — BE build): payload EMVCo VietQR build sẵn từ
+  // config server (bank_bin/bank_account + total_fee + ticket_code). null khi:
+  // vietqr tắt/chưa đủ config, amount = 0 (miễn phí), hoặc method FE không cần.
+  // FE chỉ render QR, KHÔNG nhúng logic EMVCo.
+  qr_payload: string | null;
 }
 
 // ---- Customer self-registration (migration-002, api-contract.md §12) ----
@@ -542,6 +554,9 @@ export interface Attendance {
   opening_cash: number; // VND đầu ca, default 0
   closing_cash: number | null; // VND cuối ca (NULL = chưa chốt)
   handover_note: string | null; // bàn giao, max 500 ở app
+  // BE-038 (P3.3): ghi chú giải trình chênh lệch — bắt buộc (≥10 ký tự) khi
+  // chốt mà variance ≠ 0; NULL khi khớp hoặc ca cũ đã chốt thiếu số.
+  variance_note: string | null;
   status: AttendanceStatus; // 'present' (đúng giờ) | 'late' (trễ) | 'missing' (vắng)
   created_at: string;
   updated_at: string;
@@ -570,11 +585,13 @@ export interface AttendanceCheckInInput {
 }
 
 // attendance:check-out — chốt ca đang mở gần nhất của mình (kể cả "chốt bù"
-// ca hôm qua còn check_out_at IS NULL). closing_cash optional ở type nhưng UI
-// luôn nhập; thiếu → chốt giờ ra, tiền để NULL (admin đối soát sau).
+// ca hôm qua còn check_out_at IS NULL). BE-038 (P3.3): closing_cash BẮT BUỘC
+// (thiếu → lỗi; ca cũ đã chốt thiếu số giữ nguyên "— (chưa đếm)"); lệch ≠ 0
+// bắt buộc variance_note ≥10 ký tự. Chốt xong KHÓA ca (ALREADY_CLOSED).
 export interface AttendanceCheckOutInput {
   closing_cash?: number | null; // VND >= 0
   handover_note?: string | null; // max 500, trim, rỗng → NULL
+  variance_note?: string | null; // BE-038: bắt buộc ≥10 ký tự khi lệch ≠ 0
   staff_id?: number; // admin-only: chốt hộ NV khác; staff gửi bị bỏ qua (ép me)
 }
 
@@ -594,7 +611,28 @@ export interface AttendanceListOutput {
 export interface AttendanceCheckOutOutput {
   attendance: Attendance;
   revenue_in_shift: number; // SUM(payments.amount) của mình trong khung ca (VND)
+  // BE-038 (P3.2): breakdown theo phương thức — nguồn bảng đối soát FE.
+  revenue_by_method: { cash: number; transfer: number; card: number; e_wallet: number };
   variance: number | null; // closing - opening - revenue; NULL khi chưa nhập closing
+}
+
+// BE-038 (P3.2, BE-2): đối soát thu trong ca — nguồn bảng P3.2 FE.
+// Kỳ tính: paid_at BETWEEN check_in_at AND check_out (hoặc now khi đang trực)
+// + received_by = me (chỉ thu của NV chốt, không gom cả quầy).
+export interface ShiftRevenueInput {
+  attendance_id?: number; // undefined = ca đang mở gần nhất của mình
+  staff_id?: number; // admin-only: xem hộ NV khác; staff gửi bị bỏ qua (ép me)
+}
+
+export interface ShiftRevenueOutput {
+  attendance_id: number;
+  cash: number; // Σ cash
+  transfer: number; // Σ transfer (đã gồm VietQR — VietQR chỉ là cách hiện QR của transfer)
+  card: number; // Σ card
+  e_wallet: number; // Σ e_wallet
+  total: number; // Σ tất cả
+  from: string; // check_in_at (kỳ bắt đầu)
+  to: string; // check_out_at hoặc now (kỳ kết thúc)
 }
 
 export interface AttendanceTodayOutput {
@@ -721,6 +759,14 @@ export interface ParkingSettings {
   last_backup_at: string | null; // BE-026 (RV-002 H6): ISO8601 lần sao lưu thành
   // công gần nhất (tay qua backup:now + auto-job 03:00 ở main). Renderer đọc
   // qua app-config:get (không còn localStorage) — null = chưa sao lưu lần nào.
+  // BE-038 (payment-upgrade.md §1): config VietQR — nằm cùng file JSON cạnh DB
+  // (M2 card "Thông tin bãi", KHÔNG bảng DB mới); FE cache localStorage
+  // 'parking.settings.v1' để quầy mất mạng vẫn hiện QR.
+  bank_name: string | null; // tên ngân hàng (VD 'Vietcombank'), 2–50 ký tự
+  bank_bin: string | null; // mã BIN 6 số (VD VCB '970436')
+  bank_account: string | null; // số TK nhận 6–19 số (đã strip space/dấu '-')
+  bank_owner: string | null; // chủ TK (uppercase, 2–100 ký tự)
+  vietqr_enabled: boolean; // bật VietQR ở quầy — true chỉ lưu được khi 3 field trên valid (VIETQR_INCOMPLETE)
   updated_at: string; // ISO8601 (IPC set)
 }
 
@@ -728,7 +774,7 @@ export interface AppConfigSetInput {
   patch: Partial<
     Pick<
       ParkingSettings,
-      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot' | 'last_backup_at'
+      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot' | 'last_backup_at' | 'bank_name' | 'bank_bin' | 'bank_account' | 'bank_owner' | 'vietqr_enabled'
     >
   >;
 }
@@ -916,6 +962,9 @@ export interface ApiMap {
   'shifts:update': { input: ShiftUpdateInput; output: IpcResult<Shift> };
   'attendance:check-in': { input: AttendanceCheckInInput; output: IpcResult<Attendance> };
   'attendance:check-out': { input: AttendanceCheckOutInput; output: IpcResult<AttendanceCheckOutOutput> };
+  // BE-038 (P3.2, BE-2): đối soát thu trong ca theo kỳ check_in→check_out(now),
+  // ép me (admin xem hộ qua staff_id). Nguồn bảng đối soát dialog chốt ca FE.
+  'attendance:shift-revenue': { input: ShiftRevenueInput; output: IpcResult<ShiftRevenueOutput> };
   'attendance:today': { input: void; output: IpcResult<AttendanceTodayOutput> };
   'attendance:list': { input: AttendanceListInput; output: IpcResult<AttendanceListOutput> };
   'reports:transactions': { input: TxListInput; output: IpcResult<TxListOutput> };

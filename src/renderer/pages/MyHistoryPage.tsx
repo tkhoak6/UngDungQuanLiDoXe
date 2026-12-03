@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { Printer } from 'lucide-react';
 import { Button, EmptyState, RetryPanel, SkeletonRows, Alert } from '../components/ui';
 import { TicketQrDialog } from '../components/TicketQrDialog';
+import { ReceiptK80, type ReceiptK80Data } from '../components/ReceiptK80';
 import { useAuth } from '../store/auth';
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { formatDateTime, formatVND, normalizePlate, todayLocal } from '../lib/format';
-import type { CustomerSessionRow } from '../types';
+import type { CustomerSessionRow, PaymentMethod } from '../types';
 
 type Status = 'loading' | 'error' | 'ready';
 type Range = 'today' | '7d' | '30d' | 'custom';
@@ -42,6 +44,11 @@ export function MyHistoryPage(): JSX.Element {
   const [perPage, setPerPage] = useState<PerPage>(20);
   // FE-037 RV04-07-view: mã vé đang mở dialog QR (null = đóng).
   const [qrCode, setQrCode] = useState<string | null>(null);
+  // FE-041 P2.4: "In lại" hóa đơn K80 — row đang in (null = chưa in).
+  const [reprintRow, setReprintRow] = useState<CustomerSessionRow | null>(null);
+  const [lot, setLot] = useState<{ name: string; address: string | null; phone: string | null; logo: string | null }>({
+    name: 'Bãi giữ xe', address: null, phone: null, logo: null,
+  });
   const searchTimer = useRef<number | null>(null);
 
   // Search debounce 400ms (reuse activity-log pattern) + reset về trang 1.
@@ -114,6 +121,58 @@ export function MyHistoryPage(): JSX.Element {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // FE-041 P2.4: header hóa đơn cho "In lại" — best-effort, lỗi thì giữ mặc định.
+  useEffect(() => {
+    void callApi((a) => a.getAppConfig(), () => mockApi.getAppConfig()).then((res) => {
+      if (res.ok && res.data) {
+        setLot({
+          name: res.data.lot_name || 'Bãi giữ xe',
+          address: res.data.address ?? null,
+          phone: res.data.phone ?? null,
+          logo: res.data.logo_data_url ?? null,
+        });
+      }
+    });
+  }, []);
+
+  // FE-041 P2.4: bấm "In lại" → render hidden .print-area K80 → in ngay.
+  useEffect(() => {
+    if (reprintRow === null) return;
+    const t = window.setTimeout(() => window.print(), 60);
+    return () => window.clearTimeout(t);
+  }, [reprintRow]);
+
+  function reprintData(r: CustomerSessionRow): ReceiptK80Data {
+    const inMs = new Date(r.check_in_at.replace(' ', 'T')).getTime();
+    const outMs = r.check_out_at ? new Date(r.check_out_at.replace(' ', 'T')).getTime() : NaN;
+    const mins = Number.isFinite(inMs) && Number.isFinite(outMs) ? Math.max(0, Math.round((outMs - inMs) / 60000)) : 0;
+    const monthly = r.is_monthly === 1;
+    const total = monthly ? 0 : (r.total_fee ?? 0);
+    return {
+      lotName: lot.name,
+      address: lot.address,
+      phone: lot.phone,
+      logoUrl: lot.logo,
+      ticketCode: r.ticket_code,
+      plate: r.license_plate,
+      checkInAt: r.check_in_at,
+      checkOutAt: r.check_out_at,
+      durationLabel: mins >= 60 ? `${Math.floor(mins / 60)} giờ ${mins % 60} phút` : `${mins} phút`,
+      // Lịch sử không lưu chi tiết phí từng dòng — in 1 dòng tổng (hóa đơn cũ
+      // không có tiền đưa/thối → "—" theo spec P2.4).
+      feeLines: monthly ? [] : [{ label: `Giữ xe${r.zone_code ? ` — Khu ${r.zone_code}` : ''}`, amount: total }],
+      discountAmount: 0,
+      discountReason: null,
+      total,
+      paymentMethod: (r.payment_method ?? 'cash') as PaymentMethod,
+      tendered: null,
+      change: null,
+      cashier: '—',
+      paidAt: r.check_out_at,
+      usesMonthlyPass: monthly,
+    };
+  }
 
   const hasFilter = debounced.trim() !== '' || range !== '30d';
   // FE-037 RV04-14-UI: from>to chặn ở UI (load() early-return + banner).
@@ -249,6 +308,7 @@ export function MyHistoryPage(): JSX.Element {
                   <th scope="col">Khu</th>
                   <th scope="col">Tiền</th>
                   <th scope="col"><span className="sr-only">Mã QR</span></th>
+                  <th scope="col"><span className="sr-only">In lại</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -280,6 +340,23 @@ export function MyHistoryPage(): JSX.Element {
                       >
                         QR
                       </button>
+                    </td>
+                    <td>
+                      {/* FE-041 P2.4: "In lại" hóa đơn K80 — chỉ vé đã check-out. */}
+                      {r.check_out_at !== null ? (
+                        <button
+                          type="button"
+                          className="btn btn-neutral btn-sm"
+                          onClick={() => setReprintRow(r)}
+                          aria-label={`In lại hóa đơn ${r.ticket_code}`}
+                          title="In lại hóa đơn K80"
+                        >
+                          <Printer size={14} strokeWidth={2} aria-hidden="true" />
+                          In lại
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: 12, color: 'var(--color-text-60)' }}>—</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -321,6 +398,12 @@ export function MyHistoryPage(): JSX.Element {
       {/* FE-037 RV04-07-view: dialog QR vé mine-only. */}
       {qrCode !== null && (
         <TicketQrDialog ticketCode={qrCode} onClose={() => setQrCode(null)} />
+      )}
+      {/* FE-041 P2.4: vùng in ẩn — render K80 rồi `window.print()` ngay (effect). */}
+      {reprintRow !== null && (
+        <div className="print-only" aria-hidden="true">
+          <ReceiptK80 data={reprintData(reprintRow)} />
+        </div>
       )}
     </div>
   );

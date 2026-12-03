@@ -24,6 +24,9 @@ import {
 } from './session-store';
 import { pbGetStatus, PbNoFallbackError, pbTestConnection } from './pb-client';
 import { calculateFee, calculatePassPrice } from './fee-calculator';
+// BE-038 (payment-upgrade.md §1 + §3 BE-6 option B): BE build payload EMVCo
+// VietQR trả kèm preview-fee — FE chỉ render, không nhúng logic EMVCo.
+import { buildVietqrPayload, normalizeVietqrContent } from './vietqr';
 // BE-021 (DS-014 V1): scheduler Toast desktop — hooks đặt/chốt lịch, KHÔNG sửa IPC cũ.
 import {
   E2_LEAD_MINUTES,
@@ -92,12 +95,13 @@ import {
   type ReservationTodayRow,
   type ReservationsCancelInput,
   type ReservationsTodayInput,
-  type ReservationsTodayOutput,
-  type RevenueDaily,
+  type ReservationsTodayOutput,  type RevenueDaily,
   type RoleName,
   type SessionsDaily,
   type Shift,
   type ShiftCode,
+  type ShiftRevenueInput,
+  type ShiftRevenueOutput,
   type ShiftUpdateInput,
   type SpotMapCell,
   type SpotStatus,
@@ -785,6 +789,22 @@ export function registerIpcHandlers(db: AppDb): void {
       hasValidPass: pass !== null,
       discountAmount: discount_amount,
     }, feeOpts(d));
+    // BE-038 (option B — BE build): kèm payload EMVCo VietQR từ config server.
+    // null khi: VietQR tắt/chưa đủ config, amount = 0 (miễn phí), build lỗi.
+    let qrPayload: string | null = null;
+    try {
+      const cfg = loadParkingSettings(d);
+      if (cfg.vietqr_enabled && cfg.bank_bin && cfg.bank_account && calc.totalFee > 0) {
+        qrPayload = buildVietqrPayload({
+          bankBin: cfg.bank_bin,
+          bankAccount: cfg.bank_account,
+          amount: calc.totalFee,
+          content: normalizeVietqrContent(s.ticket_code),
+        });
+      }
+    } catch {
+      qrPayload = null;
+    }
     return {
       ticket_code: s.ticket_code,
       check_in_at: s.check_in_at,
@@ -800,6 +820,7 @@ export function registerIpcHandlers(db: AppDb): void {
       total_fee: calc.totalFee,
       uses_monthly_pass: pass !== null,
       pass_code: pass?.pass_code ?? null,
+      qr_payload: qrPayload,
     };
   };
   register(db, 'sessions:preview-fee', 'staff', (d, input) => {
@@ -850,11 +871,45 @@ export function registerIpcHandlers(db: AppDb): void {
       }
       throw e;
     }
+    // BE-038 (P2.3): tiền khách đưa — cash only, optional (rỗng = đúng số
+    // tiền). Validate kiểu trước khi chạm DB; thiếu so với tổng → chặn trong
+    // transaction (sau khi có total_fee). Non-cash gửi kèm cũng bị bỏ qua.
+    const givenRaw = input.amount_given;
+    let given: number | null = null;
+    if (givenRaw !== undefined && givenRaw !== null) {
+      if (!Number.isInteger(givenRaw) || (givenRaw as number) < 0) {
+        throw new ValidationError({ amount_given: ['Tiền khách đưa phải là số nguyên VND >= 0.'] });
+      }
+      given = givenRaw as number;
+    }
     const pay = d.transaction(() => {
       const s = d.prepare(`SELECT * FROM parking_sessions WHERE ticket_code = ?`).get(ticketCode) as ParkingSession | undefined;
       if (!s) throw new AppError('Không tìm thấy vé');
-      if (s.status !== 'parked') throw new AppError('Vé đã được check-out');
+      // BE-038 (BE-5): idempotent — vé đã check-out (VD retry sau mất mạng
+      // P1.6) → trả receipt cũ, KHÔNG thu 2 lần. Chưa có payment (edge backfill)
+      // mới báo lỗi như cũ.
+      if (s.status !== 'parked') {
+        const oldPay = d
+          .prepare(`SELECT * FROM payments WHERE session_id = ? ORDER BY id DESC LIMIT 1`)
+          .get(s.id) as Payment | undefined;
+        if (!oldPay) throw new AppError('Vé đã được check-out');
+        const session = d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(s.id) as ParkingSession;
+        return { session, payment: oldPay, repeated: true as const };
+      }
       const fee = preview(d, s.ticket_code, discount);
+      let tendered: number | null = null;
+      let change: number | null = null;
+      if (input.payment_method === 'cash') {
+        tendered = given ?? fee.total_fee;
+        if (tendered < fee.total_fee) {
+          const lack = (fee.total_fee - tendered).toLocaleString('vi-VN');
+          throw new ValidationError(
+            { amount_given: [`Tiền khách đưa thiếu ${lack}₫.`] },
+            `Tiền khách đưa thiếu ${lack}₫.`,
+          );
+        }
+        change = tendered - fee.total_fee;
+      }
       d.prepare(
         `UPDATE parking_sessions
          SET check_out_at = ?, status = 'completed', total_fee = ?, discount_amount = ?, discount_reason = ?, closed_by = ?
@@ -865,15 +920,22 @@ export function registerIpcHandlers(db: AppDb): void {
       }
       const payRow = d
         .prepare(
-          `INSERT INTO payments (session_id, monthly_pass_id, amount, payment_method, paid_at, received_by, note)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO payments (session_id, monthly_pass_id, amount, payment_method, paid_at, received_by, note, tendered_amount, change_amount)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(s.id, null, fee.total_fee, input.payment_method, fee.check_out_at, me.id, fee.uses_monthly_pass ? `Ve thang ${fee.pass_code}` : '');
+        .run(s.id, null, fee.total_fee, input.payment_method, fee.check_out_at, me.id, fee.uses_monthly_pass ? `Ve thang ${fee.pass_code}` : '', tendered, change);
       const session = d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(s.id) as ParkingSession;
       const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(payRow.lastInsertRowid) as Payment;
-      return { session, payment };
+      return { session, payment, repeated: false as const };
     });
-    return ok(pay());
+    const out = pay();
+    if (out.repeated) {
+      return ok(
+        { session: out.session, payment: out.payment },
+        'Vé đã được check-out trước đó (ALREADY_CHECKED_OUT) — dùng hóa đơn cũ, không thu lại.',
+      );
+    }
+    return ok({ session: out.session, payment: out.payment });
   });
 
   // ---- vé QR ký HMAC (spec ./specs/qr-anpr.md §1.2–§1.3 — BE-018 V1a) ----
@@ -2406,19 +2468,40 @@ export function registerIpcHandlers(db: AppDb): void {
     return u.id;
   }
 
-  /** Khung giờ ca (UTC, khớp paid_at) để đối soát doanh thu trong ca. */
-  function shiftWindow(d: AppDb, workDate: string, shift: Shift): { from: string; to: string } {
-    const st = shift.start_time.slice(0, 5);
-    const en = shift.end_time.slice(0, 5);
-    const from = `${workDate} ${st}:00`;
-    const to = en > st
-      ? `${workDate} ${en}:00`
-      : ((d.prepare(`SELECT date(?, '+1 day') AS d`).get(workDate) as { d: string }).d + ` ${en}:00`);
-    return { from, to };
+  /** BE-038 (payment-upgrade.md §2): doanh thu chia theo phương thức trong kỳ
+   * [from, to) của 1 NV — nguồn bảng đối soát P3.2 + checkout breakdown.
+   * VietQR KHÔNG tách riêng (chỉ là cách hiện QR của `transfer` — P1.1). */
+  function revenueByMethod(
+    d: AppDb,
+    userId: number,
+    from: string,
+    to: string,
+  ): { cash: number; transfer: number; card: number; e_wallet: number } {
+    const rows = d
+      .prepare(
+        `SELECT payment_method AS m, COALESCE(SUM(amount), 0) AS s
+         FROM payments WHERE received_by = ? AND paid_at >= ? AND paid_at < ?
+         GROUP BY payment_method`,
+      )
+      .all(userId, from, to) as Array<{ m: PaymentMethod; s: number }>;
+    const out = { cash: 0, transfer: 0, card: 0, e_wallet: 0 };
+    for (const r of rows) {
+      if (r.m === 'cash' || r.m === 'transfer' || r.m === 'card' || r.m === 'e_wallet') {
+        out[r.m] = r.s;
+      }
+    }
+    return out;
   }
 
-  function revenueInShift(d: AppDb, userId: number, from: string, to: string): number {
-    return (d.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM payments WHERE received_by = ? AND paid_at >= ? AND paid_at < ?`).get(userId, from, to) as { s: number }).s;
+  /** BE-038 (payment-upgrade.md §2 + P3.5): kỳ đối soát THỰC TẾ — từ lúc vào
+   * ca (`check_in_at`) đến lúc chốt (`check_out_at`, hoặc now khi đang trực).
+   * Khớp `paid_at` UTC (cả 2 mốc đều UTC), KHÔNG dùng khung giờ cấu hình ca
+   * (chốt bù ca treo tính thu đến lúc chốt). Thay `shiftWindow` cũ. */
+  function shiftRevenueWindow(
+    row: { check_in_at: string | null; check_out_at: string | null },
+    nowStr: string,
+  ): { from: string; to: string } {
+    return { from: row.check_in_at ?? nowStr, to: row.check_out_at ?? nowStr };
   }
 
   const vnd = (n: number): string => `${n.toLocaleString('vi-VN')}₫`;
@@ -2578,8 +2661,17 @@ export function registerIpcHandlers(db: AppDb): void {
 
   register(db, 'attendance:check-out', 'staff', (d, input: AttendanceCheckOutInput) => {
     const userId = resolveAttendanceUser(d, input.staff_id);
+    // BE-038 (P3.3): closing_cash BẮT BUỘC — không có số đếm thì công thức
+    // lệch vô nghĩa. Ca cũ đã chốt thiếu số (closing NULL trong DB) giữ
+    // nguyên "— (chưa đếm)", không ép ở đây (không có ca nào để ép).
     const closing: number | null = input.closing_cash ?? null;
-    if (closing !== null && (!Number.isInteger(closing) || closing < 0)) {
+    if (closing === null || closing === undefined) {
+      throw new ValidationError(
+        { closing_cash: ['Vui lòng đếm và nhập tiền cuối két để đối soát.'] },
+        'Vui lòng đếm và nhập tiền cuối két để đối soát.',
+      );
+    }
+    if (!Number.isInteger(closing) || closing < 0 || closing > 9007199254740991) {
       throw new AppError('Tiền cuối ca phải là số nguyên VND >= 0');
     }
     // undefined → giữ note cũ; null/rỗng → NULL (xóa); có chữ → trim (max 500).
@@ -2591,38 +2683,110 @@ export function registerIpcHandlers(db: AppDb): void {
       if (t.length > 500) throw new ValidationError({ handover_note: ['Ghi chú bàn giao tối đa 500 ký tự.'] });
       note = t || null;
     }
+    const varianceNoteRaw = (input.variance_note ?? '').trim();
     const tx = d.transaction(() => {
       // Chốt ca đang mở gần nhất (ca hôm nay, hoặc "chốt bù" ca hôm qua còn treo).
       const row = d
         .prepare(`SELECT ${ATTENDANCE_ROW_SELECT} WHERE a.user_id = ? AND a.check_out_at IS NULL ORDER BY a.work_date DESC, a.id DESC LIMIT 1`)
         .get(userId) as AttendanceRow | undefined;
-      if (!row || !row.check_in_at) throw new AppError('Bạn chưa vào ca — bấm "Vào ca" trước');
+      // BE-038 (P3.4 lock): không còn ca mở — phân biệt chốt 2 lần vs chưa vào.
+      if (!row || !row.check_in_at) {
+        const lastClosed = d
+          .prepare(`SELECT id, work_date FROM attendance WHERE user_id = ? AND check_out_at IS NOT NULL ORDER BY work_date DESC, id DESC LIMIT 1`)
+          .get(userId) as { id: number; work_date: string } | undefined;
+        if (lastClosed) {
+          throw new AppError(
+            `Ca đã được chốt trước đó (ALREADY_CLOSED) — không thể chốt lại.`,
+          );
+        }
+        throw new AppError('Bạn chưa vào ca — bấm "Vào ca" trước');
+      }
       const nowStr = sqliteNow(d);
       if (nowStr <= row.check_in_at) throw new AppError('Chưa thể chốt ca — vui lòng thử lại sau ít giây');
-      const shift = d.prepare(`SELECT * FROM shifts WHERE id = ?`).get(row.shift_id) as Shift;
-      const w = shiftWindow(d, row.work_date, shift);
-      const revenue = revenueInShift(d, userId, w.from, w.to);
-      const finalClosing = closing ?? row.closing_cash;
-      d.prepare(
-        `UPDATE attendance SET check_out_at = ?, closing_cash = ?, handover_note = ? WHERE id = ?`,
-      ).run(nowStr, finalClosing, note === undefined ? row.handover_note : note, row.id);
+      // Đối soát trên kỳ THỰC TẾ [check_in_at, now) — spec §2 (thay khung ca cấu hình).
+      const w = shiftRevenueWindow(row, nowStr);
+      const byMethod = revenueByMethod(d, userId, w.from, w.to);
+      const revenue = byMethod.cash + byMethod.transfer + byMethod.card + byMethod.e_wallet;
+      const variance = closing - row.opening_cash - revenue;
+      // BE-038 (P3.3): lệch ≠ 0 bắt buộc ghi chú giải trình ≥10 ký tự.
+      let varianceNote: string | null = null;
+      if (variance !== 0) {
+        if (varianceNoteRaw.length < 10) {
+          throw new ValidationError(
+            { variance_note: ['Lệch đối soát bắt buộc ghi rõ lý do (tối thiểu 10 ký tự) — VD: thối thừa khách 20k.'] },
+            'Lệch đối soát bắt buộc ghi rõ lý do (tối thiểu 10 ký tự).',
+          );
+        }
+        varianceNote = varianceNoteRaw;
+      }
+      // Lock ca: UPDATE có điều kiện check_out_at IS NULL — double-submit/retry
+      // chỉ 1 bên thắng; bên thua rớt xuống ALREADY_CLOSED (SHIFT_LOCKED).
+      const upd = d
+        .prepare(
+          `UPDATE attendance SET check_out_at = ?, closing_cash = ?, handover_note = ?, variance_note = ? WHERE id = ? AND check_out_at IS NULL`,
+        )
+        .run(nowStr, closing, note === undefined ? row.handover_note : note, varianceNote, row.id);
+      if (upd.changes === 0) {
+        throw new AppError('Ca đã được chốt trước đó (ALREADY_CLOSED) — không thể chốt lại.');
+      }
       const out = d.prepare(`SELECT * FROM attendance WHERE id = ?`).get(row.id) as Attendance;
-      const variance = finalClosing === null ? null : finalClosing - row.opening_cash - revenue;
-      return { out, revenue, variance, shiftName: shift.name, workDate: row.work_date, opening: row.opening_cash };
+      return { out, byMethod, revenue, variance, shiftName: row.shift_name, workDate: row.work_date, opening: row.opening_cash };
     });
-    const { out, revenue, variance, shiftName, workDate, opening } = tx();
+    const { out, byMethod, revenue, variance, shiftName, workDate, opening } = tx();
     // BE-021 (E4): chốt ca (kể cả chốt bù) → hủy lịch nhắc ca đó.
     try {
       cancelShiftReminder(out.id);
     } catch {
       // ignore
     }
-    const warn = variance !== null && variance !== 0
-      ? ` — đối soát lệch ${variance > 0 ? '+' : '−'}${vnd(Math.abs(variance))} (thực ${closing !== null ? vnd(closing) : '—'} − đầu ca ${vnd(opening)} − thu trong ca ${vnd(revenue)}), admin đối soát sau.`
-      : variance === 0
-        ? ' (đối soát khớp).'
-        : '.';
-    return ok({ attendance: out, revenue_in_shift: revenue, variance } satisfies AttendanceCheckOutOutput, `Đã chốt ca ${shiftName} ngày ${workDate}${warn}`);
+    const warn = variance !== 0
+      ? ` — đối soát lệch ${variance > 0 ? '+' : '−'}${vnd(Math.abs(variance))} (cuối két ${vnd(closing)} − đầu ca ${vnd(opening)} − thu trong ca ${vnd(revenue)}: mặt ${vnd(byMethod.cash)} · CK ${vnd(byMethod.transfer)} · thẻ/ví ${vnd(byMethod.card + byMethod.e_wallet)}), đã ghi nhận lý do.`
+      : ' (đối soát khớp).';
+    return ok(
+      { attendance: out, revenue_in_shift: revenue, revenue_by_method: byMethod, variance } satisfies AttendanceCheckOutOutput,
+      `Đã chốt ca ${shiftName} ngày ${workDate}${warn}`,
+    );
+  });
+
+  // BE-038 (BE-2): `attendance:shift-revenue` — nguồn số liệu bảng đối soát
+  // P3.2 FE (KHÔNG để FE tự aggregate từ activity:list — sai kỳ ca đêm +
+  // thiếu phân quyền). Thu trong ca chia theo method + tổng, kỳ thực tế
+  // [check_in_at, check_out(now)], ép me (admin xem hộ qua staff_id).
+  register(db, 'attendance:shift-revenue', 'staff', (d, input: ShiftRevenueInput) => {
+    const userId = resolveAttendanceUser(d, input.staff_id);
+    let row: Attendance | undefined;
+    if (input.attendance_id !== undefined) {
+      const r = d.prepare(`SELECT * FROM attendance WHERE id = ?`).get(input.attendance_id) as Attendance | undefined;
+      if (!r) throw new AppError('Không tìm thấy ca làm việc');
+      // Mine-only: staff chỉ xem ca của mình; admin xem hộ qua staff_id.
+      const me = requireRole('staff');
+      if (me.role_name !== 'admin' && r.user_id !== me.id) {
+        throw new AppError('Bạn chỉ được xem đối soát ca của chính mình');
+      }
+      row = r;
+    } else {
+      row = d
+        .prepare(`SELECT * FROM attendance WHERE user_id = ? AND check_out_at IS NULL ORDER BY work_date DESC, id DESC LIMIT 1`)
+        .get(userId) as Attendance | undefined;
+      if (!row) {
+        row = d
+          .prepare(`SELECT * FROM attendance WHERE user_id = ? ORDER BY work_date DESC, id DESC LIMIT 1`)
+          .get(userId) as Attendance | undefined;
+      }
+      if (!row) throw new AppError('Bạn chưa vào ca — bấm "Vào ca" trước');
+    }
+    if (!row.check_in_at) throw new AppError('Ca chưa vào — chưa có số liệu đối soát');
+    const nowStr = sqliteNow(d);
+    const w = shiftRevenueWindow(row, nowStr);
+    const byMethod = revenueByMethod(d, row.user_id, w.from, w.to);
+    const total = byMethod.cash + byMethod.transfer + byMethod.card + byMethod.e_wallet;
+    return ok({
+      attendance_id: row.id,
+      ...byMethod,
+      total,
+      from: w.from,
+      to: w.to,
+    } satisfies ShiftRevenueOutput);
   });
 
   register(db, 'attendance:today', 'staff', (d) => {

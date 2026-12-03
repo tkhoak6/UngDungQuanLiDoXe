@@ -135,6 +135,13 @@ export const DEFAULT_SETTINGS: ParkingSettings = {
   fee_day_threshold_hours: 12,
   pb_url: DEFAULT_PB_URL,
   pb_parking_lot: null, // BE-017: null = chưa cấu hình = local-only
+  // FE-041 (nối BE-038): config VietQR — null/false = chưa cấu hình = quầy
+  // thu kiểu cũ (transfer không QR).
+  bank_name: null,
+  bank_bin: null,
+  bank_account: null,
+  bank_owner: null,
+  vietqr_enabled: false,
   updated_at: new Date().toISOString(),
 };
 

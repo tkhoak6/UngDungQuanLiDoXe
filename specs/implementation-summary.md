@@ -993,3 +993,182 @@ main/DB/mobile, không restart app. Rebuild renderer.
 - Chưa chạy: nhìn tay 2 legend 6 mục viết hoa đúng chuẩn + chip khu có
   nhãn Ô Tô/Xe Máy/Hỗn Hợp + fallback tên khi DB chưa migrate —
   chờ designer QA tay (Phase 3).
+
+---
+
+## FE-041 — VietQR + hóa đơn K80 + chốt ca (nối BE-038 payment-upgrade.md)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `./specs/payment-upgrade.md`
+(flow + copy Việt nguyên văn) + `./specs/backend-summary.md` §BE-038
+(contract FE: `qr_payload`, `amount_given/change`, `shift-revenue`, chốt ca)
++ `src/shared/types.ts` TRỰC TIẾP. Không đụng main/DB/mobile, không restart
+app. Rebuild renderer.
+
+### Types mirror BE-038 (`renderer/types.ts`)
+
+- `FeePreview.qr_payload: string | null`, `CheckOutInput.amount_given?`,
+  `Payment.tendered/change_amount` (nullable), `Attendance.variance_note`,
+  `AttendanceCheckOutInput.variance_note?`,
+  `AttendanceCheckOutOutput.revenue_by_method`,
+  mới `ShiftRevenueInput/Output`, `ParkingSettings` +5 keys VietQR,
+  `AppConfigSetInput` pick +5.
+
+### P1 — Dialog thu phí + QR chuyển khoản (`SessionsPage.tsx` + mới `VietQrDialog.tsx`)
+
+- `transfer` + `vietqr_enabled` + có `qr_payload` → nút **"Hiện QR thu tiền"**
+  (primary, block) → dialog 480px: title `QR chuyển khoản — {Tổng}`,
+  payload mono + **"Sao chép nội dung"** (toast "Đã sao chép"), tóm tắt 3 dòng
+  (người nhận mono · số tiền mono 20 bold Success · nội dung mono),
+  warning tay nguyên văn, footer **"Chưa nhận — quay lại"** /
+  **"Đã nhận tiền — hoàn tất"** (busy "Đang hoàn tất…" + disable cả 2).
+  Copy toast thành công nguyên văn P1.4.
+- `transfer` + chưa config → Danger inline **"Chưa cấu hình tài khoản nhận —
+  liên hệ quản lý."** (staff text, không deep-link) + thu kiểu cũ trực tiếp.
+  Tổng 0 → nút **"Hoàn tất miễn phí"** + hint "Vé được miễn phí — không cần
+  chuyển khoản." Tổng >99.999.999₫ → Warning (không chặn).
+- **QUYẾT ĐỊNH QR lib (ghi rõ): KHÔNG thêm lib mới** — app thật nhận payload
+  từ BE nên FE chỉ render text + copy là PASS V1 (spec P1.6 cho phép, cùng
+  pattern `TicketQrDialog`). Không vẽ ảnh QR giả (quét sai nguy hiểm).
+  Muốn ảnh quét được → thêm `qrcode` + thay đúng khối `.qr-box`.
+- P1.6 mất mạng retry: fail sau khi khách đã chuyển → Danger trong dialog QR
+  **"Đã nhận tiền khách nhưng chưa ghi được vé — KHÔNG thu lại. Bấm lại
+  'Đã nhận tiền — hoàn tất'."** (retry idempotent → `ALREADY_CHECKED_OUT`
+  trả receipt cũ, không nút "Hủy giao dịch").
+
+### P2 — Tiền khách đưa + hóa đơn K80 (`SessionsPage.tsx` + mới `ReceiptK80.tsx` + `index.css`)
+
+- Cash + tổng >0 → field **"Tiền khách đưa (VND)"** (rỗng = đúng số tiền),
+  live **"Tiền thối: X₫"**; thiếu → Danger + disable nút. Gửi `amount_given`
+  (non-cash bỏ qua). Non-cash ẩn 2 dòng đưa/thối.
+- `ReceiptK80` (dùng chung thu phí + In lại): header logo/tên/địa chỉ/SĐT,
+  mã vé, biển số, giờ vào-ra, thời gian đỗ, chi tiết phí (giờ×đơn giá / áp giá
+  ngày / vé tháng 0đ), giảm giá + lý do, TỔNG THU mono 16, phương thức,
+  đưa/thối (chỉ cash; cũ = "—"), QR xác thực = ticket_code (text mono +
+  `role="img"`), thu ngân, paid_at, footer cảm ơn. `role="region"`.
+- **"In lại"** ở Lịch sử (`MyHistoryPage.tsx`): icon-button Printer
+  `aria-label="In lại hóa đơn {Mã}"` (chỉ vé đã check-out) → render hidden
+  `.print-only` → `window.print()` ngay (effect 60ms). Hóa đơn cũ: in
+  1 dòng tổng + đưa/thối "—" (spec cho phép).
+- CSS P2.5: `@page 80mm auto, margin 0 4mm`, `.print-area` 72mm / 11px /
+  1.45, `.total` 16px; `.print-only` ẩn trên màn hình.
+
+### P3 — Đối soát chốt ca (`AttendanceDialogs.tsx` + `AttendancePage.tsx` + `AttendanceTable.tsx`)
+
+- Dialog 640px `dialog-wide`: bảng đối soát (đầu ca · mặt · CK đã gồm VietQR
+  · thẻ/ví gộp + tooltip tách · tổng) từ `attendance:shift-revenue`
+  (tải lúc mở, lỗi → Warning + vẫn chốt được); **"Tiền cuối két — đếm thực
+  tế (VND) *"** bắt buộc; live `aria-live` khớp/lệch; lệch ≠ 0 → field
+  **ghi chú chênh lệch ≥10 ký tự** (đếm live, client + mock mirror);
+  lệch lớn (>500k hoặc >20%) → Danger cấp 2 (không chặn).
+- Toast + banner breakdown nguyên văn ý spec:
+  **"Đã chốt ca — thu {Tổng} (mặt {A} · CK {B}) · đối soát khớp/lệch ±X."**
+- Khóa ca: `openCheckOut` khi đã chốt → toast "Ca này đã chốt" (ALREADY_CLOSED);
+  table cột **"Đối soát"** (`khớp` / `lệch — xem ghi chú` title=note /
+  `— (chưa đếm)`; text, không màu-only). LƯU Ý: `attendance:list` không trả
+  thu từng row nên trạng thái suy từ `variance_note` (lệch ≠ 0 mới có note) —
+  muốn ±X₫/row cần BE bổ sung revenue vào list (ngoài scope).
+
+### Quản lý — card VietQR (`ManagementConfig.tsx`)
+
+- 5 keys: tên NH (2–50) · BIN (6 số + hint tra cứu) · STK (6–19 số, strip
+  space/`-`) · chủ TK (uppercase auto) · switch **"Bật VietQR ở quầy"**.
+  Client warn khi bật mà thiếu; backend chặn `VIETQR_INCOMPLETE` → Danger
+  inline + field errors. Preview mẫu **10.000₫ · TEST** (payload thật do máy
+  chủ sinh lúc thu phí — text summary, không QR giả).
+
+### Mock IPC (`lib/mockApi.ts` + `lib/api.ts`)
+
+- `checkOut` → `CheckOutResult {session, amount, paymentMethod, tendered,
+  change, alreadyCheckedOut}` (adapter bóc `ALREADY_CHECKED_OUT` từ message);
+  mock: `amount_given` cash-only (thiếu → `errors.amount_given`), idempotent
+  (vé cũ → receipt cũ + `alreadyCheckedOut`), ledger `mockPayments` cho
+  shift-revenue/checkOutShift.
+- `shiftRevenue()` adapter + mock (kỳ `[check_in_at, check_out(now)]`, ép me,
+  admin `attendance_id?`); `previewFee` trả `qr_payload` (builder EMVCo +
+  CRC16-CCITT đúng để QA quét thử — mock-only, app thật BE build);
+  null khi tắt/thiếu/0đ.
+- `checkOutShift` mock chặt P3.3/P3.4: closing bắt buộc (`fields.closing_cash`),
+  lệch bắt `variance_note ≥10` (`fields.variance_note`), chốt 2 lần →
+  `ALREADY_CLOSED`, trả `revenue_by_method`.
+- `setAppConfig` mock: 5 keys + cross-rule `VIETQR_INCOMPLETE`.
+- Fix kèm (lỗi tiềm ẩn): `RendererApi` thiếu khai báo `cancelTodayReservation`
+  (FE-035 chỉ thêm impl) → bổ sung; `AttendanceDialogs.tsx` import `fmtSigned`
+  trùng khai báo function cùng tên (SyntaxError khi load module) → xóa bản
+  local, dùng chung `lib/attendance`.
+
+### Files
+
+- `src/renderer/types.ts` (mirror BE-038).
+- `src/renderer/lib/api.ts` (`CheckOutResult`, `shiftRevenue`, interface fix).
+- `src/renderer/lib/mockApi.ts` (qr builder + CRC, amount_given, idempotent,
+  shiftRevenue, chốt chặt, VietQR validate, `as Record<string,string>` cho
+  fields literals).
+- `src/renderer/lib/management.ts` (DEFAULT_SETTINGS +5 keys).
+- `src/renderer/components/VietQrDialog.tsx` (mới).
+- `src/renderer/components/ReceiptK80.tsx` (mới).
+- `src/renderer/pages/SessionsPage.tsx` (QR flow + tendered + receipt K80).
+- `src/renderer/pages/AttendanceDialogs.tsx` (dialog đối soát 640px).
+- `src/renderer/pages/AttendancePage.tsx` (shiftRevenue + validate + toast + lock).
+- `src/renderer/pages/AttendanceTable.tsx` (cột Đối soát).
+- `src/renderer/pages/ManagementConfig.tsx` (card VietQR + preview 10.000₫ TEST).
+- `src/renderer/pages/MyHistoryPage.tsx` (nút "In lại" + vùng in ẩn).
+- `src/renderer/index.css` (print K80 + `.print-only`).
+
+### Verification (FE-041)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Ad-hoc renderer strict tsc: **0 lỗi mới** — còn lại đều pre-existing đã ghi
+  nhận ở FE-032/FE-037 (`myProfile` toResult ×2, `replaceAll` lib flag,
+  mockApi duplicate imports ×4, `end_date` never, auth narrowing ×4).
+- Không `console.log` (grep `src/renderer`: 0 match).
+- `npm run build:renderer` (vite) → **built in 6.75s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron thật (quét QR đúng tiền/nội dung + thu
+  chuyển khoản; in K80 máy nhiệt; chốt khớp + chốt lệch bắt note + ca đã chốt
+  khóa; retry mất mạng; In lại ở Lịch sử) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-042 — Vẽ ảnh QR VietQR quét được (nối FE-041)
+
+Chỉ `src/renderer/components/VietQrDialog.tsx` (+ `package.json` thêm dep).
+Không đổi flow/thanh toán, không đụng `TicketQrDialog`.
+
+### Quyết định lib
+
+- Thêm `qrcode@1.5.4` (+ `@types/qrcode` dev): pure-JS, offline, không CDN —
+  đúng yêu cầu contract (KHÔNG lib nặng). Payload EMVCo do BE build sẵn
+  (`preview-fee.qr_payload`), FE chỉ encode thành ảnh.
+
+### Render (`VietQrDialog.tsx`)
+
+- `useEffect` theo `qrPayload`: `QRCode.toDataURL(payload, { width: 220,
+  margin: 1, errorCorrectionLevel: 'M' })` → `<img>` 220×220 căn giữa,
+  nền trắng padding 8 (quét tốt trên nền tối), `alt="Mã QR chuyển {Tiền}
+  nội dung {Mã vé}"` (spec P1.6).
+- States: đang render → "Đang tạo mã QR…" (`role="status"`, `aria-busy`);
+  `qrPayload` null / lib lỗi → fallback text mono `.qr-box` + `aria-live`
+  (PASS V1 FE-041 giữ nguyên); nút **"Sao chép nội dung"** giữ nguyên
+  (disabled khi không có payload).
+
+### Files
+
+- `src/renderer/components/VietQrDialog.tsx` (render ảnh + fallback).
+- `package.json` (+ `package-lock.json`): `qrcode`, `@types/qrcode` (dev).
+
+### Verification (FE-042)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- `npx vitest run src/main/vietqr.spec.ts` → **5/5 pass** (CRC16 vector chuẩn
+  `123456789 → 29B1`, build→parse round-trip amount/content, validation).
+- Test tạm (đã xóa): payload thật từ `buildVietqrPayload` (BIN 970436,
+  125.000₫, `T-2026-000123`) → `parseVietqrPayload` CRC hợp lệ + amount/
+  content đúng → `QRCode.toDataURL` ra `data:image/png;base64,…` (>1KB).
+  File tạm `fe042-qr-tmp.spec.ts` đã xóa — tree chỉ còn file scope.
+- Không `console.log` (grep file đổi: 0 match).
+- `npm run build:renderer` (vite) → **built in 7.06s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: **quét thử bằng 1 app ngân hàng/camera thật** — không có máy thật
+  trong môi trường này. Bù bằng verify payload decode đúng qua test CRC có sẵn
+  của BE (round-trip amount 125000 + content `T-2026-000123`, CRC hợp lệ).
+  → **partially_verified** — cần QA tay quét QR trên màn quầy trước khi đóng P1.

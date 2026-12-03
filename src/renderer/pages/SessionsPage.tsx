@@ -8,6 +8,8 @@ import { previewFee } from '../lib/fee';
 import { useAuth } from '../store/auth';
 import type { FeePreview, ParkingSession, ParkingZone, PaymentMethod, VehicleType, ZoneAvailability } from '../types';
 import type { ReservationTodayRow } from '../../shared/types';
+import { VietQrDialog } from '../components/VietQrDialog';
+import { ReceiptK80, type ReceiptK80Data } from '../components/ReceiptK80';
 
 type Tab = 'in' | 'out';
 type Status = 'loading' | 'error' | 'ready';
@@ -97,8 +99,12 @@ export function SessionsPage(): JSX.Element {
   const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
   const [outBusy, setOutBusy] = useState(false);
   const [outError, setOutError] = useState<string | null>(null);
-  // FE-034 L1: receipt giữ biển số + thu ngân để in phiếu thật (window.print).
-  const [receipt, setReceipt] = useState<{ session: ParkingSession; amount: number; plate: string } | null>(null);
+  // FE-041 P1/P2 (nối BE-038): dialog QR VietQR + tiền khách đưa (cash) + receipt K80.
+  const [tendered, setTendered] = useState('');
+  const [qrOpen, setQrOpen] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<ReceiptK80Data | null>(null);
 
   // A2: server fee receipt (sessions:preview-fee) — source of truth.
   // Local previewFee stays as instant fallback while this loads / on error.
@@ -139,6 +145,9 @@ export function SessionsPage(): JSX.Element {
   // ≤grace), không tính 1 giờ như bản cũ.
   const [feeRules, setFeeRules] = useState<{ grace: number; threshold: number } | null>(null);
   const [lotName, setLotName] = useState('Bãi giữ xe');
+  // FE-041 P1/P2: header hóa đơn + config VietQR (từ cùng 1 app-config:get).
+  const [lotInfo, setLotInfo] = useState<{ address: string | null; phone: string | null; logo: string | null }>({ address: null, phone: null, logo: null });
+  const [vietqr, setVietqr] = useState<{ enabled: boolean; bankName: string | null; bankAccount: string | null }>({ enabled: false, bankName: null, bankAccount: null });
   const feeRuleText = feeRules === null
     ? 'Theo quy tắc giá của bãi.'
     : `≤${feeRules.grace} phút miễn phí · từ ${feeRules.threshold} giờ trở lên: áp giá ngày.`;
@@ -170,6 +179,13 @@ export function SessionsPage(): JSX.Element {
     if (cRes.ok && cRes.data) {
       setFeeRules({ grace: cRes.data.fee_grace_minutes, threshold: cRes.data.fee_day_threshold_hours });
       if (cRes.data.lot_name.trim()) setLotName(cRes.data.lot_name.trim());
+      // FE-041: header hóa đơn + VietQR (cache cũ thiếu keys → defaults).
+      setLotInfo({ address: cRes.data.address ?? null, phone: cRes.data.phone ?? null, logo: cRes.data.logo_data_url ?? null });
+      setVietqr({
+        enabled: cRes.data.vietqr_enabled === true,
+        bankName: cRes.data.bank_name ?? null,
+        bankAccount: cRes.data.bank_account ?? null,
+      });
     }
     if (!zRes.ok) {
       setError(zRes.error ?? 'Lỗi tải dữ liệu');
@@ -274,6 +290,33 @@ export function SessionsPage(): JSX.Element {
     if ((res.data ?? []).length === 0) setOutError('Không tìm thấy xe đang đỗ');
   }
 
+  // FE-041 P1 (nối BE-038): tổng chốt = serverFee (source of truth), fallback local.
+  const checkoutTotal = serverFee?.total_fee ?? fee?.total ?? 0;
+  const isFreeTicket = checkoutTotal <= 0;
+  const canShowQr = payMethod === 'transfer' && vietqr.enabled && (serverFee?.qr_payload ?? null) !== null && !isFreeTicket;
+  // Cash: tiền khách đưa rỗng = đúng số tiền; thiếu → chặn ở nút + handler.
+  const tenderedN = tendered.trim() === '' ? null : Number(tendered.trim());
+  const tenderedShort = payMethod === 'cash' && !isFreeTicket && tenderedN !== null && (!Number.isInteger(tenderedN) || tenderedN < checkoutTotal);
+
+  // P1.2: transfer + đủ config → mở dialog QR (KHÔNG gọi checkOut ngay).
+  function openQr(): void {
+    if (Number(discount) > 0 && discountReason.trim() === '') {
+      setOutError('Vui lòng nhập lý do giảm giá khi có giảm giá.');
+      return;
+    }
+    if (!vietqr.enabled) {
+      // P1.6: staff không deep-link sang Quản lý — chỉ text.
+      setOutError('Chưa cấu hình tài khoản nhận — liên hệ quản lý.');
+      return;
+    }
+    if (!serverFee?.qr_payload) {
+      setOutError('Không tạo được mã QR — kiểm tra cấu hình VietQR hoặc thu kiểu chuyển khoản thường.');
+      return;
+    }
+    setQrError(null);
+    setQrOpen(true);
+  }
+
   async function handleCheckOut(): Promise<void> {
     if (!selected) return;
     // FE-030 C4: giảm >0 phải có lý do để đối soát ca.
@@ -281,22 +324,88 @@ export function SessionsPage(): JSX.Element {
       setOutError('Vui lòng nhập lý do giảm giá khi có giảm giá.');
       return;
     }
-    setOutBusy(true);
-    setOutError(null);
+    // P2.3: cash — validate tiền khách đưa trước khi gọi IPC.
+    let given: number | undefined;
+    if (payMethod === 'cash' && !isFreeTicket && tendered.trim() !== '') {
+      if (!/^\d+$/.test(tendered.trim())) {
+        setOutError('Tiền khách đưa phải là số nguyên ≥ 0.');
+        return;
+      }
+      given = Number(tendered.trim());
+      if (given < checkoutTotal) {
+        setOutError(`Tiền khách đưa thiếu ${formatVND(checkoutTotal - given)}.`);
+        return;
+      }
+    }
+    const fromQr = qrOpen;
+    if (fromQr) setQrBusy(true);
+    else {
+      setOutBusy(true);
+      setOutError(null);
+    }
+    const payload = {
+      ticket_code: selected.ticket_code,
+      discount_amount: Number(discount) || 0,
+      discount_reason: discountReason.trim() || undefined,
+      payment_method: payMethod,
+      ...(given !== undefined ? { amount_given: given } : {}),
+    };
     const res = await callApi(
-      (a) => a.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, discount_reason: discountReason.trim() || undefined, payment_method: payMethod }),
-      () => mockApi.checkOut({ ticket_code: selected.ticket_code, discount_amount: Number(discount) || 0, discount_reason: discountReason.trim() || undefined, payment_method: payMethod }),
+      (a) => a.checkOut(payload),
+      () => mockApi.checkOut(payload),
     );
     setOutBusy(false);
+    setQrBusy(false);
     if (!res.ok || !res.data) {
-      setOutError(res.error ?? 'Check-out thất bại');
+      const msg = res.error ?? 'Check-out thất bại';
+      if (fromQr) {
+        // P1.6: fail sau khi khách đã chuyển → KHÔNG thu lại, bấm lại nút hoàn tất (retry idempotent).
+        setQrError(`Đã nhận tiền khách nhưng chưa ghi được vé — KHÔNG thu lại. Bấm lại “Đã nhận tiền — hoàn tất”. (${msg})`);
+      } else {
+        setOutError(msg);
+      }
       return;
     }
-    setReceipt({ session: res.data.session, amount: res.data.amount, plate: plateOf(selected.vehicle_id) });
-    pushToast('success', `Đã thu ${formatVND(res.data?.amount ?? 0)} — vé ${selected.ticket_code}`);
+    const r = res.data;
+    const minutes = serverFee?.minutes ?? fee?.minutes ?? 0;
+    const feeLines = serverFee
+      ? serverFee.uses_monthly_pass
+        ? []
+        : serverFee.applied_daily_rate
+          ? [{ label: `Qua đêm / ≥12 giờ — áp giá ngày${serverFee.day_count > 1 ? ` × ${serverFee.day_count} ngày` : ''}`, amount: serverFee.gross_fee }]
+          : [{ label: `${serverFee.billed_hours} giờ × ${formatVND(serverFee.hourly_rate)}`, amount: serverFee.gross_fee }]
+      : (fee?.lines.map((l) => ({ label: l.label, amount: l.amount })) ?? []);
+    setReceipt({
+      lotName,
+      address: lotInfo.address,
+      phone: lotInfo.phone,
+      logoUrl: lotInfo.logo,
+      ticketCode: r.session.ticket_code,
+      plate: plateOf(selected.vehicle_id),
+      checkInAt: serverFee?.check_in_at ?? selected.check_in_at,
+      checkOutAt: r.session.check_out_at,
+      durationLabel: minutes >= 60 ? `${Math.floor(minutes / 60)} giờ ${minutes % 60} phút` : `${minutes} phút`,
+      feeLines,
+      discountAmount: r.session.discount_amount,
+      discountReason: r.session.discount_reason ?? null,
+      total: r.amount,
+      paymentMethod: r.paymentMethod,
+      tendered: r.tendered,
+      change: r.change,
+      cashier: fullName || '—',
+      paidAt: r.session.check_out_at,
+      usesMonthlyPass: serverFee?.uses_monthly_pass ?? selected.monthly_pass_id !== null,
+    });
+    setQrOpen(false);
+    setQrError(null);
+    // P1.4 copy chốt — transfer giữ nguyên văn.
+    pushToast('success', payMethod === 'transfer'
+      ? `Đã thu ${formatVND(r.amount)} chuyển khoản — vé ${selected.ticket_code}`
+      : `Đã thu ${formatVND(r.amount)} — vé ${selected.ticket_code}`);
     setSelected(null);
     setFound([]);
     setLookup('');
+    setTendered('');
     void load();
   }
 
@@ -490,8 +599,51 @@ export function SessionsPage(): JSX.Element {
                     <option value="e_wallet">Ví điện tử</option>
                   </select>
                 </div>
-                <Button block onClick={() => void handleCheckOut()} disabled={outBusy} aria-busy={outBusy}>
-                  {outBusy ? 'Đang thu phí…' : 'Thu phí & Check-out'}
+                {/* FE-041 P2.3: tiền khách đưa — chỉ cash + tổng > 0. */}
+                {payMethod === 'cash' && !isFreeTicket && (
+                  <div className="field">
+                    <label htmlFor="co-tendered">Tiền khách đưa (VND)</label>
+                    <input
+                      id="co-tendered" className="input mono" inputMode="numeric" autoComplete="off"
+                      placeholder="Để trống = đúng số tiền" value={tendered}
+                      onChange={(e) => setTendered(e.target.value)} aria-invalid={tenderedShort}
+                    />
+                    {tenderedShort ? (
+                      <span className="field-error">Tiền khách đưa thiếu {formatVND(checkoutTotal - (tenderedN ?? 0))}.</span>
+                    ) : (
+                      <span className="field-hint" aria-live="polite">
+                        {tenderedN === null
+                          ? 'Để trống = đúng số tiền.'
+                          : `Tiền thối: ${formatVND(tenderedN - checkoutTotal)}`}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {/* FE-041 P1.4/P1.5/P1.6 copy + cảnh báo số tiền lớn. */}
+                {payMethod === 'transfer' && !vietqr.enabled && (
+                  <p className="field-hint" style={{ margin: '0 0 12px' }}>Chưa cấu hình tài khoản nhận — liên hệ quản lý.</p>
+                )}
+                {payMethod === 'transfer' && isFreeTicket && (
+                  <p className="field-hint" style={{ margin: '0 0 12px' }}>Vé được miễn phí — không cần chuyển khoản.</p>
+                )}
+                {checkoutTotal > 99999999 && (
+                  <div style={{ marginBottom: 12 }}>
+                    <Alert tone="warning">Số tiền lớn — kiểm tra lại trước khi hiện QR.</Alert>
+                  </div>
+                )}
+                <Button
+                  block
+                  onClick={() => void (canShowQr ? openQr() : handleCheckOut())}
+                  disabled={outBusy || tenderedShort}
+                  aria-busy={outBusy}
+                >
+                  {outBusy
+                    ? 'Đang thu phí…'
+                    : isFreeTicket && payMethod === 'transfer'
+                      ? 'Hoàn tất miễn phí'
+                      : canShowQr
+                        ? 'Hiện QR thu tiền'
+                        : 'Thu phí & Check-out'}
                 </Button>
               </>
             )}
@@ -561,22 +713,24 @@ export function SessionsPage(): JSX.Element {
         </div>
       )}
 
+      {/* FE-041 P1.3: dialog QR — "Đã nhận tiền" mới checkOut; "Quay lại" giữ state. */}
+      {qrOpen && selected && serverFee && (
+        <VietQrDialog
+          total={serverFee.total_fee}
+          ticketCode={selected.ticket_code}
+          qrPayload={serverFee.qr_payload}
+          bankName={vietqr.bankName}
+          bankAccount={vietqr.bankAccount}
+          busy={qrBusy}
+          error={qrError}
+          onBack={() => { if (!qrBusy) { setQrOpen(false); setQrError(null); } }}
+          onDone={() => void handleCheckOut()}
+        />
+      )}
+
       {receipt && (
         <Dialog title="Thu phí thành công" onClose={() => setReceipt(null)} label="Hóa đơn">
-          {/* FE-034 L1: vùng in thật — CSS `@media print` chỉ hiện .print-area. */}
-          <div className="receipt print-area" aria-label="Phiếu thu giữ xe">
-            <h3 style={{ margin: '0 0 8px', fontSize: 16, textAlign: 'center' }}>{lotName}</h3>
-            <p style={{ margin: '0 0 8px', fontSize: 12, textAlign: 'center' }}>PHIẾU THU GIỮ XE</p>
-            <div className="row"><span>Vé</span><span className="mono">{receipt.session.ticket_code}</span></div>
-            <div className="row"><span>Biển số</span><span className="mono">{receipt.plate}</span></div>
-            <div className="row"><span>Giờ ra</span><span className="mono">{receipt.session.check_out_at ? formatDateTime(receipt.session.check_out_at) : '—'}</span></div>
-            <div className="row"><span>Thực thu</span><span className="total">{formatVND(receipt.amount)}</span></div>
-            <div className="row"><span>Thu ngân</span><span>{fullName || '—'}</span></div>
-            {/* FE-035 NEW-QA3: hóa đơn free-nhờ-vé giải thích entry-rule M1 (vào lúc vé còn hạn → miễn cả lượt). */}
-            {receipt.session.monthly_pass_id !== null && (
-              <p style={{ margin: '8px 0 0', fontSize: 12 }}>Vào lúc vé còn hạn → miễn phí cả lượt ra.</p>
-            )}
-          </div>
+          <ReceiptK80 data={receipt} />
           <div className="dialog-foot no-print">
             <button className="btn btn-neutral" onClick={() => setReceipt(null)}>Đóng</button>
             <Button onClick={() => window.print()}>In vé</Button>

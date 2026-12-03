@@ -49,6 +49,8 @@ import type {
   RestoreFromFileOutput,
   Shift,
   ShiftCode,
+  ShiftRevenueInput,
+  ShiftRevenueOutput,
   ShiftUpdateInput,
   StaffPermissions,
   StaffPermissionsInput,
@@ -79,6 +81,18 @@ export interface CreatePassInput {
   zone_id: number | null;
   months: 1 | 3 | 6 | 12;
   start_date: string;
+}
+
+// FE-041 (nối BE-038): kết quả thu phí đủ để in hóa đơn K80 + retry idempotent.
+// `alreadyCheckedOut` = true khi backend trả receipt cũ kèm message
+// `ALREADY_CHECKED_OUT` (mất mạng retry sau khi đã thu — KHÔNG thu lại).
+export interface CheckOutResult {
+  session: ParkingSession;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  tendered: number | null; // cash only; null = đúng số tiền / non-cash
+  change: number | null; // cash only
+  alreadyCheckedOut: boolean;
 }
 
 export interface AuthUser {
@@ -117,7 +131,9 @@ export interface RendererApi {
   spotMap(zoneId: number): Promise<ApiResult<import('../types').SpotMapCell[]>>;
   checkIn(input: CheckInInput): Promise<ApiResult<ParkingSession>>;
   findParked(ticketOrPlate: string): Promise<ApiResult<ParkingSession[]>>;
-  checkOut(input: CheckOutInput): Promise<ApiResult<{ session: ParkingSession; amount: number }>>;
+  checkOut(input: CheckOutInput): Promise<ApiResult<CheckOutResult>>;
+  // FE-041 (nối BE-038): đối soát thu trong ca — nguồn bảng chốt ca P3.2.
+  shiftRevenue(input?: ShiftRevenueInput): Promise<ApiResult<ShiftRevenueOutput>>;
   listPasses(): Promise<ApiResult<MonthlyPass[]>>;
   createPass(input: CreatePassInput): Promise<ApiResult<MonthlyPass>>;
   renewPass(passCode: string, months: 1 | 3 | 6 | 12): Promise<ApiResult<MonthlyPass>>;
@@ -178,6 +194,9 @@ export interface RendererApi {
   reserve(input: CustomerReserveInput): Promise<ApiResult<Reservation>>;
   myReservations(input?: CustomerReservationsInput): Promise<ApiResult<CustomerReservationsOutput>>;
   cancelReservation(code: string): Promise<ApiResult<Reservation>>;
+  // FE-035 (nối BE-028): staff hủy giữ chỗ hôm nay qua kênh staff (guard staff
+  // + flag `reservation`). KHÁC `cancelReservation` (customer mine-only).
+  cancelTodayReservation(code: string): Promise<ApiResult<Reservation>>;
   // FE-038 NEW-QA-D1 (nối BE-030): QR vé nhận đúng field backend —
   // `{ticket_code}` cho vé lượt (Lịch sử), `{pass_code}` cho vé tháng
   // (Vé của tôi). Trước đây Vé của tôi nhét pass_code vào ticket_code nên
@@ -508,7 +527,19 @@ const backendApi: RendererApi = {
   async checkOut(input) {
     const res = await (getBridge() as InvokeBridge).invoke('sessions:check-out', input);
     if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Check-out thất bại' };
-    return { ok: true, data: { session: res.data.session, amount: res.data.payment.amount } };
+    // BE-038 BE-5: retry cùng ticket → receipt cũ + message ALREADY_CHECKED_OUT.
+    const alreadyCheckedOut = typeof res.message === 'string' && res.message.includes('ALREADY_CHECKED_OUT');
+    return {
+      ok: true,
+      data: {
+        session: res.data.session,
+        amount: res.data.payment.amount,
+        paymentMethod: res.data.payment.payment_method,
+        tendered: res.data.payment.tendered_amount ?? null,
+        change: res.data.payment.change_amount ?? null,
+        alreadyCheckedOut,
+      },
+    };
   },
 
   async listPasses() {
@@ -759,6 +790,16 @@ const backendApi: RendererApi = {
   async checkOutShift(input) {
     const res = await (getBridge() as InvokeBridge).invoke('attendance:check-out', input);
     return toResult(res);
+  },
+
+  // FE-041 (nối BE-038): breakdown thu theo kỳ thực tế cho dialog chốt ca.
+  async shiftRevenue(input) {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('attendance:shift-revenue', input ?? {});
+      return toResult(res);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không tải được số thu trong ca' };
+    }
   },
 
   async listAttendance(input) {

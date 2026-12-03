@@ -169,6 +169,9 @@ export interface CheckOutInput {
   // v009 BE-025 (nối FE-030 C4): giảm >0 bắt buộc non-empty ≤200 (validate ở app).
   discount_reason?: string;
   payment_method: PaymentMethod;
+  // BE-038 (P2.3): tiền khách đưa (VND, cash only, optional — rỗng = đúng số
+  // tiền). Non-cash gửi kèm cũng bị bỏ qua. Thiếu so với tổng → lỗi.
+  amount_given?: number | null;
 }
 
 export interface Payment {
@@ -180,6 +183,10 @@ export interface Payment {
   paid_at: string;
   received_by: number | null;
   note: string;
+  // BE-038 (P2.3): tiền khách đưa / tiền thối — chỉ cash mới có số (nullable,
+  // hóa đơn cũ = null → in "—"); transfer/card/e_wallet luôn null.
+  tendered_amount: number | null;
+  change_amount: number | null;
   created_at: string;
 }
 
@@ -236,6 +243,11 @@ export interface FeePreview {
   total_fee: number;
   uses_monthly_pass: boolean;
   pass_code: string | null;
+  // BE-038 (P1/P2, option B — BE build): payload EMVCo VietQR build sẵn từ
+  // config server (bank_bin/bank_account + total_fee + ticket_code). null khi:
+  // vietqr tắt/chưa đủ config, amount = 0 (miễn phí), hoặc build lỗi.
+  // FE chỉ render QR, KHÔNG nhúng logic EMVCo.
+  qr_payload: string | null;
 }
 
 // Staff-safe dashboard bundle (reports:dashboard) — no admin guard.
@@ -382,6 +394,9 @@ export interface Attendance {
   opening_cash: number; // VND đầu ca
   closing_cash: number | null; // NULL = chưa chốt
   handover_note: string | null;
+  // BE-038 (P3.3): ghi chú giải trình chênh lệch — bắt buộc (≥10 ký tự) khi
+  // chốt mà variance ≠ 0; NULL khi khớp hoặc ca cũ đã chốt thiếu số.
+  variance_note: string | null;
   status: AttendanceStatus;
   created_at: string;
   updated_at: string;
@@ -410,11 +425,13 @@ export interface AttendanceCheckInInput {
 }
 
 // attendance:check-out — chốt ca đang mở gần nhất (kể cả "chốt bù" ca hôm
-// qua còn treo). closing_cash optional ở type nhưng UI luôn nhập; thiếu →
-// chốt giờ ra, tiền để NULL (admin đối soát sau).
+// qua còn treo). BE-038 (P3.3): closing_cash BẮT BUỘC (thiếu → lỗi);
+// lệch ≠ 0 bắt buộc variance_note ≥10 ký tự. Chốt xong KHÓA ca (ALREADY_CLOSED).
 export interface AttendanceCheckOutInput {
   closing_cash?: number | null;
   handover_note?: string | null; // max 500, trim, rỗng → NULL
+  // BE-038 (P3.3): bắt buộc ≥10 ký tự khi lệch ≠ 0.
+  variance_note?: string | null;
   staff_id?: number; // admin-only — renderer KHÔNG gửi
 }
 
@@ -434,7 +451,28 @@ export interface AttendanceListOutput {
 export interface AttendanceCheckOutOutput {
   attendance: Attendance;
   revenue_in_shift: number;
+  // BE-038 (P3.2): breakdown theo phương thức — nguồn bảng đối soát FE.
+  revenue_by_method: { cash: number; transfer: number; card: number; e_wallet: number };
   variance: number | null; // closing - opening - revenue; NULL khi chưa nhập closing
+}
+
+// BE-038 (P3.2, BE-2): đối soát thu trong ca — nguồn bảng P3.2 FE.
+// Kỳ tính: paid_at BETWEEN check_in_at AND check_out (hoặc now khi đang trực)
+// + received_by = me (chỉ thu của NV chốt, không gom cả quầy).
+export interface ShiftRevenueInput {
+  attendance_id?: number; // undefined = ca đang mở gần nhất của mình
+  staff_id?: number; // admin-only — renderer KHÔNG gửi
+}
+
+export interface ShiftRevenueOutput {
+  attendance_id: number;
+  cash: number; // Σ cash
+  transfer: number; // Σ transfer (đã gồm VietQR — VietQR chỉ là cách hiện QR của transfer)
+  card: number; // Σ card
+  e_wallet: number; // Σ e_wallet
+  total: number; // Σ tất cả
+  from: string; // check_in_at (kỳ bắt đầu)
+  to: string; // check_out_at hoặc now (kỳ kết thúc)
 }
 
 export interface AttendanceTodayOutput {
@@ -553,6 +591,14 @@ export interface ParkingSettings {
   logo_data_url: string | null; // PNG/JPG dataURL ≤ 512KB
   fee_grace_minutes: number; // default 30, int 0–120
   fee_day_threshold_hours: number; // default 12, int 1–24
+  // BE-038 (payment-upgrade.md §1): config VietQR — nằm cùng file JSON cạnh DB
+  // (M2 card "Thông tin bãi", KHÔNG bảng DB mới); FE cache localStorage
+  // 'parking.settings.v1' để quầy mất mạng vẫn hiện QR.
+  bank_name: string | null; // tên ngân hàng (VD 'Vietcombank'), 2–50 ký tự
+  bank_bin: string | null; // mã BIN 6 số (VD VCB '970436')
+  bank_account: string | null; // số TK nhận 6–19 số (đã strip space/dấu '-')
+  bank_owner: string | null; // chủ TK (uppercase, 2–100 ký tự)
+  vietqr_enabled: boolean; // bật VietQR ở quầy — true chỉ lưu được khi 3 field trên valid (VIETQR_INCOMPLETE)
   pb_url: string | null; // BE-016: URL máy chủ PocketBase; null = local-only
   // (không thử online). File cũ thiếu → mặc định DEFAULT_PB_URL (lib/management).
   pb_parking_lot: string | null; // BE-017: id bãi server (parking_lots) — null
@@ -564,7 +610,7 @@ export interface AppConfigSetInput {
   patch: Partial<
     Pick<
       ParkingSettings,
-      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot'
+      'lot_name' | 'address' | 'phone' | 'logo_data_url' | 'fee_grace_minutes' | 'fee_day_threshold_hours' | 'pb_url' | 'pb_parking_lot' | 'bank_name' | 'bank_bin' | 'bank_account' | 'bank_owner' | 'vietqr_enabled'
     >
   >;
 }

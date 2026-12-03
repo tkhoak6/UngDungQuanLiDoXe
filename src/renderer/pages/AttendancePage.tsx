@@ -6,7 +6,7 @@ import { mockApi } from '../lib/mockApi';
 import { attendanceShiftDate, elapsedHM, fmtHM, fmtSigned, isForbiddenError } from '../lib/attendance';
 import { formatDateShort, formatVND, todayLocal } from '../lib/format';
 import { useAuth } from '../store/auth';
-import type { AttendanceRow, AttendanceTodayOutput, Shift, UserDTO } from '../types';
+import type { AttendanceRow, AttendanceTodayOutput, Shift, ShiftRevenueOutput, UserDTO } from '../types';
 import { AttendanceShifts } from './AttendanceShifts';
 import { AttendanceTable, type AttendanceRange } from './AttendanceTable';
 import { CheckInDialog, CheckOutDialog } from './AttendanceDialogs';
@@ -45,6 +45,11 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
   const [inCash, setInCash] = useState('');
   const [outCash, setOutCash] = useState('');
   const [outNote, setOutNote] = useState('');
+  // FE-041 P3.2: breakdown đối soát + ghi chú chênh lệch cho dialog chốt ca.
+  const [revenue, setRevenue] = useState<ShiftRevenueOutput | null>(null);
+  const [revenueLoading, setRevenueLoading] = useState(false);
+  const [revenueError, setRevenueError] = useState('');
+  const [varianceNote, setVarianceNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [dialogError, setDialogError] = useState('');
   // FE-034 M5: admin bù "Vào ca" hôm quên (BE-027 `attendance:check-in`
@@ -57,7 +62,7 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
   const [bfCash, setBfCash] = useState('');
   const [bfSaving, setBfSaving] = useState(false);
   const [bfError, setBfError] = useState('');
-  const [result, setResult] = useState<{ revenue: number; variance: number | null } | null>(null);
+  const [result, setResult] = useState<{ revenue: number; variance: number | null; cash: number; transfer: number } | null>(null);
   // FE-025 (spec §5.1): rationale sau vào ca thành công đầu tiên (tối đa 2 lần).
   const [rationale, setRationale] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -181,8 +186,18 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
   function openCheckOut(): void {
     setOutCash('');
     setOutNote('');
+    setVarianceNote('');
     setDialogError('');
+    setRevenue(null);
+    setRevenueError('');
     setDialog('out');
+    // FE-041 P3.2: tải breakdown thu theo kỳ thực tế cho bảng đối soát.
+    setRevenueLoading(true);
+    void callApi((a) => a.shiftRevenue(), () => mockApi.shiftRevenue()).then((res) => {
+      setRevenueLoading(false);
+      if (res.ok && res.data) setRevenue(res.data);
+      else setRevenueError(res.error ?? 'Không tải được số thu trong ca');
+    });
   }
 
   async function handleCheckIn(): Promise<void> {
@@ -210,23 +225,57 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
 
   async function handleCheckOut(): Promise<void> {
     if (saving) return;
+    if (checkoutBase === null) {
+      setDialogError('Không tìm thấy ca cần chốt.');
+      return;
+    }
     const trim = outCash.trim();
-    if ((trim !== '' && !/^\d+$/.test(trim)) || outNote.trim().length > 500) return;
+    // FE-041 P3.3: closing_cash BẮT BUỘC (trừ ca cũ) — chặn ở client trước IPC.
+    if (trim === '') {
+      setDialogError('Vui lòng nhập tiền cuối két — bắt buộc để đối soát.');
+      return;
+    }
+    if (!/^\d+$/.test(trim) || Number(trim) > 9007199254740991 || outNote.trim().length > 500) return;
+    // FE-041 P3.3: lệch ≠ 0 bắt buộc variance_note ≥10 ký tự (dialog tính live).
+    const closingN = Number(trim);
+    const revTotal = revenue?.total ?? null;
+    const liveVariance = revTotal !== null ? closingN - checkoutBase.opening_cash - revTotal : null;
+    if (liveVariance !== null && liveVariance !== 0 && varianceNote.trim().length < 10) {
+      setDialogError('Ghi rõ lý do lệch (tối thiểu 10 ký tự) — VD: thối thừa khách 20k.');
+      return;
+    }
     setSaving(true);
     setDialogError('');
     const payload = {
-      closing_cash: trim === '' ? null : Number(trim),
+      closing_cash: closingN,
       handover_note: outNote.trim() === '' ? undefined : outNote.trim(),
+      ...(liveVariance !== null && liveVariance !== 0 ? { variance_note: varianceNote.trim() } : {}),
     };
     const res = await callApi((a) => a.checkOutShift(payload), () => mockApi.checkOutShift(payload));
     setSaving(false);
     if (!res.ok || !res.data) {
+      // FE-041 P3.4: ca đã chốt (retry/mở 2 tab) → KHÓA, hiện trạng thái mới.
+      if ((res.error ?? '').includes('ALREADY_CLOSED')) {
+        setDialog(null);
+        pushToast('success', 'Ca này đã chốt — không thể chốt lại.');
+        void loadToday();
+        void loadList();
+        return;
+      }
       setDialogError(res.error ?? 'Ra ca thất bại');
       return;
     }
     setDialog(null);
-    setResult({ revenue: res.data.revenue_in_shift, variance: res.data.variance });
-    pushToast('success', 'Đã chốt ca.');
+    const byMethod = res.data.revenue_by_method;
+    setResult({
+      revenue: res.data.revenue_in_shift,
+      variance: res.data.variance,
+      cash: byMethod?.cash ?? 0,
+      transfer: byMethod?.transfer ?? 0,
+    });
+    // FE-041 P3.2 copy chốt: breakdown theo method + trạng thái đối soát.
+    const v = res.data.variance;
+    pushToast('success', `Đã chốt ca — thu ${formatVND(res.data.revenue_in_shift)} (mặt ${formatVND(byMethod?.cash ?? 0)} · CK ${formatVND(byMethod?.transfer ?? 0)}) · đối soát ${v === null || v === 0 ? 'khớp' : `lệch ${fmtSigned(v)}`}.`);
     void loadToday();
     void loadList();
   }
@@ -347,18 +396,13 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
 
       {result !== null && (
         <div style={{ marginBottom: 12 }}>
-          {result.variance === null ? (
-            <Alert tone="warning">
-              Đã chốt ca — chưa nhập tiền cuối ca, admin đối soát sau.
-            </Alert>
-          ) : result.variance === 0 ? (
+          {result.variance === 0 ? (
             <Alert tone="success">
-              Đã chốt ca — thu trong ca {formatVND(result.revenue)} · đối soát khớp.
+              Đã chốt ca — thu {formatVND(result.revenue)} (mặt {formatVND(result.cash)} · CK {formatVND(result.transfer)}) · đối soát khớp.
             </Alert>
           ) : (
             <Alert tone="warning">
-              Đã chốt ca — thu trong ca {formatVND(result.revenue)} · đối soát lệch {fmtSigned(result.variance)} (thực − đầu ca − thu trong ca).
-              Đã ghi nhận, không chặn — admin đối soát sau.
+              Đã chốt ca — thu {formatVND(result.revenue)} (mặt {formatVND(result.cash)} · CK {formatVND(result.transfer)}) · đối soát lệch {result.variance === null ? '—' : fmtSigned(result.variance)} (cuối két − đầu ca − thu trong ca).
             </Alert>
           )}
         </div>
@@ -475,6 +519,11 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
           openingCash={checkoutBase.opening_cash}
           isBackfill={!currentOpen}
           pendingWorkDate={pending?.work_date ?? ''}
+          revenue={revenue}
+          revenueLoading={revenueLoading}
+          revenueError={revenueError}
+          varianceNote={varianceNote}
+          onVarianceNote={setVarianceNote}
           saving={saving}
           error={dialogError}
           onClose={() => setDialog(null)}

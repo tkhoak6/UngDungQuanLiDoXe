@@ -1294,3 +1294,45 @@ DB packaged app nằm ở `<userData>/parking.db`.
 ## BE-037 — Staff được tự đổi pass mình (nối must-change C1/BE-026)
 - `src/main/ipc-handlers.ts` (`users:update`): dời guard `Chỉ Admin…` xuống sau `hasProfilePatch`, thêm bypass `selfPwOnly = isSelf && hasPassword && !hasUsername && !hasFullName && !hasProfilePatch` (verify `current_password` + rule ≥6/khác pass cũ + tắt `must_change_password` ở dưới giữ nguyên; staff sửa người khác/field khác vẫn chặn).
 - ### Verification (BE-037): `npx tsc --noEmit` → **pass**; logic simulation **pass** (staff tự đổi pass đúng current → OK + tắt cờ; staff sửa user khác → vẫn chặn; admin reset người khác → vẫn OK không cần current); **Status: partially_verified** (chưa click-through Electron thật).
+
+## BE-038 — VietQR + hóa đơn K80 + chốt ca khóa ca (nối DS-022 payment-upgrade.md)
+
+### Quyết định BE (ghi rõ cho FE)
+
+- **Option B — BE build `qr_payload`** (ưu tiên theo spec): `sessions:preview-fee` trả thêm `qr_payload: string | null` (payload EMVCo VietQR build từ config server: BIN+STK + `total_fee` + `ticket_code`). FE **chỉ render QR**, KHÔNG nhúng logic EMVCo. `null` khi: `vietqr_enabled=false`, thiếu config, `amount = 0` (miễn phí — dialog chặn, nút duy nhất "Hoàn tất miễn phí"), hoặc build lỗi (try/catch → null, preview không vỡ).
+- Config 5 keys (`app-config:get/set`, file JSON cạnh DB — không bảng mới): `bank_name` (2–50 ký tự) · `bank_bin` (đúng 6 số) · `bank_account` (6–19 số, strip space/dấu `-`) · `bank_owner` (2–100 ký tự, uppercase auto) · `vietqr_enabled` (boolean, default `false`). Rule chéo `assertVietqrRule`: `vietqr_enabled=true` chỉ lưu khi đủ 3 field → thiếu chặn `VIETQR_INCOMPLETE` ("Nhập đủ mã BIN, số TK, chủ TK trước khi bật VietQR."). Lưu nháp từng field khi chưa bật không chặn.
+- Không thêm `payment_method` mới: VietQR chỉ là *cách hiện QR* của `transfer` (P1.1) — báo cáo M1/S2 nguyên vẹn.
+
+### Files
+
+| File | Nội dung |
+|---|---|
+| `src/main/vietqr.ts` (mới) | Builder/parser EMVCo: `buildVietqrPayload({bankBin, bankAccount, amount, content})` (00/01 + field 26 GUID `A000000727` + 01=BIN+STK + 02=`QRIBFTTA` + 52/53=`704` VND/54/58 + 62-08 nội dung + 63 CRC16-CCITT) · `parseVietqrPayload` (trích amount/content + verify CRC) · `normalizeVietqrContent` (uppercase, bỏ space, cắt 25) |
+| `src/main/vietqr.spec.ts` (mới) | 5 test: build→parse round-trip + CRC hợp lệ, chứa BIN+STK + `5303704`, vector CRC chuẩn `123456789 → 29B1`, từ chối BIN/STK sai + amount 0, normalize content |
+| `src/main/be038-config.spec.ts` (mới) | 6 test: lưu đủ + bật ok (strip space STK, uppercase chủ TK) · bật thiếu → `VIETQR_INCOMPLETE` · BIN sai → field-level · STK/chủ TK sai → field-level · lưu nháp không chặn · file cũ → defaults |
+| `src/main/app-config.ts` | 5 keys: `DEFAULT_SETTINGS` (null/null/null/null/false) + `withDefaults` (parse lỗi → null, không throw) + `ConfigPatch` + `validateParkingPatch` (whitelist + field-level) + `assertVietqrRule` (ép ở `saveParkingSettings` trên giá trị đã merge) |
+| `src/shared/types.ts` | `ParkingSettings` +5 keys · `AppConfigSetInput` pick +5 · `CheckOutInput.amount_given?` · `Payment.tendered_amount/change_amount` · `FeePreview.qr_payload` · `Attendance.variance_note` · `AttendanceCheckOutInput.variance_note?` · `AttendanceCheckOutOutput.revenue_by_method` · mới `ShiftRevenueInput/Output` + `ApiMap['attendance:shift-revenue']` |
+| `specs/migration-014-payment-shift.sql` (mới) + `specs/schema.sql` (v014) | `payments` + `tendered_amount/change_amount INTEGER NULL CHECK >= 0`; `attendance` + `variance_note TEXT NULL`. Runner `needsMigration014/runMigration014` idempotent 3 lớp (detect thiếu cột → strip block đã có → catch duplicate column) + backup `.bak-014` + `foreign_key_check`; wire sau 013 trong `openDatabase()` |
+| `src/main/ipc-handlers.ts` | `preview()` kèm `qr_payload` (option B) · `sessions:check-out`: `amount_given` (cash only, thiếu → `errors.amount_given`), persist tendered/change (rỗng = đúng số tiền; non-cash ép null), idempotent BE-5 (vé đã check-out → trả receipt cũ + message `ALREADY_CHECKED_OUT`, không thu 2 lần) · `attendance:check-out` chặt P3.3/P3.4 (closing bắt buộc, lệch ≠ 0 bắt buộc `variance_note ≥ 10` ký tự, UPDATE `WHERE check_out_at IS NULL` → `ALREADY_CLOSED`, trả `revenue_by_method` + message breakdown) · mới `attendance:shift-revenue` (BE-2, kỳ thực tế `[check_in_at, check_out(now)]` + ép me, admin xem hộ qua `staff_id`) · kỳ đối soát đổi từ khung giờ cấu hình ca → kỳ thực tế (spec §2 + P3.5 chốt bù) |
+| `api-contract.md` | §8 (`CheckOutInput.amount_given`, preview `qr_payload`, idempotent), §9 (`Payment` +2 cột), §14 (`Attendance.variance_note`, check-out chặt + shift-revenue, kỳ thực tế), §15 M2 (5 keys + `VIETQR_INCOMPLETE`) |
+
+### Contract cho FE (tên IPC + input/output)
+
+- `sessions:preview-fee {ticket_code, discount_amount?}` → `FeePreview & {qr_payload: string | null}` — có QR thì hiện dialog VietQR (copy P1.3/P1.4: title "QR chuyển khoản — {Tổng}", nút "Đã nhận tiền — hoàn tất" / "Chưa nhận — quay lại", warning tay, toast "Đã thu {Tiền} chuyển khoản — vé {Mã}"); `null` → fallback text + link M2 (staff chỉ text, không deep-link). Tổng 0 → không QR, nút "Hoàn tất miễn phí".
+- `sessions:check-out {ticket_code, discount_amount?, discount_reason?, payment_method, amount_given?}` → `{session, payment (có tendered_amount/change_amount)}` — cash: gửi `amount_given` (rỗng = đúng số tiền); thiếu → `errors.amount_given`; non-cash bỏ qua. Retry sau mất mạng cùng `ticket_code` → `ok` receipt cũ + message `ALREADY_CHECKED_OUT` (không thu lại, không nút "Hủy").
+- `attendance:shift-revenue {attendance_id?, staff_id? (admin)}` → `{attendance_id, cash, transfer, card, e_wallet, total, from, to}` — nguồn bảng đối soát P3.2 (tiền đầu ca từ `attendance.opening_cash`; thu chia method ở đây; tổng; cuối két nhập tay; lệch = C − A − B).
+- `attendance:check-out {closing_cash (!), handover_note?, variance_note?, staff_id? (admin)}` → `{attendance, revenue_in_shift, revenue_by_method, variance}` — `closing_cash` bắt buộc (thiếu → `errors.closing_cash`); lệch ≠ 0 thiếu `variance_note ≥ 10` ký tự → `errors.variance_note` (không chốt); chốt 2 lần → `ALREADY_CLOSED`; row đã chốt FE disable + badge "Đã chốt ca" + cột Đối soát (`khớp` / `lệch ±X₫` / `— (chưa đếm)`).
+- `app-config:get/set` — M2 card "Thông tin bãi" +5 keys (validate inline + preview QR mẫu 10.000₫/`TEST` ở FE); bật `vietqr_enabled` thiếu field → `errors.vietqr_enabled` (`VIETQR_INCOMPLETE`). `transfer` thu kiểu cũ khi `vietqr_enabled=false` (không QR, bấm thu ngay).
+
+### Verification
+
+- `npx tsc --noEmit` → **pass**. `npx vitest run` → **69/69 pass** (8 files, gồm 2 spec mới BE-038: 5 + 6 test).
+- Logic DB (checkout idempotent/tendered, migration-014, chốt ca lock/variance) review code + typecheck — **chưa chạy runtime** (better-sqlite3 native `ERR_DLOPEN_FAILED` trên máy này, như BE-001) → QA chạy manual:
+  - `npm rebuild better-sqlite3` (hoặc máy dev có prebuilt) → `npm run dev` → M2 nhập BIN/STK/chủ TK → bật VietQR (thiếu → `VIETQR_INCOMPLETE`); preview vé → quét QR thật (đúng tiền/nội dung); checkout cash thiếu/thừa; retry cùng vé → `ALREADY_CHECKED_OUT`; chốt ca khớp + lệch (thiếu note → từ chối; đủ → khóa, chốt lại → `ALREADY_CLOSED`); DB cũ → mở app kiểm tra `.bak-014` + cột mới.
+- **Status: partially_verified** (types + unit EMVCo/config + full suite pass; IPC/DB runtime chờ máy có native binding).
+
+### Rủi ro / follow-up
+
+- Kỳ đối soát đổi từ "khung giờ cấu hình ca" → "kỳ thực tế `[check_in_at, check_out(now)]`" (theo spec §2): message chốt ca cũ hiển thị thu-trong-ca có thể khác trước ở ca lệch giờ cấu hình — đúng ý spec, FE render breakdown mới nên không vỡ UI.
+- `SHIFT_LOCKED`: không có kênh `attendance:update` nào tồn tại (payments append-only) nên lock thể hiện qua `ALREADY_CLOSED` ở check-out + UPDATE điều kiện; nếu sau này thêm kênh sửa ca phải check `check_out_at IS NOT NULL` → `SHIFT_LOCKED`.
+- Không có luồng "mở lại ca" cho staff/admin V1 (spec chốt) — ca chốt nhầm chỉ sửa được bằng DB tay.

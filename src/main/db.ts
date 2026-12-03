@@ -96,6 +96,9 @@ const MIGRATION_012_BACKUP_SUFFIX = '.bak-012';
 const MIGRATION_013_FILE = 'migration-013-zone-names.sql';
 const MIGRATION_013_BACKUP_SUFFIX = '.bak-013';
 
+const MIGRATION_014_FILE = 'migration-014-payment-shift.sql';
+const MIGRATION_014_BACKUP_SUFFIX = '.bak-014';
+
 function needsMigration011(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v011) có đủ cột + bảng → skip.
   // DB cũ thiếu ≥1 trong 2 → migrate phần còn thiếu.
@@ -560,6 +563,73 @@ function runMigration012(db: AppDb, dbFilePath: string): void {
 }
 
 /**
+ * Migration 014 — BE-038 (P2 tiền đưa/thối + P3 ghi chú lệch).
+ * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v014).
+ * Idempotent 3 lớp: runner detect thiếu cột (chính); strip block STEP của
+ * cột đã tồn tại (phụ — SQLite không có ADD COLUMN IF NOT EXISTS); exec bọc
+ * try/catch bỏ qua `duplicate column name` (phụ).
+ * Backup file-level `.bak-014` trước khi chạy. Sau exec: foreign_key_check.
+ */
+function needsMigration014(db: AppDb): boolean {
+  // Bảng chưa có (DB rất cũ) → false, để schema/bootstrap lo tạo trước.
+  try {
+    const payCols = db.prepare(`SELECT name FROM pragma_table_info('payments')`).all() as Array<{ name: string }>;
+    const names = new Set(payCols.map((c) => c.name));
+    if (!names.has('tendered_amount') || !names.has('change_amount')) return payCols.length > 0;
+    const attCols = db.prepare(`SELECT name FROM pragma_table_info('attendance')`).all() as Array<{ name: string }>;
+    if (attCols.length === 0) return false; // bảng chưa có → migration-006 lo
+    return !attCols.some((c) => c.name === 'variance_note');
+  } catch {
+    return false;
+  }
+}
+
+function runMigration014(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration014(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_014_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_014_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_014_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  const payCols = new Set(
+    (db.prepare(`SELECT name FROM pragma_table_info('payments')`).all() as Array<{ name: string }>).map((r) => r.name),
+  );
+  let attCols = new Set<string>();
+  try {
+    attCols = new Set(
+      (db.prepare(`SELECT name FROM pragma_table_info('attendance')`).all() as Array<{ name: string }>).map((r) => r.name),
+    );
+  } catch {
+    // bảng chưa có — migration-006 chạy trước đã tạo; giữ set rỗng để chạy full
+  }
+  const strip = (s: string, b: string, e: string): string => {
+    const B = '\n-- <' + b + '>';
+    const E = '\n-- <' + e + '>';
+    const i = s.indexOf(B);
+    const j = s.indexOf(E);
+    return i < 0 || j < 0 ? s : s.slice(0, i) + s.slice(j + E.length);
+  };
+  let run = sql;
+  if (payCols.has('tendered_amount')) run = strip(run, 'STEP1-TENDERED-BEGIN', 'STEP1-TENDERED-END');
+  if (payCols.has('change_amount')) run = strip(run, 'STEP2-CHANGE-BEGIN', 'STEP2-CHANGE-END');
+  if (attCols.has('variance_note')) run = strip(run, 'STEP3-VARIANCE-NOTE-BEGIN', 'STEP3-VARIANCE-NOTE-END');
+  try {
+    db.exec(run);
+  } catch (e) {
+    if (e instanceof Error && /duplicate column name/i.test(e.message)) return;
+    throw e;
+  }
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 014');
+}
+
+/**
  * Migration 013 — sửa tên khu có dấu (BE-036 nối FE-040).
  * DB cũ seed thiếu dấu (`Khu A - O to`, …) → đổi sang chuẩn có dấu
  * (`Khu A - Ô Tô`, `Khu B - Xe Máy`, `Khu C - Hỗn Hợp`).
@@ -629,6 +699,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration011(db, dbFilePath);
     runMigration012(db, dbFilePath);
     runMigration013(db, dbFilePath);
+    runMigration014(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list
