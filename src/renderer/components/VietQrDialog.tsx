@@ -101,6 +101,11 @@ export function VietQrDialog(props: VietQrDialogProps): JSX.Element {
             style={{
               fontSize: 13,
               wordBreak: 'break-all',
+              overflowWrap: 'anywhere',
+              maxWidth: '100%',
+              minWidth: 0,
+              boxSizing: 'border-box',
+              overflowX: 'hidden',
               background: 'var(--color-bg)',
               border: '1px solid var(--color-border)',
               borderRadius: 8,

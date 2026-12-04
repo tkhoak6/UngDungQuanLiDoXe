@@ -1205,3 +1205,16 @@ Chủ sản phẩm yêu cầu gỡ hẳn màn "Đổi mật khẩu bắt buộc"
 - `npm run build:renderer` (vite) → **built in 7.73s** (chunk >500kB warning
   có sẵn từ trước), không restart app.
 - → **verified**.
+
+## FE-044 — Fix QR dialog tràn chữ (payload mono không wrap)
+
+- `src/renderer/components/TicketQrDialog.tsx` — hộp payload thêm
+  `overflowWrap: 'anywhere'` + `maxWidth: '100%'` + `boxSizing: 'border-box'`
+  + `overflowX: 'hidden'` (giữ `wordBreak: 'break-all'` cũ).
+- `src/renderer/components/VietQrDialog.tsx` — cùng bệnh ở fallback
+  `qr-box` (flex item không co) → fix y hệt + `minWidth: 0`.
+
+### Verification (FE-044)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- → **verified**.
