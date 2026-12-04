@@ -388,25 +388,8 @@ function runWithCodeRetry<T>(fn: () => T, busyMessage: string): T {
   throw new AppError(busyMessage);
 }
 
-/**
- * Cờ bắt buộc đổi pass mặc định — RV-002 C1 (BE-026), đọc FRESH từ DB
- * (không dùng session cache để admin reset là ép ngay ở thao tác tiếp theo).
- * DB rất cũ chưa migrate 010 (thiếu cột) → coi như 0 (không chặn).
- */
-function mustChangeFresh(db: AppDb, userId: number): boolean {
-  try {
-    const row = db.prepare(`SELECT must_change_password AS f FROM users WHERE id = ?`).get(userId) as { f: number } | undefined;
-    return row?.f === 1;
-  } catch {
-    return false;
-  }
-}
-
-/** Kênh được phép khi cờ must_change_password = 1 (đổi pass + phiên cơ bản). */
-const MUST_CHANGE_ALLOW = new Set(['auth:login', 'auth:resume', 'auth:logout', 'auth:me', 'users:update']);
-
-/** Message chặn IPC khi chưa đổi pass mặc định (renderer hiện màn ép đổi). */
-const MUST_CHANGE_MSG = 'Vui lòng đổi mật khẩu mặc định trước.';
+// BE-039 (chủ sản phẩm yêu cầu): GỠ ép đổi pass mặc định C1 — cột
+// must_change_password giữ lại vì compat schema/types, nhưng không gate IPC nào.
 
 // ---------------------------------------------------------------- handlers ---
 
@@ -422,14 +405,6 @@ function register<K extends IpcChannel>(
       if (restartRequired) return fail('Dữ liệu mới đã sẵn sàng — khởi động lại app để tiếp tục');
       if (guard === 'admin') requireRole('admin');
       if (guard === 'staff') requireRole('staff');
-      // C1 (BE-026): cờ must_change_password = 1 → chặn mọi IPC trừ đổi pass.
-      // Đọc fresh từ DB (admin vừa reset là ép ngay). Whitelist: phiên cơ bản
-      // (login/resume/logout/me) + users:update (handler bên trong ép tiếp:
-      // chỉ cho TỰ đổi pass — đổi field khác vẫn bị chặn với cùng message).
-      if (MUST_CHANGE_ALLOW.has(channel as string) === false) {
-        const u = getCurrentUser();
-        if (u && mustChangeFresh(db, u.id)) return fail(MUST_CHANGE_MSG);
-      }
       return await fn(db, input);
     } catch (e) {
       if (e instanceof ValidationError) return fail(e.message, e.errors);
@@ -1447,7 +1422,7 @@ export function registerIpcHandlers(db: AppDb): void {
     const roleId = input.role === 'admin' ? 1 : 2;
     try {
       const r = d
-        .prepare(`INSERT INTO users (username, password_hash, full_name, role_id, must_change_password) VALUES (?, ?, ?, ?, 1)`)
+        .prepare(`INSERT INTO users (username, password_hash, full_name, role_id, must_change_password) VALUES (?, ?, ?, ?, 0)`)
         .run(input.username.trim(), hashPassword(input.password), input.full_name.trim(), roleId);
       const row = d
         .prepare(
@@ -1474,12 +1449,6 @@ export function registerIpcHandlers(db: AppDb): void {
     const me = getCurrentUser();
     if (!me) throw new AppError('Chưa đăng nhập');
     const isSelf = input.id === me.id;
-    // C1 (BE-026): đang bị ép đổi pass mặc định → chỉ cho TỰ đổi pass
-    // (kênh này đã qua whitelist ở register; field khác vẫn chặn tại đây).
-    if (mustChangeFresh(d, me.id)) {
-      const selfPwChange = isSelf && input.new_password !== undefined && input.new_password !== '';
-      if (!selfPwChange) throw new AppError(MUST_CHANGE_MSG);
-    }
     const isCustomer = me.role_name === 'customer';
     if (isCustomer && !isSelf) throw new AppError('Bạn chỉ được cập nhật hồ sơ của chính mình');
     if (isCustomer && input.username !== undefined && input.username.trim() !== '' && input.username.trim() !== me.username) {
@@ -1583,12 +1552,13 @@ export function registerIpcHandlers(db: AppDb): void {
       sets.push('password_hash = ?');
       vals.push(newHash);
     }
-    // C1 (BE-026): tự đổi pass thành công → tắt cờ ép đổi; admin reset pass
-    // cho NGƯỜI KHÁC → bật cờ để họ phải đổi ở lần đăng nhập sau.
+    // BE-039 (gỡ C1 theo yêu cầu chủ sản phẩm): KHÔNG ép đổi pass nữa.
+    // Tự đổi pass → tắt cờ như cũ (vô hại, giữ nhất quán); admin reset pass
+    // cho NGƯỜI KHÁC → set 0 (không ép).
     if (hasPassword && isSelf) {
       sets.push('must_change_password = 0');
     } else if (hasPassword && !isSelf && isAdmin) {
-      sets.push('must_change_password = 1');
+      sets.push('must_change_password = 0');
     }
     try {
       d.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, input.id);

@@ -424,9 +424,9 @@ function seedBcryptPlaceholders(db: AppDb): void {
     .all() as Array<{ id: number; username: string }>;
   const defaults: Record<string, string> = { admin: 'Admin@123', staff01: 'Staff@123' };
   const update = db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`);
-  // v010 C1 (BE-026): tài khoản seed dùng mật khẩu mặc định công khai →
-  // ép đổi ở lần đăng nhập đầu (must_change_password = 1).
-  const flag = db.prepare(`UPDATE users SET must_change_password = 1 WHERE id = ?`);
+  // BE-039 (gỡ C1): tài khoản seed dùng pass mặc định → KHÔNG ép đổi nữa
+  // (must_change_password = 0). Khuyến nghị đổi pass mặc định bằng tay.
+  const flag = db.prepare(`UPDATE users SET must_change_password = 0 WHERE id = ?`);
   for (const u of placeholders) {
     const plain = defaults[u.username] ?? 'ChangeMe@123';
     update.run(bcrypt.hashSync(plain, 10), u.id);

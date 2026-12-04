@@ -1172,3 +1172,36 @@ Không đổi flow/thanh toán, không đụng `TicketQrDialog`.
   trong môi trường này. Bù bằng verify payload decode đúng qua test CRC có sẵn
   của BE (round-trip amount 125000 + content `T-2026-000123`, CRC hợp lệ).
   → **partially_verified** — cần QA tay quét QR trên màn quầy trước khi đóng P1.
+
+---
+
+## FE-043 — Gỡ dialog ép đổi pass (nối BE-039)
+
+Chủ sản phẩm yêu cầu gỡ hẳn màn "Đổi mật khẩu bắt buộc" — login pass mặc
+định vào thẳng, user tự đổi trong Hồ sơ (màn đổi pass thường giữ nguyên).
+
+### Xóa
+
+- `src/renderer/pages/MustChangeDialog.tsx` — **xóa file** (không còn chỗ
+  nào dựng; màn đổi pass thường trong Hồ sơ giữ nguyên cho user tự đổi).
+- `src/renderer/App.tsx` — gỡ import + gate `if (mustChange) return
+  <MustChangeDialog />` (login vào thẳng shell như mọi role).
+- `src/renderer/store/auth.tsx` — gỡ field `mustChange` khỏi `AuthState`,
+  gỡ `clearMustChange` khỏi context, `loginAs` trả `{ok, error?}` (không còn
+  `mustChange?`); boot (`auth:me` + `auth:resume`) và `logout`/`enterAsGuest`
+  set state không cờ.
+- `src/renderer/lib/api.ts` — **xóa `readMustChangeFlag`** (không còn ai
+  dùng, tránh dead code) + gỡ `mustChange` khỏi `AuthUser` và khỏi
+  `login`/`resume`/`currentUser`. `updateUser`/`updateProfile`/
+  `updateStaffProfile` (đổi pass thường, backend verify `current_password`)
+  giữ nguyên — không đụng gate backend (BE song song).
+
+### Verification (FE-043)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Grep `src`: còn 0 match `MustChangeDialog|clearMustChange|
+  readMustChangeFlag|mustChange` ngoài 2 comment lịch sử FE-043 trong
+  `lib/api.ts`.
+- `npm run build:renderer` (vite) → **built in 7.73s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- → **verified**.

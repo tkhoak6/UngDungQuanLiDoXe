@@ -13,8 +13,8 @@ export interface AuthState {
   // FE-020 S4: resolved perms (login/auth:me trả kèm — nav ẩn theo perms).
   // null = chưa tải (hiển thị như full để tránh nhấp nháy ẩn menu lúc boot).
   perms: StaffPermissions | null;
-  // FE-032 C1: true = pass còn là seed mặc định → chặn vào app tới khi đổi xong.
-  mustChange: boolean;
+  // FE-043: gỡ cờ bắt đổi pass (FE-032 C1) theo yêu cầu chủ sản phẩm —
+  // login pass mặc định vào thẳng, user tự đổi trong Hồ sơ.
 }
 
 // FE-026 (nối BE-023 remember-me): kho token bền vững cho "Ghi nhớ đăng nhập".
@@ -58,15 +58,13 @@ interface AuthContextValue extends AuthState {
   // FE-026: boot gate — true khi đã xong auth:me/auth:resume (App chờ flag
   // này để không nháy màn Login khi resume thành công).
   ready: boolean;
-  loginAs: (username: string, password: string, remember?: boolean) => Promise<{ ok: boolean; error?: string; mustChange?: boolean }>;
+  loginAs: (username: string, password: string, remember?: boolean) => Promise<{ ok: boolean; error?: string }>;
   enterAsGuest: () => void;
   logout: () => void;
   refreshProfile: (fullName: string) => void;
   // FE-020 S4: đọc lại auth:me sau khi admin sửa quyền (edge: sửa đúng
   // phiên đang login — BE-014). Không bắt đăng nhập lại.
   refreshMe: () => Promise<void>;
-  // FE-032 C1: xóa cờ bắt đổi pass sau khi đổi thành công (mở khóa app).
-  clearMustChange: () => void;
   // FE-037 RV04-03: quên thiết bị này — xóa token remember local + thu hồi
   // server-side (best-effort) để máy dùng chung không tự resume vào phiên cũ.
   forgetThisDevice: () => Promise<void>;
@@ -80,7 +78,7 @@ export function hasRememberToken(): boolean {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }): JSX.Element {
-  const [state, setState] = useState<AuthState>({ userId: null, fullName: '', role: null, perms: null, mustChange: false });
+  const [state, setState] = useState<AuthState>({ userId: null, fullName: '', role: null, perms: null });
   const [ready, setReady] = useState(false);
 
   const loginAs = useCallback(async (username: string, password: string, remember = false) => {
@@ -92,14 +90,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     // FE-026: chỉ cất token khi user tick remember (backend chỉ trả token khi
     // remember=true). Không remember = flow cũ, kho token không đụng.
     if (remember && res.data.rememberToken) writeRememberToken(res.data.rememberToken);
-    // FE-032 C1: backend báo pass seed → dựng cờ chặn app (mở khóa sau khi đổi).
-    const mustChange = res.data.mustChange === true;
-    setState({ userId: res.data.userId, fullName: res.data.fullName, role: res.data.role, perms: res.data.perms ?? { ...STAFF_DEFAULTS }, mustChange });
-    return { ok: true, ...(mustChange ? { mustChange: true as const } : {}) };
+    setState({ userId: res.data.userId, fullName: res.data.fullName, role: res.data.role, perms: res.data.perms ?? { ...STAFF_DEFAULTS } });
+    return { ok: true };
   }, []);
 
   const enterAsGuest = useCallback(() => {
-    setState({ userId: null, fullName: 'Khách', role: 'guest', perms: null, mustChange: false });
+    setState({ userId: null, fullName: 'Khách', role: 'guest', perms: null });
   }, []);
 
   // FE-009: after self-edit (users:update on own row), sync the sidebar
@@ -118,11 +114,6 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       role: res.data.role_name,
       perms: res.data.perms ?? { ...STAFF_DEFAULTS },
     }));
-  }, []);
-
-  // FE-032 C1: mở khóa app sau khi đổi pass seed thành công.
-  const clearMustChange = useCallback(() => {
-    setState((s) => ({ ...s, mustChange: false }));
   }, []);
 
   // FE-037 RV04-03: "Quên thiết bị này" — xóa kho local + thu hồi token
@@ -150,7 +141,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     // Toast xác nhận: LoginPage đọc cờ sessionStorage hiện "Đã đăng xuất."
     const token = readRememberToken();
     clearRememberToken();
-    setState({ userId: null, fullName: '', role: null, perms: null, mustChange: false });
+    setState({ userId: null, fullName: '', role: null, perms: null });
     try {
       sessionStorage.setItem(LOGOUT_FLASH_SS, '1');
     } catch {
@@ -171,10 +162,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     void (async (): Promise<void> => {
       const me = await callApi((api) => api.currentUser(), () => mockApi.currentUser());
       if (cancelled) return;
-      // FE-033 (NEW-M1): boot/me cũng dựng cờ bắt đổi pass như login() —
-      // session memory cũ + admin vừa reset pass → vẫn hiện MustChangeDialog.
       if (me.ok && me.data) {
-        setState({ userId: me.data.userId, fullName: me.data.fullName, role: me.data.role, perms: me.data.perms ?? { ...STAFF_DEFAULTS }, mustChange: me.data.mustChange === true });
+        setState({ userId: me.data.userId, fullName: me.data.fullName, role: me.data.role, perms: me.data.perms ?? { ...STAFF_DEFAULTS } });
         setReady(true);
         return;
       }
@@ -184,9 +173,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         if (cancelled) return;
         if (resumed.ok && resumed.data) {
           writeRememberToken(resumed.data.rememberToken);
-          // FE-033 (NEW-M1): resume cũng dựng cờ bắt đổi pass — remember-token +
-          // admin reset pass → dialog hiện như luồng login thường (không UX cụt).
-          setState({ userId: resumed.data.userId, fullName: resumed.data.fullName, role: resumed.data.role, perms: resumed.data.perms ?? { ...STAFF_DEFAULTS }, mustChange: resumed.data.mustChange === true });
+          setState({ userId: resumed.data.userId, fullName: resumed.data.fullName, role: resumed.data.role, perms: resumed.data.perms ?? { ...STAFF_DEFAULTS } });
           setReady(true);
           return;
         }
@@ -199,7 +186,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     };
   }, []);
 
-  const value = useMemo(() => ({ ...state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange, forgetThisDevice }), [state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, clearMustChange, forgetThisDevice]);
+  const value = useMemo(() => ({ ...state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, forgetThisDevice }), [state, ready, loginAs, enterAsGuest, logout, refreshProfile, refreshMe, forgetThisDevice]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

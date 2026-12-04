@@ -1336,3 +1336,11 @@ DB packaged app nằm ở `<userData>/parking.db`.
 - Kỳ đối soát đổi từ "khung giờ cấu hình ca" → "kỳ thực tế `[check_in_at, check_out(now)]`" (theo spec §2): message chốt ca cũ hiển thị thu-trong-ca có thể khác trước ở ca lệch giờ cấu hình — đúng ý spec, FE render breakdown mới nên không vỡ UI.
 - `SHIFT_LOCKED`: không có kênh `attendance:update` nào tồn tại (payments append-only) nên lock thể hiện qua `ALREADY_CLOSED` ở check-out + UPDATE điều kiện; nếu sau này thêm kênh sửa ca phải check `check_out_at IS NOT NULL` → `SHIFT_LOCKED`.
 - Không có luồng "mở lại ca" cho staff/admin V1 (spec chốt) — ca chốt nhầm chỉ sửa được bằng DB tay.
+
+## BE-039 — Gỡ ép đổi pass mặc định C1 (nối BE-026, theo yêu cầu chủ sản phẩm)
+
+- Tính năng C1 (BE-026) đã gỡ bỏ hoàn toàn: user đăng nhập bằng pass mặc định vào thẳng, không chặn IPC nào, không hiện dialog ép đổi.
+- `src/main/ipc-handlers.ts`: xóa `mustChangeFresh()` + `MUST_CHANGE_ALLOW` + `MUST_CHANGE_MSG` và gate trong `register()`; xóa check C1 trong `users:update`; `users:create` set `must_change_password = 0` (trước đây 1); `users:update` admin reset pass người khác set `0` (trước đây 1); tự đổi pass vẫn set `0` như cũ (vô hại, giữ nhất quán).
+- `src/main/db.ts` (`seedBcryptPlaceholders`): seed pass mặc định set cờ `0` (trước đây 1). Cột DB + field `UserDTO.must_change_password` giữ nguyên (compat schema/types, không migration mới).
+- Khuyến nghị: đổi pass mặc định (`admin`/`Admin@123`, `staff01`/`Staff@123`) bằng tay sau bàn giao.
+- ### Verification (BE-039): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through Electron thật).

@@ -101,10 +101,7 @@ export interface AuthUser {
   role: 'admin' | 'staff' | 'customer';
   // FE-020 S4: resolved perms (login/me trả kèm — nav ẩn theo perms, KHÔNG parse lại).
   perms: StaffPermissions;
-  // FE-032 (nối BE C1) + FE-033: cờ bắt đổi mật khẩu (seed mặc định / admin reset).
-  // Backend trả `must_change_password: 0|1` trong UserDTO (BE-026) — đọc defensive
-  // cả dạng legacy `must_change: true`; true → chặn vào app tới khi đổi xong.
-  mustChange?: boolean;
+  // FE-043: gỡ cờ mustChange (FE-032/FE-033) — login pass mặc định vào thẳng.
 }
 
 export interface RegisterInput {
@@ -366,53 +363,34 @@ function toResult<T>(res: { success: boolean; data?: T; message?: string; errors
   };
 }
 
-/** FE-033 (nối RV-002 NEW-M1): cờ bắt đổi pass có 2 hình dạng tùy tầng —
- *  backend BE-026 trả `must_change_password: 0|1` trong UserDTO (auth:me/login/resume),
- *  contract FE-032 cũ đọc `must_change: true`. Đọc defensive cả 2 — thiếu = false. */
-function readMustChangeFlag(raw: unknown): boolean {
-  if (typeof raw !== 'object' || raw === null) return false;
-  const o = raw as { must_change?: unknown; must_change_password?: unknown };
-  if (o.must_change === true) return true;
-  return o.must_change_password === 1 || o.must_change_password === true;
-}
-
 /** Backend-first implementation over the preload invoke bridge. */
 const backendApi: RendererApi = {
   async login(username, password, remember = false) {
     const res = await (getBridge() as InvokeBridge).invoke('auth:login', { username, password, remember });
     if (!res.success || !res.data) return { ok: false, error: friendlyPermError(res.message ?? 'Sai tài khoản hoặc mật khẩu') };
     if (res.data.role_name === 'guest') return { ok: false, error: 'Tài khoản không có quyền đăng nhập' };
-    // FE-032 C1: backend đính cờ bắt đổi pass khi pass còn là seed mặc định
-    // (BE chạy song song — đọc defensive, thiếu = không bắt đổi).
-    // FE-033: đọc cả 2 hình dạng (`must_change` boolean legacy + `must_change_password` 0|1 BE-026).
-    const mustChange = readMustChangeFlag(res.data);
     return {
       ok: true,
       data: {
         userId: res.data.id, fullName: res.data.full_name, role: res.data.role_name,
         perms: res.data.perms ?? { ...STAFF_DEFAULTS },
         ...(res.data.remember_token ? { rememberToken: res.data.remember_token } : {}),
-        ...(mustChange ? { mustChange: true as const } : {}),
       },
     };
   },
 
   // FE-026: token cũ (single-use) → session mới + token đã xoay. Sai/hết hạn
   // → fail, caller xóa token + về màn login (KHÔNG banner đỏ — boot im lặng).
-  // FE-033: đọc cờ bắt đổi pass như login() (remember-token + admin reset pass
-  // → resume OK nhưng vẫn dựng dialog, không vào app cụt).
   async resume(token) {
     const res = await (getBridge() as InvokeBridge).invoke('auth:resume', { token });
     if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Phiên đăng nhập đã hết hạn' };
     if (res.data.role_name === 'guest') return { ok: false, error: 'Tài khoản không có quyền đăng nhập' };
-    const mustChange = readMustChangeFlag(res.data);
     return {
       ok: true,
       data: {
         userId: res.data.id, fullName: res.data.full_name, role: res.data.role_name,
         perms: res.data.perms ?? { ...STAFF_DEFAULTS },
         rememberToken: res.data.remember_token,
-        ...(mustChange ? { mustChange: true as const } : {}),
       },
     };
   },
@@ -650,14 +628,12 @@ const backendApi: RendererApi = {
     return toResult(res);
   },
 
-  // FE-033 (NEW-M1): đọc cờ bắt đổi pass defensive như login()/resume()
-  // (session memory cũ + admin reset pass → me vẫn dựng dialog).
+  // FE-043: currentUser không còn đọc cờ mustChange — vào thẳng sau login/me.
   async currentUser() {
     const res = await (getBridge() as InvokeBridge).invoke('auth:me', undefined);
     if (!res.success || !res.data) return { ok: true, data: null };
     if (res.data.role_name === 'guest') return { ok: true, data: null };
-    const mustChange = readMustChangeFlag(res.data);
-    return { ok: true, data: { userId: res.data.id, fullName: res.data.full_name, role: res.data.role_name, perms: res.data.perms ?? { ...STAFF_DEFAULTS }, ...(mustChange ? { mustChange: true as const } : {}) } };
+    return { ok: true, data: { userId: res.data.id, fullName: res.data.full_name, role: res.data.role_name, perms: res.data.perms ?? { ...STAFF_DEFAULTS } } };
   },
 
   // FE-020 S4: auth:me raw (kèm perms) để refresh sau khi admin sửa quyền.
