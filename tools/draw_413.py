@@ -32,7 +32,7 @@ d.text((CX0 + 18, CY0 + 14), "Vé đang dùng", font=F(True, 22), fill=INK)
 d.rounded_rectangle([CX1 - 118, CY0 + 14, CX1 - 18, CY0 + 46], radius=16, fill=(234, 251, 239))
 cx(CX1 - 118, CX1 - 18, CY0 + 18, "● Còn hạn", F(True, 17), GREEN)
 d.text((CX0 + 18, CY0 + 50), "MT-2026-0001 · 51H-12345", font=F(True, 21), fill=INK)
-d.text((CX0 + 18, CY0 + 82), "Khu A · Ô Tô  |  01/12 → 31/12/2026", font=F(False, 19), fill=MUT)
+d.text((CX0 + 18, CY0 + 82), "Khu A·Ô Tô | 01/12 → 31/12/2026", font=F(False, 19), fill=MUT)
 # QR box
 QX0, QY0, QX1 = CX0, CY0 + 140, CX1
 d.rounded_rectangle([QX0, QY0, QX1, QY0 + 300], radius=18, fill=CARD, outline=(225, 231, 239), width=2)
