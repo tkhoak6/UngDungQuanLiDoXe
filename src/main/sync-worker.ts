@@ -13,6 +13,7 @@ import { getPbClient, pbEnsureAuth, pbGetStatus, pbLotFilter, PB_COLLECTIONS, re
 import type { PbStatus } from '../shared/types';
 import { getOrCreateDeviceId } from './sync-device';
 import { syncLogEvent } from './sync-logger';
+import { pushOutboxOnce, type PushDeps } from './sync-push';
 import {
   SYNC_PULL_ENTITIES_D1,
   getLastPull,
@@ -34,6 +35,7 @@ export interface SyncRunResult {
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string;
   pulled?: { zones: number; spots: number };
+  pushed?: { zones: number; spots: number; vehicles: number; passes: number; total: number };
   pending?: number;
 }
 
@@ -46,6 +48,11 @@ export type PbListFn = (
 export interface SyncDeps {
   getStatus: (db: AppDb) => Promise<PbStatus>;
   listCollection: PbListFn;
+  /**
+   * D2: factory tạo client push. Test/D1 bỏ trống → KHÔNG push (chỉ pull).
+   * Worker thật dùng `makeDefaultPushDeps` (auth 1 lần/batch).
+   */
+  pushFactory?: (db: AppDb) => Promise<PushDeps>;
 }
 
 /** Pull 1 page-loop tối đa 50 pages × 200 (đủ cho zones/spots 1 bãi). */
@@ -71,7 +78,51 @@ async function pbListAll(db: AppDb, collection: string, filter: string): Promise
   return out;
 }
 
-const defaultDeps: SyncDeps = { getStatus: pbGetStatus, listCollection: pbListAll };
+/** Timeout 1 request push record (ms). */
+export const PB_PUSH_TIMEOUT_MS = 8000;
+
+function withTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  return fn(ctrl.signal).finally(() => clearTimeout(t));
+}
+
+/**
+ * Client push thật (PB SDK). Auth 1 lần/batch rồi dùng lại client.
+ * Lỗi mạng/auth throw ra → `pushOutboxOnce` biến thành attempts/last_error.
+ */
+async function makeDefaultPushDeps(db: AppDb): Promise<PushDeps> {
+  const pb = getPbClient(db);
+  if (!pb) throw new Error('PB_DISABLED');
+  await pbEnsureAuth(db);
+  return {
+    create: async (entity, body) => {
+      const rec = (await withTimeout(
+        (signal) => pb.collection(PB_COLLECTIONS[entity]).create(body, { signal }),
+        PB_PUSH_TIMEOUT_MS,
+      )) as { id?: unknown };
+      return { id: typeof rec?.id === 'string' ? rec.id : '' };
+    },
+    update: async (entity, remoteId, body) => {
+      await withTimeout(
+        (signal) => pb.collection(PB_COLLECTIONS[entity]).update(remoteId, body, { signal }),
+        PB_PUSH_TIMEOUT_MS,
+      );
+    },
+    delete: async (entity, remoteId) => {
+      await withTimeout(
+        (signal) => pb.collection(PB_COLLECTIONS[entity]).delete(remoteId, { signal }),
+        PB_PUSH_TIMEOUT_MS,
+      );
+    },
+  };
+}
+
+const defaultDeps: SyncDeps = {
+  getStatus: pbGetStatus,
+  listCollection: pbListAll,
+  pushFactory: makeDefaultPushDeps,
+};
 
 // Trạng thái vòng chạy gần nhất (cho IPC `sync:status`).
 let lastRunAt: string | null = null;
@@ -133,7 +184,9 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
     return { ran: false, reason: 'offline', message: 'Đang offline — giữ dữ liệu local, sẽ thử lại.' };
   }
   let lotFilter: string;
+  let lot: string;
   try {
+    lot = requirePbParkingLot(db);
     lotFilter = pbLotFilter(db);
   } catch {
     const m = 'Chưa cấu hình bãi xe (mã parking_lot) — vào Cấu hình nhập ID bãi để đồng bộ.';
@@ -172,15 +225,37 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
       }
       if (max && max !== since) setLastPull(db, entity, max);
     }
+
+    // D2: push outbox (reference data) — bỏ qua khi chưa có row pending.
+    let pushed: SyncRunResult['pushed'] | undefined;
+    if (deps.pushFactory && getPendingCount(db) > 0) {
+      try {
+        const pushDeps = await deps.pushFactory(db);
+        const report = await pushOutboxOnce(db, lot, pushDeps);
+        pushed = {
+          zones: report.byEntity.zones ?? 0,
+          spots: report.byEntity.spots ?? 0,
+          vehicles: report.byEntity.vehicles ?? 0,
+          passes: report.byEntity.passes ?? 0,
+          total: report.pushed,
+        };
+      } catch (e) {
+        // Push setup lỗi (auth/mạng) không được phá pull — ghi log, để pending retry.
+        syncLogEvent(db, 'worker', 'push', 'push-setup-error');
+      }
+    }
+
     markRun(null);
+    const totalPushed = pushed?.total ?? 0;
     return {
       ran: true,
       reason: 'ok',
       message:
-        pulled.zones + pulled.spots > 0
+        (pulled.zones + pulled.spots > 0
           ? `Đồng bộ xong (${pulled.zones} khu, ${pulled.spots} chỗ).`
-          : 'Đã đồng bộ — không có gì mới.',
+          : 'Đã đồng bộ — không có gì mới.') + (totalPushed > 0 ? ` Đã đẩy ${totalPushed} thay đổi.` : ''),
       pulled,
+      pushed,
       pending: getPendingCount(db),
     };
   } catch (e) {

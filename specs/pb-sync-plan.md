@@ -169,6 +169,22 @@ PULL (ngược nhẹ để FK local đủ trước khi upsert con):
 6. **Ảnh entry/exit**: local không có — V1 sync bỏ qua file (để null); mobile chụp ảnh → pull về bỏ qua
    (không lưu local, tránh phình DB).
 
+> **Ghi chú triển khai BE-D2 (BE-044) — khác biệt so với §2.5 gốc:**
+> - **`both` zones**: D1 `sync_idmap` PK = `(entity, local_id)` nên map **1:1** (chưa hỗ trợ 1-n của §2.5#1).
+>   BE-D2 chọn phương án plan cho phép "chọn 1 + ghi chú": push **1 row server** `vehicle_type='motorbike'`
+>   + `floor_label='<code>|BOTH'` để đối soát. Tách 2 rows cần nâng idmap 1-n (chưa làm — để phase sau).
+> - **`price_per_hour/day`**: D2 **không** tạo `pricing_rules` (để D3/phase giá); `zones` chỉ push
+>   name/vehicle_type/capacity/status/floor_label/sort_order.
+> - **`pass_code`→`note`** đúng §2.5#3: `[LOCAL:<code>]` + `[CANCEL:<lý do>]` (khi hủy/từ chối) + `[DEV:xxxxxxxx]`.
+> - **`customers`**: local **không có bảng** → worker tạo/link inline từ owner (vehicle) hoặc customer_name/phone
+>   (pass). Khoá idmap tổng hợp: `vehicle.id` (dương) cho customer của xe; `-pass.id` (âm) cho customer của vé
+>   (tránh trùng key dương của vehicle).
+> - **`pass_refunds` KHÔNG push ở D2** (out-of-scope → D3 `refunds`); hủy vé vẫn enqueue `passes` upsert
+>   (status/cancel_reason) nên vé vẫn đồng bộ.
+> - **Check-in tạo xe mới KHÔNG hook** (defer D3 cùng sessions).
+> - **403** → `last_error` prefix `[PERMANENT]`, batch sau lọc bỏ (không đổi schema). **Lỗi >5 lần/phiên**
+>   đếm bằng `Map` module-level (reset khi restart), DB `attempts` vẫn tăng để đối soát.
+
 ---
 
 ## 3. Chia phase + rủi ro

@@ -1117,6 +1117,7 @@ export interface SyncNowOutput {
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string; // câu tiếng Việt render trực tiếp
   pulled?: { zones: number; spots: number }; // số row đã insert/update local
+  pushed?: { zones: number; spots: number; vehicles: number; passes: number; total: number }; // D2 — reference data đã đẩy server
   pending?: number; // outbox còn lại sau vòng này
 }
 

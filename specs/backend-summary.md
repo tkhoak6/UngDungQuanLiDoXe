@@ -1435,3 +1435,39 @@ DB packaged app nằm ở `<userData>/parking.db`.
   `qr-ticket` 6) vẫn pass. Guard guest/customer/staff-mất-flag verify bằng
   review code (chung pattern `passes:*` — chưa chạy runtime Electron).
   **Status: partially_verified**.
+
+## BE-044 — Push reference data (Phase BE-D2, nối BE-043/D1)
+
+> Chi tiết đầy đủ: `specs/be-044-sync-push.md`. Scope `src/main/*`, `src/shared/*`; không
+> migration; KHÔNG đụng renderer/mobile/server; out-of-scope sessions/payments/reservations/
+> refunds/shifts/attendance (D3/D4).
+
+- `src/main/sync-outbox.ts` (mới): payload builders map shape server (`pass_code`→`note`
+  prefix `[LOCAL]/[CANCEL]/[DEV]`, `owner`→`customer`, enum vehicle_type, pass_type suy từ
+  kỳ hạn) + `enqueue*` gọi TRONG transaction write local (`zone/spot/vehicle/pass`, và
+  `enqueueVehicleIfNeeded` tránh spam xe đã sync) + store helpers
+  (`getPendingOutbox`/`markOutboxSynced`/`markOutboxError`/`isPermanentOutboxError`/
+  `findRemoteId`/`removeIdmap`).
+- `src/main/sync-push.ts` (mới): worker push 1 batch theo §2.4 (zones→spots→customers→
+  vehicles→passes, delete ngược dependency); idempotent (tra `sync_idmap` → PATCH, chưa có →
+  POST + saveIdmap); 201/204 → `synced_at`; lỗi → `attempts++`+`last_error`; **403 →
+  `[PERMANENT]`** bỏ qua (không retry storm); lỗi >5 lần/phiên → skip (`Map` module-level,
+  reset khi restart); customers tạo/link inline (khoá synthetic `vehicle.id` dương /
+  `-pass.id` âm); pass tự ensure vehicle nếu xe chưa push.
+- `src/main/sync-worker.ts`: `pushFactory?` trong `SyncDeps` + `makeDefaultPushDeps` (PB SDK,
+  8s/request); `runSyncOnce` pull rồi push (khi pending>0); `SyncRunResult.pushed`. Push setup
+  lỗi không phá pull. Push chỉ chạy khi đã qua cổng `requirePbParkingLot` (chặn khi chưa lot).
+- `src/main/ipc-handlers.ts`: hook enqueue trong transaction: zones create/update/delete
+  (+spot delete khi xóa zone), spots set-status, vehicle transfer-owner, sellPass (create/
+  renew), passes cancel (customer/staff pending/staff active+refund), passes confirm
+  (approve+reject), customer pass-request, passes import-remote.
+- Quyết định: `both` zones → 1 row `vehicle_type='motorbike'` + `floor_label='<code>|BOTH'`
+  (idmap D1 1:1); `pass_refunds` KHÔNG push (D3); check-in tạo xe mới defer D3.
+- `src/shared/types.ts`: `SyncNowOutput.pushed`.
+- Test mới: `src/main/sync-outbox.spec.ts` (15) + `src/main/sync-push.spec.ts` (10) — phủ
+  đúng 1 row/write, payload map (both/pending/suspended/note/enum), fail không mất row,
+  retry idempotent không trùng, 403 permanent, thứ tự+defer, customer inline, delete, cap lỗi.
+- ### Verification (BE-044): `npx tsc --noEmit` → **pass**; `npm run test` full suite →
+  **145/145 pass** (13 files). Chưa chạy runtime với server PB thật (cần lot staging + 2 máy);
+  QA tay: tạo zone → outbox row → `sync:now` → record server; sửa → PATCH không trùng; ngắt
+  mạng → pending giữ, bật mạng retry. **Status: verified** (typecheck + suite xanh).

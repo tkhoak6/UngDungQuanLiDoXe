@@ -33,6 +33,15 @@ import {
 import { getPbClient, pbGetStatus, PB_COLLECTIONS, PbNoFallbackError, pbTestConnection } from './pb-client';
 import { getOrCreateDeviceId } from './sync-device';
 import { getLastPull, getPendingCount } from './sync-engine';
+import {
+  enqueuePassUpsert,
+  enqueueSpotDelete,
+  enqueueSpotUpsert,
+  enqueueVehicleIfNeeded,
+  enqueueVehicleUpsert,
+  enqueueZoneDelete,
+  enqueueZoneUpsert,
+} from './sync-outbox';
 import { getWorkerInfo, runSyncOnce } from './sync-worker';
 import { calculateFee, calculatePassPrice } from './fee-calculator';
 // BE-038 (payment-upgrade.md §1 + §3 BE-6 option B): BE build payload EMVCo
@@ -570,15 +579,23 @@ export function registerIpcHandlers(db: AppDb): void {
   });
   register(db, 'zones:create', 'admin', (d, input) => {
     validateZonePayload(input);
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     try {
-      const r = d
-        .prepare(
-          `INSERT INTO parking_zones (code, name, vehicle_type_allowed, capacity, price_per_hour, price_per_day)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(input.code.trim().toUpperCase(), input.name.trim(), input.vehicle_type_allowed, input.capacity, input.price_per_hour, input.price_per_day);
-      return ok(d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(r.lastInsertRowid) as ParkingZone);
-    } catch {
+      const zone = d.transaction(() => {
+        const r = d
+          .prepare(
+            `INSERT INTO parking_zones (code, name, vehicle_type_allowed, capacity, price_per_hour, price_per_day)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(input.code.trim().toUpperCase(), input.name.trim(), input.vehicle_type_allowed, input.capacity, input.price_per_hour, input.price_per_day);
+        const z = d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(r.lastInsertRowid) as ParkingZone;
+        enqueueZoneUpsert(d, z, lot, deviceId);
+        return z;
+      })();
+      return ok(zone);
+    } catch (e) {
+      if (e instanceof AppError) throw e;
       throw new AppError('Mã khu đã tồn tại');
     }
   });
@@ -596,18 +613,31 @@ export function registerIpcHandlers(db: AppDb): void {
       }
     }
     if (sets.length === 0) throw new AppError('Không có gì để cập nhật');
-    d.prepare(`UPDATE parking_zones SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
-    const z = d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(id) as ParkingZone | undefined;
-    if (!z) throw new AppError('Không tìm thấy khu vực');
-    return ok(z);
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
+    const zone = d.transaction(() => {
+      d.prepare(`UPDATE parking_zones SET ${sets.join(', ')} WHERE id = ?`).run(...vals, id);
+      const z = d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(id) as ParkingZone | undefined;
+      if (!z) throw new AppError('Không tìm thấy khu vực');
+      enqueueZoneUpsert(d, z, lot, deviceId);
+      return z;
+    })();
+    return ok(zone);
   });
   register(db, 'zones:delete', 'admin', (d, input) => {
     // Guard 1 (spec §c): block when vehicles are still parked.
     const parked = (d.prepare(`SELECT COUNT(*) AS c FROM parking_sessions WHERE zone_id = ? AND status = 'parked'`).get(input.id) as { c: number }).c;
     if (parked > 0) throw new AppError(`Còn ${parked} xe đang đỗ — chuyển xe trước khi xóa`);
+    const deviceId = getOrCreateDeviceId(d);
     try {
-      const r = d.prepare(`DELETE FROM parking_zones WHERE id = ?`).run(input.id);
-      if (r.changes === 0) throw new AppError('Không tìm thấy khu vực');
+      d.transaction(() => {
+        // Spots CASCADE local → enqueue delete trước zone cho server (delete ngược dependency).
+        const spots = d.prepare(`SELECT id FROM parking_spots WHERE zone_id = ?`).all(input.id) as Array<{ id: number }>;
+        for (const s of spots) enqueueSpotDelete(d, s.id, deviceId);
+        const r = d.prepare(`DELETE FROM parking_zones WHERE id = ?`).run(input.id);
+        if (r.changes === 0) throw new AppError('Không tìm thấy khu vực');
+        enqueueZoneDelete(d, input.id, deviceId);
+      })();
       return ok(null);
     } catch (e) {
       if (e instanceof AppError) throw e;
@@ -643,8 +673,16 @@ export function registerIpcHandlers(db: AppDb): void {
       const busy = (d.prepare(`SELECT COUNT(*) AS c FROM parking_sessions WHERE spot_id = ? AND status = 'parked'`).get(input.spot_id) as { c: number }).c;
       if (busy > 0) throw new AppError('Chỗ đang có xe đỗ — không thể đổi trạng thái');
     }
-    d.prepare(`UPDATE parking_spots SET status = ? WHERE id = ?`).run(input.status, input.spot_id);
-    return ok(d.prepare(`SELECT * FROM parking_spots WHERE id = ?`).get(input.spot_id) as ParkingSpot);
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
+    return ok(
+      d.transaction(() => {
+        d.prepare(`UPDATE parking_spots SET status = ? WHERE id = ?`).run(input.status, input.spot_id);
+        const updated = d.prepare(`SELECT * FROM parking_spots WHERE id = ?`).get(input.spot_id) as ParkingSpot;
+        enqueueSpotUpsert(d, updated, lot, deviceId);
+        return updated;
+      })(),
+    );
   });
 
   // ---- sessions: check-in ----
@@ -1110,7 +1148,14 @@ export function registerIpcHandlers(db: AppDb): void {
   register(db, 'vehicles:transfer-owner', 'staff', (d, input) => {
     requireRole('staff');
     requirePerm(d, 'pass_sale');
-    return ok(transferVehicleOwner(d, input));
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
+    const vehicle = d.transaction(() => {
+      const v = transferVehicleOwner(d, input);
+      enqueueVehicleUpsert(d, v, lot, deviceId);
+      return v;
+    })();
+    return ok(vehicle);
   });
 
   // ---- monthly passes ----
@@ -1143,6 +1188,8 @@ export function registerIpcHandlers(db: AppDb): void {
   const sellPass = (d: AppDb, args: { plate: string; vehicle_type: VehicleType; customer_name: string; customer_phone: string; zone_id: number | null; months: 1 | 3 | 6 | 12; start_date: string; payment_method: PaymentMethod; actorId: number }): { pass: MonthlyPass; payment: Payment } => {
     if (!args.customer_name.trim()) throw new AppError('Tên chủ xe là bắt buộc');
     if (![1, 3, 6, 12].includes(args.months)) throw new AppError('Gói vé tháng không hợp lệ');
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     if (args.zone_id !== null) {
       const z = d.prepare(`SELECT id FROM parking_zones WHERE id = ?`).get(args.zone_id) as { id: number } | undefined;
       if (!z) throw new AppError('Không tìm thấy khu vực');
@@ -1206,6 +1253,8 @@ export function registerIpcHandlers(db: AppDb): void {
         .prepare(`INSERT INTO payments (session_id, monthly_pass_id, amount, payment_method, paid_at, received_by, note) VALUES (NULL, ?, ?, ?, ?, ?, ?)`)
         .run(pass.id, price, args.payment_method, nowStr, args.actorId, `Ban ve thang ${code} (${args.months} thang)`);
       const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(pr.lastInsertRowid) as Payment;
+      enqueueVehicleIfNeeded(d, vehicle, lot, deviceId);
+      enqueuePassUpsert(d, pass, lot, deviceId);
       return { pass, payment };
     });
     // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
@@ -1282,6 +1331,8 @@ export function registerIpcHandlers(db: AppDb): void {
     if (!me) throw new AppError('Chưa đăng nhập');
     const reason = input.reason?.trim() ?? '';
     if (reason.length > 500) throw new ValidationError({ reason: ['Lý do tối đa 500 ký tự.'] });
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     if (me.role_name === 'customer') {
       // BE-031 (NEW-QA-D2): fresh-lock — requireCustomer(d) đọc fresh is_active (RV04-01), khóa là văng ngay.
       requireCustomer(d);
@@ -1298,8 +1349,12 @@ export function registerIpcHandlers(db: AppDb): void {
       if (row.status !== 'pending' || norm(row.owner_phone) !== mePhone) {
         throw new AppError('Chỉ được hủy đăng ký đang chờ của bạn');
       }
-      d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, row.id);
-      const p = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(row.id) as MonthlyPass;
+      const p = d.transaction(() => {
+        d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, row.id);
+        const updated = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(row.id) as MonthlyPass;
+        enqueuePassUpsert(d, updated, lot, deviceId);
+        return updated;
+      })();
       return ok(p, reason ? `Đã hủy đăng ký ${p.pass_code} (lý do: ${reason})` : `Đã hủy đăng ký ${p.pass_code}`);
     }
     requireRole('staff');
@@ -1321,6 +1376,7 @@ export function registerIpcHandlers(db: AppDb): void {
       if (p.status === 'pending') {
         d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, p.id);
         const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
+        enqueuePassUpsert(d, pass, lot, deviceId);
         return { pass, refund: null as PassRefund | null };
       }
       // active: bắt buộc lý do (đối soát ca sau).
@@ -1355,6 +1411,7 @@ export function registerIpcHandlers(db: AppDb): void {
       }
       d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason, p.id);
       const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
+      enqueuePassUpsert(d, pass, lot, deviceId);
       return { pass, refund };
     });
     const { pass, refund } = tx();
@@ -1383,6 +1440,8 @@ export function registerIpcHandlers(db: AppDb): void {
     const allowedMethods: PaymentMethod[] = ['cash', 'transfer', 'card', 'e_wallet'];
     const code = (input.pass_code ?? '').trim();
     if (!code) throw new AppError('Mã vé là bắt buộc');
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
 
     const tx = d.transaction(() => {
       const p = d.prepare(`SELECT * FROM monthly_passes WHERE pass_code = ?`).get(code) as MonthlyPass | undefined;
@@ -1423,6 +1482,7 @@ export function registerIpcHandlers(db: AppDb): void {
           .run(p.id, p.price, method, nowStr, me.id, `Thu ve thang ${p.pass_code} tai quay`);
         const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
         const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(pr.lastInsertRowid) as Payment;
+        enqueuePassUpsert(d, pass, lot, deviceId);
         return { out: { pass, payment } satisfies PassConfirmOutput, reason: '' };
       }
       const reason = input.reason?.trim() ?? '';
@@ -1430,6 +1490,7 @@ export function registerIpcHandlers(db: AppDb): void {
       // M4 (BE-027): persist lý do từ chối vào `cancel_reason` để ca sau tra lại.
       d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason || null, p.id);
       const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
+      enqueuePassUpsert(d, pass, lot, deviceId);
       return { out: { pass, payment: null } satisfies PassConfirmOutput, reason };
     });
     const { out, reason } = tx();
@@ -1557,6 +1618,7 @@ export function registerIpcHandlers(db: AppDb): void {
     const vehicleType: VehicleType = m.vehicle_type;
     const custName = (m.customer_name ?? '').trim() || 'Khách mobile';
     const custPhone = m.customer_phone ?? '';
+    const deviceId = getOrCreateDeviceId(d);
     const tx = d.transaction(() => {
       let vehicle = d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined;
       if (!vehicle) {
@@ -1574,7 +1636,10 @@ export function registerIpcHandlers(db: AppDb): void {
            VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)`,
         )
         .run(code, vehicle.id, custName, custPhone, startDate, endDate, price, me.id);
-      return d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
+      const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
+      enqueueVehicleIfNeeded(d, vehicle, lot, deviceId);
+      enqueuePassUpsert(d, pass, lot, deviceId);
+      return pass;
     });
     // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
     const pass = runWithCodeRetry(() => tx(), 'Trùng mã vé — vui lòng thử lại');
@@ -2021,6 +2086,8 @@ export function registerIpcHandlers(db: AppDb): void {
       throw new AppError('Ngày bắt đầu tối đa 60 ngày tới — vui lòng chọn gần hơn.');
     }
     const zoneId = input.zone_id ?? null;
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
 
     const tx = d.transaction(() => {
       // 1. Xe phải tồn tại + thuộc chính mình (verify owner_phone = me.phone).
@@ -2068,7 +2135,10 @@ export function registerIpcHandlers(db: AppDb): void {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
         )
         .run(code, vehicle.id, zoneId, me.full_name.trim(), me.phone ?? '', startDate, endStr, price, me.id);
-      return d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
+      const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
+      enqueueVehicleIfNeeded(d, vehicle, lot, deviceId);
+      enqueuePassUpsert(d, pass, lot, deviceId);
+      return pass;
     });
     // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
     const pass = runWithCodeRetry(() => tx(), 'Trùng mã vé — vui lòng thử lại');
