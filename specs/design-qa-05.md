@@ -159,3 +159,111 @@ Không phát hiện case nửa vời nghiêm trọng. 2 ghi chú nhỏ:
 **Verification: `partially_verified`** (QA tĩnh trên code + spec, 193 mobile /
 181 desktop tests đã xanh theo summary; chưa chạy runtime 2 máy thật nên 3 FAIL
 trên là findings tĩnh chờ confirm live).
+
+---
+
+# QA2 — Phúc tra sửa sync (nối MO-027 / FE-049, ngày 2026-12-05)
+
+> Scope: QA tĩnh, KHÔNG code. Đọc TRỰC TIẾP `./specs/design-qa-05.md` §1–§3
+> (3 FAIL P1/P2a/P3) + `./specs/implementation-summary.md` §FE-049 +
+> `mobile/specs/implementation-summary.md` §MO-027 +
+> `mobile/lib/repos/sync_repo.dart`, `mobile/lib/state/providers.dart`,
+> `mobile/lib/widgets/sync_status.dart`, `mobile/lib/screens/map_screen.dart`,
+> `src/renderer/components/PaymentBlockedBanner.tsx`,
+> `src/renderer/lib/useSyncStatus.ts`, `SessionsPage.tsx`/`AttendancePage.tsx`.
+> Phương pháp: `/impeccable critique` (đối chiếu claim summary ↔ code thật) +
+> `/impeccable audit` (truthfulness/a11y) + `/impeccable clarify` (copy).
+> Không runtime 2 máy thật.
+
+## Verdict tổng: ✅ PASS
+
+4/4 điểm PASS (P1, P2a, P3-desktop, P3-mobile). 3 FAIL vòng trước đã được
+đóng đúng file:dòng. Còn 2 ghi chú nhỏ (không trừ điểm, xem P1-ghi chú +
+P3-mobile-ghi chú).
+
+## P1 — SyncStatusLine trung thực (DS-027 §1 a/a2/b/c) — ✅ PASS
+
+- (a/a2 success giả) **đóng**: `mobile/lib/repos/sync_repo.dart:202-215` —
+  chỉ `at = DateTime.now()` khi `pullOk >= 1` (≥1 collection pull không lỗi);
+  vòng thất bại toàn phần → `SyncResult(offline: true, at: null)`
+  (caller giữ `at` cũ). `_pullAll:821-851` gom `(pulled, ok, failed)`,
+  từng `_pull*` trả `int?` (`null` = fetch lỗi, phân biệt với `0` = không có
+  gì mới) → `failed > 0` phân biệt "kéo về 0 vì lỗi" với "kéo về 0 vì không
+  có gì mới". Claim MO-027 khớp code thật.
+- (b stale time) **đóng**: `mobile/lib/widgets/sync_status.dart:32-39` —
+  `r.at == null` → giữ `at` cũ + `offline: true`; `syncLineText`
+  (`mobile/lib/state/providers.dart:132-141`) offline + at cũ →
+  "Ngoại tuyến (lần cuối lúc HH:MM) — sẽ đồng bộ khi có mạng."
+  (giờ cũ gắn chữ "lúc", không giả vờ vừa xong). Chưa sync → dòng offline.
+- (c pending) **đóng**: `SyncStatus` + `pending/payBlocked`
+  (`providers.dart:113-124`), `pendingOutboxCount()`
+  (`sync_repo.dart:104`, loại `[PERMANENT]`, không throw), 3 call site
+  (`sync_status._refresh`, `app._maybeLaunchSweep`, `customer_more`)
+  đều truyền `pending`/`payBlocked`; text "Còn N thay đổi chưa gửi."
+  (`providers.dart:134`). Mirror desktop `sync:status.pending` đúng đề xuất QA.
+- Ghi chú (không trừ điểm): vòng pull **thành công một phần**
+  (`pullOk ≥ 1` nhưng `failed > 0`) vẫn đóng dấu `at = now` + `offline: false`
+  — `failed` có lưu trong `SyncResult` nhưng `syncLineText` không hiện số
+  collection lỗi. Chấp nhận ở V1 (đúng hợp đồng "≥1 collection không lỗi"),
+  nếu muốn chặt hơn thì thêm "Kéo về thiếu N nhóm" khi `failed > 0`.
+
+## P2a — Giá zone pull 0đ (DS-027 §2a) — ✅ PASS
+
+- `mobile/lib/state/providers.dart:146-149` `zonePriceLabel()`:
+  `pricePerHour <= 0` → "Khu X · Liên hệ quầy" (không render "0₫/giờ");
+  giá dương giữ format `vnd()`.
+- `mobile/lib/screens/map_screen.dart:422-425` sheet chi tiết ô đã dùng
+  helper này (comment MO-027 P2a). Không còn chỗ nào render `0₫/giờ` gây
+  hiểu "miễn phí". Seed local vẫn có giá thật nên chỉ zone pull (giá
+  local-only = 0) mới rơi vào nhánh ẩn — đúng ý đồ QA.
+
+## P3-desktop — Banner `payment_blocked` renderer (DS-027 §3 desktop) — ✅ PASS
+
+- Điểm đặt đúng contract: `SessionsPage.tsx:481-483` (đỉnh màn Thu phí,
+  trên cả 2 tab check-in/out) + `AttendancePage.tsx:382-384` (tab đối soát
+  ca, trên banner "chốt bù"). KHÔNG đặt ở RevenuePage/ManagementReports
+  (read-only hậu kiểm — quyết định đúng, không ồn sai chỗ).
+- `useSyncStatus.ts:50-53` poll 30s cùng nhịp poll sẵn có + skip khi
+  `document.hidden` (không spam IPC); `syncNow` xong refresh cờ ngay
+  (`:71-73`). `blocked = payment_blocked === true`,
+  `reason = payment_block_reason`, `online` đọc từ `sync:status`
+  (`:79-81`) — consume đúng IPC mà QA-1 từng grep 0 match.
+- `PaymentBlockedBanner.tsx`: 5 states — loading (`role="status"`,
+  không đỏ oan boot, `:20-26`) · error (warning + "Thử lại", `:29-41`) ·
+  offline-chưa-blocked (warning "Mất kết nối… vẫn thu tiền bình thường",
+  `:44-52`, đúng tinh thần MO-010 không báo đỏ oan) · blocked (danger
+  `role="alert"`, copy contract "Đồng bộ thanh toán đang tạm giữ{reason} —
+  vẫn thu tiền bình thường, báo kỹ thuật đối soát." + nút "Đồng bộ ngay"
+  `aria-busy`/`aria-label` + kết quả inline `role="status"` + "Kiểm tra
+  lại trạng thái", `:57-93`) · unblocked ẩn hẳn (`:55`, không banner xanh
+  ồn). Copy trung thực "vẫn thu tiền bình thường" — không chặn quầy sai
+  như gate. A11y: `role="alert/status"`, `aria-busy`, label nút đầy đủ.
+
+## P3-mobile — Gate lite lộ ra UI + persist (DS-027 §3 mobile) — ✅ PASS
+
+- Persist **có thật**: `_get/_setPayBlockedFlag`
+  (`mobile/lib/repos/sync_repo.dart:115-136`, cờ `sync_kv.pay_blocked`,
+  idempotent, không throw); `_pushAll:257-294` khóa khi 3 lỗi payment
+  liên tiếp + lưu cờ, mở khi 1 payment qua + xóa cờ. Không còn reset im
+  lặng sang vòng sau (đúng MO-026 giới hạn 6 đã tự khai).
+- Lộ ra UI: `SyncResult.payBlocked` (`:1786-1805`) → `SyncStatus.payBlocked`
+  (`providers.dart:113-124`) → `SyncStatusLine` dòng vàng
+  (`sync_status.dart:58-65`, `AppColors.warningText` trong tokens, không
+  màu ngoài hệ): "… Thanh toán tạm giữ đồng bộ — báo quầy."
+- Ghi chú (không trừ điểm): dòng vàng dùng chung `syncLineText` (giờ +
+  pending) rồi nối thêm cảnh báo — khi gate khóa lúc offline + at cũ thì
+  text hơi dài ("Ngoại tuyến (lần cuối lúc HH:MM)… Còn N… Thanh toán tạm
+  giữ…"). Vẫn đọc được, vẫn đúng tone; V1 chấp nhận.
+
+## Bảng tổng hợp QA2
+
+| Điểm | Verdict | File:dòng chính |
+|------|---------|-----------------|
+| P1 SyncStatusLine trung thực | ✅ PASS | `mobile/lib/repos/sync_repo.dart:202-215`; `mobile/lib/widgets/sync_status.dart:32-39`; `mobile/lib/state/providers.dart:132-141` |
+| P2a giá zone pull 0đ | ✅ PASS | `mobile/lib/state/providers.dart:146-149`; `mobile/lib/screens/map_screen.dart:424` |
+| P3-desktop banner payment_blocked | ✅ PASS | `src/renderer/components/PaymentBlockedBanner.tsx`; `src/renderer/lib/useSyncStatus.ts`; `SessionsPage.tsx:483`; `AttendancePage.tsx:384` |
+| P3-mobile gate lộ UI + persist | ✅ PASS | `mobile/lib/repos/sync_repo.dart:115-136,257-294`; `mobile/lib/widgets/sync_status.dart:58-65` |
+
+**Verification: `partially_verified`** (QA tĩnh claim↔code khớp 100%, FE-049
+`tsc` + vite build xanh + MO-027 201 tests xanh theo summary; chưa chạy
+runtime 2 máy + click-through Electron/máy thật).
