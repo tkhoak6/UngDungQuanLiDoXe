@@ -1529,3 +1529,61 @@ DB packaged app nằm ở `<userData>/parking.db`.
   đối soát). QA tay: check-in→check-out→`sync:now` → 1 session + 1 payment; ngắt mạng giữa
   create payment→bật mạng → không trùng; sửa số tiền server → đỏ gate. **Status: verified**
   (typecheck + suite xanh).
+
+## BE-046 — PULL reservations từ mobile (Phase D3.5, nối BE-045/D3)
+
+> Scope `src/main/*`, `src/shared/*`; KHÔNG migration; KHÔNG đụng renderer/mobile/server;
+> KHÔNG đổi luồng đặt chỗ local, KHÔNG đổi luồng vé mobile (tab "Vé từ mobile" + import
+> tay giữ nguyên); out-of-scope shifts/attendance. Desktop đã PUSH reservations (D3 commit
+> aec5b5f) nhưng chưa PULL — khách đặt chỗ trên điện thoại thì quầy không thấy.
+
+- `src/main/sync-engine.ts`: thêm pull reservations (sau zones/spots, đúng thứ tự §2.4):
+  `SYNC_PULL_ENTITIES_D35 = ['zones','spots','reservations']` (D1 giữ nguyên cho compat);
+  `PbReservationRecord` + `upsertPulledReservation` (idempotent qua `sync_idmap` + LWW §2.3):
+  - Map status PULL riêng `pbReservationStatusToLocalPull`: `pending/confirmed → pending`
+    (**lệch `pbReservationStatusToLocal` trong pb-client.ts** map confirmed→active — PULL
+    chủ đích về `pending` vì check-in chỉ nhận mã `pending`, để quầy check-in được ngay),
+    `checked_in → completed` (mobile đã dùng → terminal), `cancelled/no_show` giữ.
+    Enum lạ → `skipped-invalid` (không throw, không vỡ worker).
+  - `reserved_from/to` (ISO PB `"…Z"` hoặc wall) → `date/start/end` + `expires_at` = giờ kết
+    thúc + 20p (tràn ngày khi qua đêm, khớp local); duration ngoài 15p–4h hoặc `to<=from`
+    → `skipped-invalid` (tránh rớt CHECK local lúc INSERT).
+  - Zone cha chưa map → `skipped-no-parent` (retry batch sau, §2.4); spot optional —
+    chưa map/khác zone/không trống → `NULL` zone-only (check-in auto-pick được).
+  - **Chống trùng**: local đã có row `pending`/`active` cùng zone + cùng biển + khung giờ
+    **chồng lấn** → `skipped-duplicate`, **giữ bản local** (không tạo bản sao, không ghi
+    idmap — pull sau vẫn detect lại). Tiếp giáp (10:00 vs 08:00–10:00), khác zone, hoặc
+    local đã cancelled → vẫn insert (không false-positive). Action mới trong `PullAction`.
+  - **Xe chưa có → TẠO vehicle tối thiểu** (chọn phương án này, ghi rõ): biển chuẩn hóa,
+    `vehicle_type` từ server (lạ → `motorbike`), `owner_*` = `guest_*` snapshot — nhờ đó
+    đối soát SĐT M2 ở check-in qua ngay không cần nhập tay. Xe đã có → tái dùng.
+  - `user_id` (NOT NULL FK): khớp user local theo SĐT (`phone`/`username`) khi mobile trùng
+    tài khoản đã đăng ký; nếu không → **user shell dùng chung `mobile-sync`** (customer,
+    `is_active=0`, `password_hash='PB_SYNC_NO_LOGIN'`, `phone=NULL` — KHÔNG squat SĐT nên
+    đăng ký local sau không đụng UNIQUE).
+  - Mã local `R-YYYYMMDD-####` sinh bằng COUNT + skip mã tồn tại (>9999 → invalid).
+    Chỉ giữ ô (`reserved`) khi status pull là `pending` + ô mapped còn trống đúng zone.
+  - UPDATE path: LWW; **`completed` local là terminal** (xe đã vào bãi) → pull KHÔNG bao
+    giờ ghi đè (`skipped-lww`); remote mới hơn (mobile hủy) → update + nhả ô về `available`.
+- `src/main/sync-worker.ts`: vòng pull chạy `SYNC_PULL_ENTITIES_D35` (collection
+  `reservations` + filter lot + `updated >= last_pull`, cập nhật `last_pull` khi max đổi);
+  `SyncRunResult.pulled.reservations`; message thêm số đặt chỗ.
+- `src/main/ipc-handlers.ts`: `sync:status` → `last_pull` thêm `reservations`
+  (badge/đối soát thấy con trỏ pull đặt chỗ).
+- `src/shared/types.ts`: `SyncNowOutput.pulled` += `reservations`; comment sync D3.5.
+- Tab "Vé từ mobile" + import tay: giữ nguyên (luồng vé tháng BE-040 không đụng).
+- Test mới `src/main/sync-reservations-pull.spec.ts` (24): map status (confirmed→pending,
+  checked_in→completed), parse ISO/wall + split qua đêm + từ chối khung lạ, insert đủ +
+  **mô phỏng đúng guards `sessions:check-in`** (plate/phone/date/expires/zone/spot) qua hết
+  bằng giờ thật (có nhánh qua đêm chống flake nửa đêm), idempotent cùng record, link user
+  trùng SĐT, tái dùng xe, chống trùng chồng lấn/tiếp giáp/khác-zone/cancelled, LWW local-mới-hơn/
+  remote-hủy-nhả-ô/completed-terminal/echo, invalid (thiếu biển/khung đảo/status lạ/id rỗng/
+  zone-chưa-map), spot-chưa-map → zone-only + auto-pick, worker e2e (filter chứa lot,
+  `pulled={zones:1,spots:1,reservations:1}`, `last_pull` reservations, row dùng check-in được).
+- ### Verification (BE-046): `npx tsc --noEmit` → **pass**; `npm run test` full suite →
+  **181/181 pass** (15 files, gồm spec mới 24). Chưa chạy runtime 2 máy PB thật (cần lot
+  staging + mobile POST reservation thật). QA tay: mobile đặt chỗ → quầy `sync:now` →
+  `reservations:today` thấy mã → check-in bằng mã được ngay; đặt trùng khung ở quầy trước
+  → pull không tạo bản sao (log `skipped-duplicate`); mobile hủy → `sync:now` → local
+  `cancelled` + ô trả về `available`. **Status: verified** (typecheck + suite xanh;
+  chỉ chưa test 2 máy + GUI click-through).

@@ -15,12 +15,14 @@ import { getOrCreateDeviceId } from './sync-device';
 import { syncLogEvent } from './sync-logger';
 import { pushOutboxOnce, type PushDeps } from './sync-push';
 import {
-  SYNC_PULL_ENTITIES_D1,
+  SYNC_PULL_ENTITIES_D35,
   getLastPull,
   getPendingCount,
   setLastPull,
+  upsertPulledReservation,
   upsertPulledSpot,
   upsertPulledZone,
+  type PbReservationRecord,
   type PbSpotRecord,
   type PbZoneRecord,
   type PullAction,
@@ -34,7 +36,7 @@ export interface SyncRunResult {
   ran: boolean;
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string;
-  pulled?: { zones: number; spots: number };
+  pulled?: { zones: number; spots: number; reservations: number };
   pushed?: {
     zones: number;
     spots: number;
@@ -227,15 +229,17 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
   const deviceId = getOrCreateDeviceId(db);
 
   try {
-    const pulled = { zones: 0, spots: 0 };
-    for (const entity of SYNC_PULL_ENTITIES_D1) {
+    const pulled = { zones: 0, spots: 0, reservations: 0 };
+    for (const entity of SYNC_PULL_ENTITIES_D35) {
       const since = getLastPull(db, entity);
       const timeFilter = since ? `updated >= "${since.replace(/"/g, '\\"')}" && ` : '';
-      const items = await deps.listCollection(
-        db,
-        entity === 'zones' ? PB_COLLECTIONS.zones : PB_COLLECTIONS.spots,
-        `${timeFilter}(${lotFilter})`,
-      );
+      const collection =
+        entity === 'zones'
+          ? PB_COLLECTIONS.zones
+          : entity === 'spots'
+            ? PB_COLLECTIONS.spots
+            : PB_COLLECTIONS.reservations;
+      const items = await deps.listCollection(db, collection, `${timeFilter}(${lotFilter})`);
       let max: string | null = since;
       for (const raw of items) {
         const remoteId = typeof raw.id === 'string' ? raw.id : '';
@@ -244,12 +248,17 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
           const r = upsertPulledZone(db, raw as unknown as PbZoneRecord, deviceId);
           action = r.action;
           if (action === 'inserted' || action === 'updated') pulled.zones += 1;
-        } else {
+        } else if (entity === 'spots') {
           const r = upsertPulledSpot(db, raw as unknown as PbSpotRecord, deviceId);
           action = r.action;
           if (action === 'inserted' || action === 'updated' || action === 'updated-derived') {
             pulled.spots += 1;
           }
+        } else {
+          // D3.5 (BE-046): đặt chỗ từ mobile → local, dùng được ngay ở check-in.
+          const r = upsertPulledReservation(db, raw as unknown as PbReservationRecord, deviceId);
+          action = r.action;
+          if (action === 'inserted' || action === 'updated') pulled.reservations += 1;
         }
         syncLogEvent(db, entity, remoteId || '?', action);
         max = maxUpdated(max, raw.updated);
@@ -282,12 +291,13 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
 
     markRun(null);
     const totalPushed = pushed?.total ?? 0;
+    const pulledTotal = pulled.zones + pulled.spots + pulled.reservations;
     return {
       ran: true,
       reason: 'ok',
       message:
-        (pulled.zones + pulled.spots > 0
-          ? `Đồng bộ xong (${pulled.zones} khu, ${pulled.spots} chỗ).`
+        (pulledTotal > 0
+          ? `Đồng bộ xong (${pulled.zones} khu, ${pulled.spots} chỗ, ${pulled.reservations} đặt chỗ).`
           : 'Đã đồng bộ — không có gì mới.') + (totalPushed > 0 ? ` Đã đẩy ${totalPushed} thay đổi.` : ''),
       pulled,
       pushed,

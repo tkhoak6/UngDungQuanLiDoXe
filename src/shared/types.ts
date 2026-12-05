@@ -1096,8 +1096,8 @@ export interface NotifyTestOutput {
   deferred: NotifyFireItem[]; // bị hoãn tới 06:05 (E1/E4 trong quiet-hours)
 }
 
-// ---- Sync nền 2 chiều desktop ↔ PocketBase (BE-043 Phase BE-D1, pb-sync-plan.md §3) ----
-// D1 chỉ pull read-only `zones`/`spots` + giữ outbox/idmap; push nghiệp vụ để D2–D4.
+// ---- Sync nền 2 chiều desktop ↔ PocketBase (BE-043 Phase BE-D1 + BE-046 D3.5, pb-sync-plan.md §3) ----
+// Pull: zones/spots (D1) + reservations từ mobile (D3.5); push nghiệp vụ D2–D3.
 // `sync:status` public (badge offline); `sync:now` staff (chạy 1 vòng tay).
 
 /** Trạng thái nền sync cho IPC `sync:status` (không chứa secret/payload). */
@@ -1119,7 +1119,7 @@ export interface SyncNowOutput {
   ran: boolean; // false = bỏ qua (offline/chưa cấu hình lot)
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string; // câu tiếng Việt render trực tiếp
-  pulled?: { zones: number; spots: number }; // số row đã insert/update local
+  pulled?: { zones: number; spots: number; reservations: number }; // số row đã insert/update local (D3.5 BE-046: + đặt chỗ từ mobile)
   pushed?: {
     // D2 reference data + D3 transaction data đã đẩy server
     zones: number;

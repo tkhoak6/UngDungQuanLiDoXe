@@ -362,7 +362,7 @@ describe('push gate + worker skip (BE-D1)', () => {
     });
     expect(r.ran).toBe(true);
     expect(r.reason).toBe('ok');
-    expect(r.pulled).toEqual({ zones: 1, spots: 1 });
+    expect(r.pulled).toEqual({ zones: 1, spots: 1, reservations: 0 });
     expect(r.pending).toBe(0);
     expect(getLastPull(db, 'zones')).toBe('2026-12-05 09:00:00.000Z');
     expect(getLastPull(db, 'spots')).toBe('2026-12-05 09:01:00.000Z');

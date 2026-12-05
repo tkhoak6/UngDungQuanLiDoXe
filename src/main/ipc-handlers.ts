@@ -545,7 +545,7 @@ export function registerIpcHandlers(db: AppDb): void {
     }
     const info = getWorkerInfo();
     const last_pull: Record<string, string | null> = {};
-    for (const e of ['zones', 'spots'] as const) {
+    for (const e of ['zones', 'spots', 'reservations'] as const) {
       try {
         last_pull[e] = getLastPull(d, e);
       } catch {

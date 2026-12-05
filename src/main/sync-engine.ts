@@ -7,14 +7,26 @@
 //   session parked) → giữ 'occupied' local, không tin LWW khi server báo khác.
 // - KHÔNG hook write path nghiệp vụ (D2–D4 làm sau); file này thuần + test được.
 import type { AppDb } from './db';
-import type { SpotStatus, ZoneVehicleAllowed } from '../shared/types';
+import type {
+  Reservation,
+  ReservationStatus,
+  SpotStatus,
+  ZoneVehicleAllowed,
+} from '../shared/types';
 import { deviceShortId } from './sync-device';
+import { localAddDays } from './localtime';
 
 /** Ngưỡng đồng hồ lệch: chênh dưới mức này → server thắng (§2.3). */
 export const LWW_SKEW_MS = 60_000;
 
 /** Entities D1 pull (thứ tự §2.4: zones trước để spots đủ FK cha). */
 export const SYNC_PULL_ENTITIES_D1 = ['zones', 'spots'] as const;
+
+/**
+ * Entities pull D3.5 (BE-046): D1 + `reservations` (cuối — zone/spot cha đã đủ
+ * map local trước khi upsert con, đúng thứ tự §2.4).
+ */
+export const SYNC_PULL_ENTITIES_D35 = ['zones', 'spots', 'reservations'] as const;
 
 export type LwwWinner = 'local' | 'remote';
 
@@ -183,6 +195,7 @@ export type PullAction =
   | 'skipped-echo'
   | 'skipped-lww'
   | 'skipped-no-parent' // spots: zone cha chưa map (để lại, batch sau retry §2.4)
+  | 'skipped-duplicate' // reservations D3.5: local đã có cùng biển + khung giờ chồng lấn → giữ bản local
   | 'skipped-invalid';
 
 export interface PullResult {
@@ -351,4 +364,396 @@ function applySpotUpdate(
     return { action: 'skipped-invalid', localId };
   }
   return { action: 'updated', localId };
+}
+
+// ---------------------------------------------------------------- pull reservations (D3.5, BE-046) ---
+// Desktop đã PUSH reservations (D3) nhưng chưa PULL — khách đặt chỗ trên điện
+// thoại thì quầy không thấy. Worker pull `reservations` (filter lot + updated,
+// §2.4) rồi upsert local qua sync_idmap + LWW §2.3, để dùng được NGAY ở luồng
+// check-in hiện tại (`sessions:check-in` + `reservations:today`, KHÔNG sửa IPC cũ).
+//
+// Quyết định thiết kế (ghi rõ theo hợp đồng):
+// 1. `confirmed` (server) → `pending` local (KHÁC `pbReservationStatusToLocal`
+//    trong pb-client.ts map confirmed→active): local chỉ check-in được mã
+//    `pending` (handler từ chối non-pending), nên pending/confirmed đều về
+//    pending để quầy check-in ngay. `checked_in` → `completed` (mobile đã dùng
+//    → terminal, quầy không check-in lại).
+// 2. Xe/biển chưa có local → TẠO vehicle tối thiểu (license_plate chuẩn hóa,
+//    vehicle_type từ server, owner = guest_* snapshot). Nhờ đó check-in đối
+//    soát SĐT (M2) qua được ngay mà không cần quầy nhập tay trước.
+// 3. user_id (NOT NULL FK): khớp user local theo SĐT (phone/username) khi mobile
+//    trùng tài khoản đã đăng ký; nếu không → 1 user shell DÙNG CHUNG
+//    `mobile-sync` (customer, is_active=0, password_hash unusable, phone NULL —
+//    KHÔNG squat SĐT để đăng ký local sau không đụng UNIQUE).
+// 4. Chống trùng: local đã có row `pending`/`active` cùng zone + cùng biển +
+//    khung giờ CHỒNG LẤN → `skipped-duplicate`, giữ bản local (không tạo bản
+//    sao, không ghi idmap — lần pull sau (nếu remote update) vẫn detect lại).
+// 5. Trạng thái terminal local `completed` (xe đã vào bãi) → pull KHÔNG bao giờ
+//    ghi đè (kể cả remote mới hơn): `skipped-lww`.
+
+export interface PbReservationRecord {
+  id: string;
+  parking_lot?: unknown;
+  reserved_from?: unknown;
+  reserved_to?: unknown;
+  status?: unknown;
+  vehicle_type?: unknown;
+  license_plate?: unknown;
+  guest_name?: unknown;
+  guest_phone?: unknown;
+  zone?: unknown; // relation: id string hoặc object {id}
+  spot?: unknown; // relation: id string hoặc object {id}
+  note?: unknown;
+  updated?: unknown;
+}
+
+/** Username user shell dùng chung cho đặt chỗ mobile không khớp user local. */
+export const PULL_RESERVATION_FALLBACK_USER = 'mobile-sync';
+
+/**
+ * Status server → local cho PULL (lệch pb-client ở `confirmed`: về `pending`
+ * để check-in được ngay — xem quyết định #1 ở trên).
+ * Trả null khi enum lạ → caller `skipped-invalid`.
+ */
+export function pbReservationStatusToLocalPull(s: unknown): ReservationStatus | null {
+  switch (typeof s === 'string' ? s.trim() : '') {
+    case 'pending':
+    case 'confirmed':
+      return 'pending';
+    case 'checked_in':
+      return 'completed';
+    case 'cancelled':
+      return 'cancelled';
+    case 'no_show':
+      return 'expired';
+    default:
+      return null;
+  }
+}
+
+/** 'HH:mm' → phút từ 00:00 (NaN khi sai format). */
+function pullToMinutes(hhmm: string): number {
+  const m = /^(\d{2}):(\d{2})$/.exec(hhmm);
+  if (!m) return NaN;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/**
+ * Chuẩn hóa datetime server về 'YYYY-MM-DD HH:mm:ss'.
+ * Chấp nhận 'YYYY-MM-DD HH:mm(:ss)(.SSS)(Z)' và ISO 'T...Z' (PB trả về).
+ * Trả null khi không parse được.
+ */
+export function normalizePullDateTime(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim().replace('T', ' ');
+  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})(?::(\d{2}))?/.exec(t);
+  if (!m) return null;
+  return `${m[1]} ${m[2]}:${m[3] ?? '00'}`;
+}
+
+/** Biển số chuẩn hóa như check-in (UPPERCASE, strip space — không throw). */
+export function normalizePullPlate(v: unknown): string {
+  return (typeof v === 'string' ? v : '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+/** Đọc relation id (string hoặc {id}) — cùng pattern spotZoneRemoteIdOf. */
+function pullRelationIdOf(v: unknown): string {
+  if (typeof v === 'string') return v.trim();
+  if (v !== null && typeof v === 'object' && typeof (v as { id?: unknown }).id === 'string') {
+    return ((v as { id: string }).id ?? '').trim();
+  }
+  return '';
+}
+
+export interface ReservationWindowLocal {
+  date: string; // NGÀY BẮT ĐẦU (= date part của reserved_from)
+  start: string; // 'HH:mm'
+  end: string; // 'HH:mm' (end <= start = qua đêm — cùng quy ước local)
+  expiresAt: string; // reserved_to + 20p (wall local, khớp expires_at local)
+  from: string; // 'YYYY-MM-DD HH:mm:ss' (= reserved_from)
+  to: string; // 'YYYY-MM-DD HH:mm:ss' (= reserved_to)
+}
+
+/**
+ * Tách khung server (reserved_from/to) về field local.
+ * Trả null khi: giờ hỏng, from >= to, `start === end` (CHECK local cấm),
+ * duration ngoài 15p–4h (CHECK local `BETWEEN 900 AND 14400` — mobile ghi trực
+ * tiếp PB có thể tạo khung lạ, từ chối sớm thay vì rớt CHECK lúc INSERT).
+ */
+export function splitReservationWindow(from: string, to: string): ReservationWindowLocal | null {
+  const dateM = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/.exec(from);
+  const toM = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/.exec(to);
+  if (!dateM || !toM) return null;
+  const date = dateM[1];
+  const start = dateM[2];
+  const end = toM[2];
+  if (to <= from || start === end) return null;
+  // Duration theo wall-clock (giống reservationDurationMin ở ipc-handlers).
+  let dur = pullToMinutes(end) - pullToMinutes(start);
+  if (!Number.isFinite(dur)) return null;
+  if (dur <= 0) dur += 24 * 60;
+  if (dur < 15 || dur > 240) return null;
+  // expires_at local = giờ KẾT THÚC + 20p (tự tràn ngày khi qua đêm).
+  let total = pullToMinutes(end) + 20;
+  let expDate = to.slice(0, 10);
+  if (total >= 24 * 60) {
+    total -= 24 * 60;
+    expDate = localAddDays(expDate, 1);
+  }
+  const expiresAt = `${expDate} ${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}:00`;
+  return { date, start, end, expiresAt, from, to };
+}
+
+/** Khung wall local của 1 row reservations (phục vụ check chồng lấn). */
+function localWindowOf(r: { date: string; start_time: string; end_time: string }): {
+  from: string;
+  to: string;
+} {
+  const from = `${r.date} ${r.start_time}:00`;
+  const toDate = r.end_time > r.start_time ? r.date : localAddDays(r.date, 1);
+  return { from, to: `${toDate} ${r.end_time}:00` };
+}
+
+function windowsOverlap(aFrom: string, aTo: string, bFrom: string, bTo: string): boolean {
+  return aFrom < bTo && bFrom < aTo;
+}
+
+/**
+ * Tìm row local `pending`/`active` cùng zone + cùng biển có khung giờ chồng lấn
+ * (chống trùng D3.5 — mobile đặt lại khung đã giữ ở quầy).
+ */
+function findOverlappingLocal(
+  db: AppDb,
+  zoneLocalId: number,
+  plate: string,
+  from: string,
+  to: string,
+  excludeId: number | null,
+): { id: number } | undefined {
+  const rows = db
+    .prepare(
+      `SELECT id, date, start_time, end_time FROM reservations
+        WHERE zone_id = ? AND license_plate = ? AND status IN ('pending', 'active')`,
+    )
+    .all(zoneLocalId, plate) as Array<{ id: number; date: string; start_time: string; end_time: string }>;
+  for (const r of rows) {
+    if (excludeId !== null && r.id === excludeId) continue;
+    const w = localWindowOf(r);
+    if (windowsOverlap(from, to, w.from, w.to)) return { id: r.id };
+  }
+  return undefined;
+}
+
+/** Khớp user local theo SĐT, nếu không → user shell dùng chung (quyết định #3). */
+function ensurePullUser(db: AppDb, guestPhone: string, guestName: string): number {
+  if (guestPhone) {
+    const found = db
+      .prepare(`SELECT id FROM users WHERE phone = ? OR username = ?`)
+      .get(guestPhone, guestPhone) as { id: number } | undefined;
+    if (found) return found.id;
+  }
+  const fb = db
+    .prepare(`SELECT id FROM users WHERE username = ?`)
+    .get(PULL_RESERVATION_FALLBACK_USER) as { id: number } | undefined;
+  if (fb) return fb.id;
+  const role = db.prepare(`SELECT id FROM roles WHERE name = 'customer'`).get() as
+    | { id: number }
+    | undefined;
+  if (!role) throw new Error('SYNC_PULL_NO_CUSTOMER_ROLE');
+  const r = db
+    .prepare(
+      `INSERT INTO users (username, password_hash, full_name, phone, role_id, is_active)
+       VALUES (?, 'PB_SYNC_NO_LOGIN', ?, NULL, ?, 0)`,
+    )
+    .run(
+      PULL_RESERVATION_FALLBACK_USER,
+      (guestName || 'Khách mobile (sync)').slice(0, 200),
+      role.id,
+    );
+  return Number(r.lastInsertRowid);
+}
+
+/** Tìm xe theo biển, chưa có → tạo vehicle tối thiểu (quyết định #2). */
+function ensurePullVehicle(
+  db: AppDb,
+  plate: string,
+  vehicleType: 'car' | 'motorbike',
+  ownerName: string,
+  ownerPhone: string,
+): number {
+  const found = db.prepare(`SELECT id FROM vehicles WHERE license_plate = ?`).get(plate) as
+    | { id: number }
+    | undefined;
+  if (found) return found.id;
+  const r = db
+    .prepare(
+      `INSERT INTO vehicles (license_plate, vehicle_type, owner_name, owner_phone)
+       VALUES (?, ?, ?, ?)`,
+    )
+    .run(plate, vehicleType, ownerName.slice(0, 100), ownerPhone.slice(0, 20));
+  return Number(r.lastInsertRowid);
+}
+
+/**
+ * Sinh mã local `R-YYYYMMDD-####` theo date (COUNT + skip mã đã tồn tại).
+ * Trả null khi ngày đầy (>9999 mã — không thực tế, từ chối thay vì vỡ GLOB).
+ */
+function genPullReservationCode(db: AppDb, date: string): string | null {
+  const compact = date.replace(/-/g, '');
+  let n = (db.prepare(`SELECT COUNT(*) AS c FROM reservations WHERE date = ?`).get(date) as { c: number }).c + 1;
+  for (let i = 0; i < 100; i++) {
+    if (n > 9999) return null;
+    const code = `R-${compact}-${String(n).padStart(4, '0')}`;
+    const dup = db.prepare(`SELECT 1 FROM reservations WHERE code = ?`).get(code);
+    if (!dup) return code;
+    n += 1;
+  }
+  return null;
+}
+
+/**
+ * Upsert 1 reservation pull về (idempotent — chạy lại cùng snapshot không đổi
+ * DB sau lần 1, trừ khi LWW cho remote thắng). Row tạo ra thỏa mọi guard của
+ * `sessions:check-in` (pending + đúng biển/SĐT/ngày/zone + spot reserved) nên
+ * quầy check-in được ngay, KHÔNG sửa IPC cũ.
+ */
+export function upsertPulledReservation(
+  db: AppDb,
+  remote: PbReservationRecord,
+  deviceId: string,
+): PullResult {
+  const remoteId = toStr(remote.id).trim();
+  if (!remoteId) return { action: 'skipped-invalid', localId: null };
+  const mappedId = findLocalId(db, 'reservations', remoteId);
+  if (isEchoRecord(remote.note, deviceId)) return { action: 'skipped-echo', localId: mappedId };
+
+  const localStatus = pbReservationStatusToLocalPull(remote.status);
+  if (!localStatus) return { action: 'skipped-invalid', localId: mappedId };
+
+  const plate = normalizePullPlate(remote.license_plate);
+  if (plate.length < 2) return { action: 'skipped-invalid', localId: mappedId };
+
+  const from = normalizePullDateTime(remote.reserved_from);
+  const to = normalizePullDateTime(remote.reserved_to);
+  if (!from || !to) return { action: 'skipped-invalid', localId: mappedId };
+  const win = splitReservationWindow(from, to);
+  if (!win) return { action: 'skipped-invalid', localId: mappedId };
+
+  const zoneRemoteId = pullRelationIdOf(remote.zone);
+  const zoneLocalId = zoneRemoteId ? findLocalId(db, 'zones', zoneRemoteId) : null;
+  if (zoneLocalId === null) return { action: 'skipped-no-parent', localId: mappedId };
+
+  const spotRemoteId = pullRelationIdOf(remote.spot);
+  const spotMapped = spotRemoteId ? findLocalId(db, 'spots', spotRemoteId) : null;
+
+  const vehicleType: 'car' | 'motorbike' = remote.vehicle_type === 'car' ? 'car' : 'motorbike';
+  const guestPhone = toStr(remote.guest_phone).trim().slice(0, 20);
+  const guestName = toStr(remote.guest_name).trim().slice(0, 100);
+
+  // ---- UPDATE path (đã có idmap) ----
+  if (mappedId !== null) {
+    const cur = db.prepare(`SELECT * FROM reservations WHERE id = ?`).get(mappedId) as
+      | Reservation
+      | undefined;
+    if (!cur) {
+      // Map treo (row local bị xóa tay) → xóa map, làm lại như mới (đúng 1 lần).
+      db.prepare(`DELETE FROM sync_idmap WHERE entity = 'reservations' AND remote_id = ?`).run(remoteId);
+      return upsertPulledReservation(db, remote, deviceId);
+    }
+    // Terminal local: xe đã vào bãi → KHÔNG bao giờ ghi đè (quyết định #5).
+    if (cur.status === 'completed') return { action: 'skipped-lww', localId: mappedId };
+    const winner = resolveLww(cur.updated_at, toStr(remote.updated), deviceId, extractDevTag(remote.note));
+    if (winner === 'local') return { action: 'skipped-lww', localId: mappedId };
+
+    // Spot mới chỉ giữ khi còn pending + ô mapped còn trống đúng zone.
+    let newSpot: number | null = null;
+    if (localStatus === 'pending' && spotMapped !== null) {
+      const s = db.prepare(`SELECT status, zone_id FROM parking_spots WHERE id = ?`).get(spotMapped) as
+        | { status: string; zone_id: number }
+        | undefined;
+      if (s && s.status === 'available' && s.zone_id === zoneLocalId) newSpot = spotMapped;
+    }
+    const vehicleId = ensurePullVehicle(db, plate, vehicleType, guestName, guestPhone);
+    db.prepare(
+      `UPDATE reservations SET vehicle_id = ?, license_plate = ?, customer_phone = ?,
+        zone_id = ?, spot_id = ?, date = ?, start_time = ?, end_time = ?,
+        status = ?, expires_at = ? WHERE id = ?`,
+    ).run(
+      vehicleId,
+      plate,
+      guestPhone,
+      zoneLocalId,
+      newSpot,
+      win.date,
+      win.start,
+      win.end,
+      localStatus,
+      win.expiresAt,
+      mappedId,
+    );
+    // Bookkeeping chỗ: nhả ô cũ khi rời pending/đổi ô; giữ ô mới khi pending.
+    if (cur.spot_id !== null && (localStatus !== 'pending' || cur.spot_id !== newSpot)) {
+      db.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`).run(
+        cur.spot_id,
+      );
+    }
+    if (newSpot !== null && newSpot !== cur.spot_id) {
+      db.prepare(`UPDATE parking_spots SET status = 'reserved' WHERE id = ? AND status = 'available'`).run(
+        newSpot,
+      );
+    }
+    return { action: 'updated', localId: mappedId };
+  }
+
+  // ---- INSERT path: chống trùng plate + khung giờ chồng lấn (quyết định #4) ----
+  const dup = findOverlappingLocal(db, zoneLocalId, plate, win.from, win.to, null);
+  if (dup) return { action: 'skipped-duplicate', localId: dup.id };
+
+  const userId = ensurePullUser(db, guestPhone, guestName);
+  const vehicleId = ensurePullVehicle(db, plate, vehicleType, guestName, guestPhone);
+  const code = genPullReservationCode(db, win.date);
+  if (!code) return { action: 'skipped-invalid', localId: null };
+
+  // Chỉ giữ ô khi đặt còn hiệu lực (pending) + ô mapped còn trống đúng zone.
+  let spotId: number | null = null;
+  if (localStatus === 'pending' && spotMapped !== null) {
+    const s = db.prepare(`SELECT status, zone_id FROM parking_spots WHERE id = ?`).get(spotMapped) as
+      | { status: string; zone_id: number }
+      | undefined;
+    if (s && s.status === 'available' && s.zone_id === zoneLocalId) spotId = spotMapped;
+  }
+  try {
+    const r = db
+      .prepare(
+        `INSERT INTO reservations
+          (code, user_id, vehicle_id, license_plate, customer_phone, zone_id, spot_id,
+           date, start_time, end_time, status, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        code,
+        userId,
+        vehicleId,
+        plate,
+        guestPhone,
+        zoneLocalId,
+        spotId,
+        win.date,
+        win.start,
+        win.end,
+        localStatus,
+        win.expiresAt,
+      );
+    const id = Number(r.lastInsertRowid);
+    if (spotId !== null) {
+      db.prepare(`UPDATE parking_spots SET status = 'reserved' WHERE id = ? AND status = 'available'`).run(
+        spotId,
+      );
+    }
+    saveIdmap(db, 'reservations', id, remoteId);
+    return { action: 'inserted', localId: id };
+  } catch (e) {
+    if (!(e instanceof Error) || !/UNIQUE|CHECK/i.test(e.message)) throw e;
+    return { action: 'skipped-invalid', localId: null };
+  }
 }
