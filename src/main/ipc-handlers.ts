@@ -31,6 +31,9 @@ import {
   withPbTimeout,
 } from './remote-passes';
 import { getPbClient, pbGetStatus, PB_COLLECTIONS, PbNoFallbackError, pbTestConnection } from './pb-client';
+import { getOrCreateDeviceId } from './sync-device';
+import { getLastPull, getPendingCount } from './sync-engine';
+import { getWorkerInfo, runSyncOnce } from './sync-worker';
 import { calculateFee, calculatePassPrice } from './fee-calculator';
 // BE-038 (payment-upgrade.md §1 + §3 BE-6 option B): BE build payload EMVCo
 // VietQR trả kèm preview-fee — FE chỉ render, không nhúng logic EMVCo.
@@ -118,6 +121,8 @@ import {
   type StaffPermissions,
   type StaffProfileUpdateInput,
   type StaffSelfProfile,
+  type SyncNowOutput,
+  type SyncStatusOutput,
   type TxListOutput,
   type TxRow,
   type UserDTO,
@@ -511,6 +516,47 @@ export function registerIpcHandlers(db: AppDb): void {
       );
     }
     return ok(s);
+  });
+
+  // ---- Sync nền 2 chiều (BE-043 Phase BE-D1 — pull read-only zones/spots) ----
+  // `sync:status` public (badge offline + pending); `sync:now` staff (chạy 1 vòng
+  // tay, dùng chung runSyncOnce với worker interval).
+  register(db, 'sync:status', 'none', async (d) => {
+    const s = await pbGetStatus(d);
+    let deviceId: string;
+    try {
+      deviceId = getOrCreateDeviceId(d);
+    } catch {
+      deviceId = 'unknown';
+    }
+    const info = getWorkerInfo();
+    const last_pull: Record<string, string | null> = {};
+    for (const e of ['zones', 'spots'] as const) {
+      try {
+        last_pull[e] = getLastPull(d, e);
+      } catch {
+        last_pull[e] = null;
+      }
+    }
+    let pending = 0;
+    try {
+      pending = getPendingCount(d);
+    } catch {
+      pending = 0;
+    }
+    return ok({
+      online: s.online,
+      parking_lot: s.parking_lot,
+      device_id: deviceId,
+      last_pull,
+      pending,
+      last_run_at: info.lastRunAt,
+      last_error: info.lastError,
+    } satisfies SyncStatusOutput);
+  });
+  register(db, 'sync:now', 'staff', async (d) => {
+    const r = await runSyncOnce(d);
+    return ok(r satisfies SyncNowOutput, r.message);
   });
 
   // ---- zones ----

@@ -805,6 +805,8 @@ export interface ParkingSettings {
   // KHÔNG log, KHÔNG trả cho client ngoài `auth:qr-key`. null = chưa sinh
   // (sinh lười ở ensureQrHmacKey). Backup/restore .db + app-config.json đi cùng nhau.
   qr_key_id: number; // BE-018: V1 luôn 1 (rotation sang P2 — payload `P2.<key_id>…`)
+  device_id: string | null; // BE-043 (Phase BE-D1): UUID máy quầy, sinh 1 lần/máy
+  // (getOrCreateDeviceId) — dùng cho echo-skip pull (§2.3) + prefix [DEV:] lúc push (D2+).
   last_backup_at: string | null; // BE-026 (RV-002 H6): ISO8601 lần sao lưu thành
   // công gần nhất (tay qua backup:now + auto-job 03:00 ở main). Renderer đọc
   // qua app-config:get (không còn localStorage) — null = chưa sao lưu lần nào.
@@ -1039,6 +1041,9 @@ export interface ApiMap {
   'tickets:verify-qr': { input: { qr_text: string }; output: IpcResult<QrVerifyOutput> };
   // BE-021 (notifications.md DS-014 V1): local scheduler desktop (Windows Toast).
   'notify:test': { input: NotifyTestInput; output: IpcResult<NotifyTestOutput> };
+  // BE-043 (Phase BE-D1): nền sync 2 chiều (pull read-only zones/spots).
+  'sync:status': { input: void; output: IpcResult<SyncStatusOutput> };
+  'sync:now': { input: void; output: IpcResult<SyncNowOutput> };
 }
 
 // ---- Thông báo desktop V1 (spec ./specs/notifications.md — BE-021) ----
@@ -1089,6 +1094,30 @@ export interface NotifyTestOutput {
   quiet: boolean; // đang trong quiet-hours lúc test?
   fired: NotifyFireItem[]; // Toast đã bắn (hoặc sẽ bắn ngay khi dry-run ngoài giờ im lặng)
   deferred: NotifyFireItem[]; // bị hoãn tới 06:05 (E1/E4 trong quiet-hours)
+}
+
+// ---- Sync nền 2 chiều desktop ↔ PocketBase (BE-043 Phase BE-D1, pb-sync-plan.md §3) ----
+// D1 chỉ pull read-only `zones`/`spots` + giữ outbox/idmap; push nghiệp vụ để D2–D4.
+// `sync:status` public (badge offline); `sync:now` staff (chạy 1 vòng tay).
+
+/** Trạng thái nền sync cho IPC `sync:status` (không chứa secret/payload). */
+export interface SyncStatusOutput {
+  online: boolean; // ping /api/health gần nhất
+  parking_lot: string | null; // null = chưa cấu hình = local-only
+  device_id: string; // định danh máy quầy (UUID, 1 lần/máy)
+  last_pull: Record<string, string | null>; // entity → updated server lớn nhất đã pull
+  pending: number; // số row outbox chưa đẩy (synced_at IS NULL)
+  last_run_at: string | null; // ISO lần worker/sync:now chạy gần nhất
+  last_error: string | null; // lỗi Việt gọn lần chạy gần nhất (không payload)
+}
+
+/** Kết quả 1 vòng sync tay cho IPC `sync:now`. */
+export interface SyncNowOutput {
+  ran: boolean; // false = bỏ qua (offline/chưa cấu hình lot)
+  reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
+  message?: string; // câu tiếng Việt render trực tiếp
+  pulled?: { zones: number; spots: number }; // số row đã insert/update local
+  pending?: number; // outbox còn lại sau vòng này
 }
 
 export type IpcChannel = keyof ApiMap;

@@ -99,6 +99,9 @@ const MIGRATION_013_BACKUP_SUFFIX = '.bak-013';
 const MIGRATION_014_FILE = 'migration-014-payment-shift.sql';
 const MIGRATION_014_BACKUP_SUFFIX = '.bak-014';
 
+const MIGRATION_015_FILE = 'migration-015-sync-foundation.sql';
+const MIGRATION_015_BACKUP_SUFFIX = '.bak-015';
+
 function needsMigration011(db: AppDb): boolean {
   // DB mới (bootstrap schema.sql đã gộp v011) có đủ cột + bảng → skip.
   // DB cũ thiếu ≥1 trong 2 → migrate phần còn thiếu.
@@ -630,6 +633,42 @@ function runMigration014(db: AppDb, dbFilePath: string): void {
 }
 
 /**
+ * Migration 015 — BE-043 (Phase BE-D1, pb-sync-plan.md §2.2).
+ * 3 bảng mới nền sync: `sync_outbox` + `sync_state` + `sync_idmap`.
+ * Chỉ chạy cho DB đã tồn tại (DB mới dùng schema.sql đã gộp v015).
+ * Idempotent 2 lớp: runner detect thiếu 1 trong 3 bảng thì chạy (chính);
+ * file SQL tự thân toàn IF NOT EXISTS nên chạy N lần không lỗi (phụ).
+ * Backup file-level `.bak-015` trước khi chạy. Sau exec: foreign_key_check.
+ */
+function needsMigration015(db: AppDb): boolean {
+  for (const t of ['sync_outbox', 'sync_state', 'sync_idmap']) {
+    const row = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(t) as { name: string } | undefined;
+    if (!row) return true;
+  }
+  return false;
+}
+
+function runMigration015(db: AppDb, dbFilePath: string): void {
+  if (!needsMigration015(db)) return;
+
+  const dirSpecs = specsDir();
+  const migPath = path.join(dirSpecs, MIGRATION_015_FILE);
+  if (!fs.existsSync(migPath)) {
+    throw new Error(`${MIGRATION_015_FILE} not found — cannot migrate existing database`);
+  }
+
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(dbFilePath, `${dbFilePath}${MIGRATION_015_BACKUP_SUFFIX}`);
+
+  const sql = fs.readFileSync(migPath, 'utf8');
+  db.exec(sql);
+  const bad = db.pragma('foreign_key_check');
+  if (Array.isArray(bad) && bad.length > 0) throw new Error('FK violation sau migration 015');
+}
+
+/**
  * Migration 013 — sửa tên khu có dấu (BE-036 nối FE-040).
  * DB cũ seed thiếu dấu (`Khu A - O to`, …) → đổi sang chuẩn có dấu
  * (`Khu A - Ô Tô`, `Khu B - Xe Máy`, `Khu C - Hỗn Hợp`).
@@ -700,6 +739,7 @@ export function openDatabase(dbFilePath: string): AppDb {
     runMigration012(db, dbFilePath);
     runMigration013(db, dbFilePath);
     runMigration014(db, dbFilePath);
+    runMigration015(db, dbFilePath);
     seedBcryptPlaceholders(db);
   }
   // RV-001 note 5: startup sweep — vé quá hạn active → expired để `passes:list

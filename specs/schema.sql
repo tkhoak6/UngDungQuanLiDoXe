@@ -47,6 +47,9 @@
 --       NULL = hủy không ghi lý do) + bảng mới `pass_refunds` (H7: bản ghi hoàn
 --       tiền/bút toán điều chỉnh khi hủy vé active đã thu — bảng riêng để giữ
 --       nguyên `payments` append-only + `v_revenue_daily`).
+--     - v015 (migration-015-sync-foundation): 3 bảng mới nền sync 2 chiều
+--       `sync_outbox` (push) + `sync_state` (con trỏ pull) + `sync_idmap`
+--       (map id local ↔ remote) — BE-043 Phase BE-D1 (pb-sync-plan.md §2.2).
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -399,6 +402,41 @@ CREATE TABLE IF NOT EXISTS attendance (
 CREATE INDEX IF NOT EXISTS idx_att_user_date  ON attendance(user_id, work_date);
 CREATE INDEX IF NOT EXISTS idx_att_date       ON attendance(work_date);
 CREATE INDEX IF NOT EXISTS idx_att_shift_date ON attendance(shift_id, work_date);
+
+-- ----------------------------------------------------------------------------
+-- 12. sync foundation — v015 (BE-043 Phase BE-D1, pb-sync-plan.md §2.2).
+--     DB mới nhận sẵn 3 bảng từ schema này; DB cũ chạy
+--     specs/migration-015-sync-foundation.sql (runner detect thiếu thì chạy).
+--     Rollback: xóa 3 bảng mới (không đụng nghiệp vụ).
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity      TEXT NOT NULL CHECK (entity IN (
+    'users','zones','spots','vehicles','customers','passes','pass_refunds',
+    'sessions','payments','reservations','shifts','attendance')),
+  entity_id   INTEGER NOT NULL,
+  op          TEXT NOT NULL CHECK (op IN ('upsert','delete')),
+  payload     TEXT NOT NULL DEFAULT '{}',
+  device_id   TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  synced_at   TEXT NULL,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON sync_outbox(synced_at, id);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  entity    TEXT PRIMARY KEY,
+  last_pull TEXT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS sync_idmap (
+  entity    TEXT NOT NULL,
+  local_id  INTEGER NOT NULL,
+  remote_id TEXT NOT NULL,
+  PRIMARY KEY (entity, local_id),
+  UNIQUE (entity, remote_id)
+);
 
 -- ============================================================================
 -- TRIGGERS — tự động bump updated_at (SQLite không có ON UPDATE now())

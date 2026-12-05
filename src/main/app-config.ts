@@ -43,6 +43,11 @@ export const DEFAULT_SETTINGS: Omit<ParkingSettings, 'updated_at'> = {
   // BE-026 (RV-002 H6): null = chưa sao lưu lần nào (renderer hiện banner).
   // Main ghi ISO sau mỗi backup thành công (tay + auto 03:00).
   last_backup_at: null,
+  // BE-043 (Phase BE-D1, pb-sync-plan.md §2.2/§2.3): định danh máy quầy
+  // (UUID v4, sinh 1 lần/máy ở getOrCreateDeviceId) — dùng cho echo-skip
+  // khi pull + prefix [DEV:xxxxxxxx] lúc push (D2+). null = chưa sinh
+  // (sinh lười, không throw để sync:status không vỡ).
+  device_id: null,
   // BE-038 (payment-upgrade.md §1): config VietQR — null = chưa cấu hình
   // (quầy hiện "Chưa cấu hình tài khoản nhận"); vietqr_enabled default false
   // (bật tay sau khi nhập đủ 3 field).
@@ -90,6 +95,13 @@ function withDefaults(raw: unknown): ParkingSettings {
         ? r.qr_hmac_key_b64.trim()
         : null,
     qr_key_id: r.qr_key_id === 1 ? 1 : 1, // V1: 1 key duy nhất (rotation để P2 — qr-anpr.md §1.2)
+    // BE-043: device_id máy quầy — giữ UUID đã lưu (null khi chưa sinh);
+    // chuỗi hỏng (file tay sửa) → null để getOrCreateDeviceId sinh lại.
+    device_id:
+      typeof r.device_id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.device_id.trim())
+        ? r.device_id.trim().toLowerCase()
+        : null,
     // BE-026 (RV-002 H6): lần sao lưu cuối (ISO). File cũ thiếu → null
     // (renderer hiện banner "Chưa sao lưu"); chuỗi hỏng → null (không throw).
     last_backup_at:
@@ -137,6 +149,7 @@ export interface ConfigPatch {
   pb_url?: unknown; // BE-016: string http(s) URL hoặc null (local-only)
   pb_parking_lot?: unknown; // BE-017: string ID bãi server hoặc null (chưa cấu hình)
   qr_hmac_key_b64?: unknown; // BE-018: base64 key 256-bit (chỉ nội bộ ensureQrHmacKey dùng)
+  device_id?: unknown; // BE-043: UUID máy quầy (nội bộ getOrCreateDeviceId dùng)
   last_backup_at?: unknown; // BE-026: ISO lần sao lưu cuối (main tự ghi; admin patch cũng validate)
   bank_name?: unknown; // BE-038: tên ngân hàng (2–50 ký tự khi dùng VietQR)
   bank_bin?: unknown; // BE-038: mã BIN 6 số
@@ -163,6 +176,7 @@ export function validateParkingPatch(
   | 'pb_url'
   | 'pb_parking_lot'
   | 'qr_hmac_key_b64'
+  | 'device_id'
   | 'last_backup_at'
   | 'bank_name'
   | 'bank_bin'
@@ -284,6 +298,17 @@ export function validateParkingPatch(
       } catch {
         errors.qr_hmac_key_b64 = ['Khóa ký QR không hợp lệ — liên hệ Admin cấu hình lại.'];
       }
+    }
+  }
+
+  // BE-043: device_id máy quầy — nội bộ (getOrCreateDeviceId). Chấp nhận UUID
+  // chuẩn; sai → lỗi (không tự sinh ở đây để caller quyết thời điểm ghi).
+  if (patch.device_id !== undefined) {
+    const t = typeof patch.device_id === 'string' ? patch.device_id.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(t)) {
+      errors.device_id = ['Định danh máy không hợp lệ — liên hệ Admin cấu hình lại.'];
+    } else {
+      out.device_id = t;
     }
   }
 

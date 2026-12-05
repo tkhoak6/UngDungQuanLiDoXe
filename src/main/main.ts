@@ -10,6 +10,7 @@ import { registerIpcHandlers } from './ipc-handlers';
 import { ensureQrHmacKey } from './qr-ticket';
 import { startDailyBackupJob } from './backup-restore';
 import { startNotificationScheduler, stopNotificationScheduler } from './notifications';
+import { startSyncWorker, stopSyncWorker } from './sync-worker';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -109,6 +110,13 @@ void app.whenReady().then(() => {
     } catch {
       // ignore — app vẫn chạy không Toast, renderer tự render banner in-app
     }
+    // BE-043 (Phase BE-D1): worker sync nền (pull read-only zones/spots, 20s).
+    // Lỗi worker không crash app; D1 không đụng write path nghiệp vụ.
+    try {
+      startSyncWorker(db);
+    } catch {
+      // ignore — sync tay qua `sync:now` vẫn dùng được
+    }
   } catch (err) {
     // Never crash on startup: show the window with the error (DB missing binding, etc).
     startupError =
@@ -130,6 +138,11 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   try {
     stopNotificationScheduler();
+  } catch {
+    // ignore
+  }
+  try {
+    stopSyncWorker();
   } catch {
     // ignore
   }
