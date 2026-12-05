@@ -1,3 +1,9 @@
+# MO-032 — Build APK luồng vé thật (nối MO-031)
+
+- Build từ commit `099b92b` (MO-031 đã verified: 225 tests + analyze sạch): `flutter analyze` → **No issues found!**; `flutter build apk --release` → `mobile/build/app/outputs/flutter-apk/app-release.apk` (**115.6MB**, 121.260.740 bytes — minify disabled, JDK 25 giữ nguyên, KHÔNG sửa code, KHÔNG đụng desktop/server, KHÔNG upload — @leader tự upload). `verified` (build scope).
+
+---
+
 # MO-031 — Đẩy vé luồng thật (schema server thật, nối MO-029)
 
 ## Bối cảnh (REAL-CONTRACT v2 — verify LIVE 06/12/2026, server https://mqaue7.bot-keep.xyz, test 2 tài khoản rác + dọn sạch)
