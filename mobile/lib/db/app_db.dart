@@ -72,7 +72,11 @@ class AppDb {
       // v6 (MO-022): chuẩn chữ khu có dấu (nối FE-040) — migration idempotent.
       // v7 (MO-023): monthly_passes + `remote_server_id`/`remote_push_pending`
       // (cầu vé 1 chiều lên server — retry lần mở app sau).
-      version: 7,
+      // v8 (MO-026 MOB-1): `sync_outbox` + `sync_state` + `sync_idmap` +
+      // `sync_kv` (mirror pb-sync-plan §2.2; idempotent). Tổng quát hoá
+      // MO-023: vehicles/passes/reservations/sessions/payments ghi cùng
+      // transaction, worker retry khi mở app/có mạng, idempotency qua idmap.
+      version: 8,
       onCreate: _create,
       onUpgrade: _upgrade,
     );
@@ -305,6 +309,107 @@ ON remember_tokens(user_id)''');
     }
     if (oldVersion < 7) {
       await _migratePassRemotePush(db);
+    }
+    if (oldVersion < 8) {
+      await migrateSyncTables(db);
+    }
+  }
+
+  /// MO-026 MOB-1: 4 bảng sync (mirror pb-sync-plan §2.2, desktop BE-043).
+  /// Idempotent — `CREATE TABLE IF NOT EXISTS` + backfill có guard nên chạy
+  /// lại 0 lỗi. Backfill: các row giao dịch còn cờ pending cũ (pre-outbox)
+  /// → 1 row outbox tương ứng (coalesce theo UNIQUE(entity, entity_id)).
+  /// Static để test gọi trực tiếp trên DB memory/ffi mà không cần bump version.
+  static Future<void> migrateSyncTables(dynamic db) async {
+    Future<void> exec(String sql) async {
+      final r = db.execute(sql);
+      if (r is Future) await r;
+    }
+
+    await exec('''
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity      TEXT NOT NULL CHECK (entity IN (
+    'users','zones','spots','vehicles','customers','passes','pass_refunds',
+    'sessions','payments','reservations','shifts','attendance')),
+  entity_id   INTEGER NOT NULL,
+  op          TEXT NOT NULL CHECK (op IN ('upsert','delete')),
+  payload     TEXT NOT NULL DEFAULT '{}',
+  device_id   TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  synced_at   TEXT NULL,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT NULL
+)''');
+    await exec(
+        'CREATE INDEX IF NOT EXISTS idx_outbox_pending ON sync_outbox(synced_at, id)');
+    // Coalesce BE-045: 2 lần ghi cùng (entity, entity_id) khi row cũ CHƯA
+    // đẩy → 1 row pending duy nhất (enqueue dùng INSERT … ON CONFLICT DO
+    // UPDATE payload). Partial index nên row đã synced không chặn ghi mới.
+    await exec('''
+CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_coalesce
+ON sync_outbox(entity, entity_id) WHERE synced_at IS NULL''');
+    await exec('''
+CREATE TABLE IF NOT EXISTS sync_state (
+  entity    TEXT PRIMARY KEY,
+  last_pull TEXT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)''');
+    await exec('''
+CREATE TABLE IF NOT EXISTS sync_idmap (
+  entity    TEXT NOT NULL,
+  local_id  INTEGER NOT NULL,
+  remote_id TEXT NOT NULL,
+  PRIMARY KEY (entity, local_id),
+  UNIQUE (entity, remote_id)
+)''');
+    await exec('''
+CREATE TABLE IF NOT EXISTS sync_kv (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL DEFAULT ''
+)''');
+    // Backfill idempotent: pre-outbox flags → outbox (giữ cờ gốc để tương
+    // thích MO-023/MO-024 cho tới khi worker đánh synced).
+    await _backfillOutbox(db, 'passes', 'monthly_passes', 'id',
+        'remote_push_pending = 1 AND remote_server_id IS NULL');
+    await _backfillOutbox(
+        db, 'sessions', 'parking_sessions', 'id', 'pending_sync = 1');
+    await _backfillOutbox(db, 'payments', 'payments', 'id', 'pending_sync = 1');
+    await _backfillOutbox(
+        db, 'reservations', 'reservations', 'id', 'pending_sync = 1');
+  }
+
+  /// Backfill 1 bảng → outbox. Guard: bảng/cột nguồn có thể chưa tồn tại
+  /// trên DB lạ → bỏ qua im lặng, không làm fail migration.
+  static Future<void> _backfillOutbox(
+    dynamic db,
+    String entity,
+    String table,
+    String idCol,
+    String where,
+  ) async {
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info($table)') as List;
+      if (cols.isEmpty) return;
+      final rows = await db.rawQuery(
+          'SELECT $idCol AS id FROM $table WHERE $where') as List;
+      for (final r in rows) {
+        final m = r as Map;
+        final id = m['id'] as int?;
+        if (id == null) continue;
+        try {
+          await db.insert('sync_outbox', {
+            'entity': entity,
+            'entity_id': id,
+            'op': 'upsert',
+            'payload': '{}',
+          });
+        } catch (_) {
+          // Đã có (coalesce UNIQUE) → bỏ qua.
+        }
+      }
+    } catch (_) {
+      // Bảng nguồn chưa có → bỏ qua (DB lạ), migration vẫn pass.
     }
   }
 

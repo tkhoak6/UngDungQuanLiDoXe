@@ -11,6 +11,7 @@ import '../models/entities.dart';
 import '../notifications/notifications.dart';
 import '../state/providers.dart';
 import '../state/session_actions.dart';
+import '../widgets/sync_status.dart';
 import '../widgets/ui.dart';
 
 /// Sơ đồ chỗ trống — guest + customer dùng chung.
@@ -158,6 +159,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
               final full = cells.isNotEmpty && free == 0;
               return Column(
                 children: [
+                  // MO-026 MOB-1: dòng trạng thái sync + nút refresh tay.
+                  const SyncStatusLine(compact: true),
                   SizedBox(
                     height: 40,
                     child: ListView.separated(

@@ -5,6 +5,7 @@ import '../data/remote_pass_push.dart';
 import '../db/app_db.dart';
 import '../models/entities.dart';
 import 'parking_repo.dart';
+import 'sync_repo.dart';
 
 /// Xe/Vé/Đặt chỗ/Hồ sơ của khách — mine-only: mọi query ép theo me.phone/me.id.
 class CustomerRepo {
@@ -239,6 +240,10 @@ WHERE v.license_plate = ? AND p.status IN ('pending','active') LIMIT 1
         // thiếu mạng/chưa cấu hình bãi thì giữ cờ, retry lần mở app sau).
         'remote_push_pending': 1,
       });
+      // MO-026 MOB-1: outbox tổng quát (coalesce, idempotent qua idmap).
+      // Giữ cờ legacy MO-023 để tương thích màn hình cũ.
+      await SyncRepo.enqueue(txn, entity: 'vehicles', entityId: vehicleId);
+      await SyncRepo.enqueue(txn, entity: 'passes', entityId: id);
       return PassRow(
         id: id,
         passCode: code,
@@ -284,6 +289,8 @@ WHERE v.license_plate = ? AND p.status IN ('pending','active') LIMIT 1
       throw const RepoException(
           'CANNOT_CANCEL', 'Chỉ hủy được vé đang chờ xác nhận của bạn.');
     }
+    // MO-026: hủy vé cũng enqueue (server cancelled + note [CANCEL]).
+    await SyncRepo.enqueue(d, entity: 'passes', entityId: passId);
   }
 
   /// MO-023 — vé pending local còn cờ đẩy lên server (retry lần mở app sau).
@@ -380,7 +387,7 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
   Future<List<String>> sweepExpired(dynamic d, {String? nowLocal}) async {
     final now = nowLocal ?? stampOf(DateTime.now());
     final rows = await d.rawQuery(
-        "SELECT code, spot_id FROM reservations "
+        "SELECT id, code, spot_id FROM reservations "
         "WHERE status = 'pending' AND expires_at < ?",
         [now]);
     final codes = <String>[];
@@ -401,6 +408,14 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
           "UPDATE reservations SET status = 'expired' "
           "WHERE status = 'pending' AND expires_at < ?",
           [now]);
+      // MO-026: sweep hết hạn cũng enqueue expired→no_show (mirror BE-045;
+      // bọc từng id, không làm fail sweep khi bảng sync chưa migrate).
+      for (final r in rows) {
+        final rid = r['id'] as int?;
+        if (rid != null) {
+          await SyncRepo.enqueue(d, entity: 'reservations', entityId: rid);
+        }
+      }
     }
     return codes;
   }
@@ -474,6 +489,8 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
         'expires_at': stampOf(exp),
         'pending_sync': 1,
       });
+      // MO-026 MOB-1: outbox đặt chỗ (ghi cùng transaction, retry nền).
+      await SyncRepo.enqueue(txn, entity: 'reservations', entityId: id);
       await txn.update(
         'parking_spots',
         {'status': 'reserved'},
@@ -540,6 +557,9 @@ WHERE r.user_id = ? ORDER BY r.date, r.start_time
         where: 'id = ?',
         whereArgs: [rows.first['id']],
       );
+      // MO-026: hủy giữ chỗ cũng enqueue (server cancelled).
+      await SyncRepo.enqueue(
+          txn, entity: 'reservations', entityId: rows.first['id'] as int);
       if (spotId != null) {
         await txn.update(
           'parking_spots',

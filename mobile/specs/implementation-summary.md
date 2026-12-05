@@ -711,3 +711,53 @@
 - Ch∆∞a cover tr√™n VM (ghi r√µ cho QA): nh·∫≠p bi·ªÉn c·ªßa SƒêT kh√°c tr√™n m√°y th·∫≠t ‚Üí
   b√°o ƒë√∫ng message m·ªõi + wrap ƒë·ªß d√≤ng m√†n h·∫πp; sau BE-041/FE-048 xong, qu·∫ßy
   chuy·ªÉn ch·ªß xe r·ªìi ƒëƒÉng k√Ω l·∫°i th√†nh c√¥ng.
+
+---
+
+# MO-026 MOB-1 ó Lop dong bo mobile (pull + outbox)
+
+## Quyet dinh (doc `specs/pb-sync-plan.md` ß1ñß3 truoc khi code)
+- Mirror desktop BE-043/044/045 (D1ñD3) + BE-046 (pull reservations): outbox DDL
+  y het `sync_outbox` + `sync_state` + `sync_idmap` (+ `sync_kv` giu device_id,
+  mobile khong co bang `app_config` nhu desktop); LWW ß2.3 (60s server-thang,
+  device_id pha hoa); coalesce UNIQUE partial `(entity, entity_id) WHERE
+  synced_at IS NULL`; idempotency qua idmap + tag `[PAY:<dev|local>:<id>]`;
+  403 ? `[PERMANENT]` khong retry vo han; money-safety lite (3 loi payment
+  lien tiep ? khoa nhom payments dot nay).
+- Mobile KHONG push zones/spots (read-only) va KHONG sync shifts/attendance
+  (out-of-scope); pull zones+spots cong khai, pull vehicles/passes/
+  reservations/sessions/payments mine-only (filter lot + customer/guest_phone
+  cua chinh SDT minh). Khong banner do khi offline (contract MO-024).
+- Giu co legacy (`remote_push_pending`, `pending_sync`) + `PassPushRepo`
+  (tuong thich man hinh cu + badge "Cho mang"); SyncRepo la worker moi chay
+  sau login + nut refresh tay.
+
+## File da tao/sua (chi `mobile/`)
+| File | Thay doi |
+|---|---|
+| `lib/data/sync_engine.dart` (moi, pure) | LWW `resolveLww`/`parseSyncTime` (60s + tie-break device), echo-skip `[DEV:]`, map enum ß1.1 (zone/spot/reservation pull + push, payment method), `mobilePushOrder` (ß2.4: vehicles?passes?reservations?sessions?payments), `isPermanentError` (403) |
+| `lib/db/app_db.dart` | version 7?8; `_create` giu nguyen (fresh install chua co sync tables ó chay `_seed` binh thuong, migration v8 chay ngay sau); `_upgrade`: `migrateSyncTables` (static, idempotent: 4 bang + `idx_outbox_coalesce` partial UNIQUE + backfill pre-outbox flags ? outbox) |
+| `lib/repos/sync_repo.dart` (moi) | `SyncRepo.enqueue` (static, coalesce, khong bao gio throw ó dung trong transaction nghiep vu); `deviceId` (sync_kv, sinh 1 lan); `syncNow({user})` (refresh session ? push ? pull, best-effort, offline ? `SyncResult.offline`); push vehicles/passes/reservations/sessions/payments (dependency check ß2.4: thieu cha ? deferred; 404 PATCH ? POST lai; 400 fatal + tat co local); pull zones/spots (LWW + echo-skip + spot derived) + mine-only vehicles/passes/reservations (chong trung plate+khung chong lan, user_id = me.id)/sessions/payments (append-only match session+amount+paid_at) |
+| `lib/repos/customer_repo.dart` | `requestPass`/`cancelPass`/`createReservation`/`cancelReservation`/`sweepExpired` enqueue outbox trong CUNG transaction (sweep: expired?no_show mirror BE-045) |
+| `lib/repos/parking_repo.dart` | `checkIn` enqueue vehicles+sessions (+reservations khi consume ma giu cho ? active); `checkOut` enqueue sessions+payments (query id payment vua insert) |
+| `lib/state/providers.dart` | `syncRepoProvider` + `syncStatusProvider`/`SyncStatus` (at/offline ó hien thi 1 dong xam) |
+| `lib/app.dart` | `_maybeLaunchSweep`: sau `retryPending` legacy ? 1 vong `syncRepo.syncNow(user)` best-effort nen, ket qua ? `syncStatusProvider` |
+| `lib/widgets/sync_status.dart` (moi) | `SyncStatusLine`: "Da dong bo HH:MM" / "Ngoai tuyen ó se dong bo khi co mang." + nut refresh chay `syncNow` (khong chan UI) |
+| `lib/screens/map_screen.dart` | Them `SyncStatusLine` tren list khu |
+| `lib/screens/customer_more.dart` | Them `SyncStatusLine` tren "Ve dang dung"; sau `pushed` ? 1 vong `syncNow` + refresh list (pull ve khop server) |
+| `test/sync_mo026_test.dart` (moi, 20 tests) | LWW 6 case, echo-skip 3, map enum 6, helpers pull 3, push-order + permanent 2 |
+
+## Gioi han con lai (ghi ro ó khong phai bug sot)
+1. Pull single-page (200/page 1): bai >200 xe/ve/reservation thi thieu ó can cursor pagination khi bai lon.
+2. `pricing_rules`/anh entry-exit/`contracts`/`access_card`: bo qua (local-only nhu desktop D2).
+3. Zone pull ve gia local = 0 (price local-only ß1 #3 ó khong tinh gia tu server).
+4. Pass pull ve `zone NULL` (= Moi khu) va `remote_push_pending = 0` ó quet duyet tay nhu luong MO-023.
+5. Payment pull chi theo 20 sessions da map gan nhat (gioi han query PB).
+6. Money-safety gate lite (khoa nhom payments trong dot chay) ó chua co man hinh doi soat nhu desktop BE-045.
+7. Test thiet bi that: PENDING user (sync that can mang + lot staging; VM chi cover pure engine).
+
+## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+- `flutter analyze` ? **No issues found!**
+- `flutter test` ? **All tests passed! (193 tests: 173 cu + 20 moi MO-026)**
+- grep `print(|debugPrint(` trong `lib/` ? 0 match that (3 match la `fingerprint` trong remember_session_store ó khong phai print)
+- KHONG chay app, KHONG dung desktop/Electron (theo contract).

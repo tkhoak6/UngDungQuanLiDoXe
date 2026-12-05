@@ -14,6 +14,7 @@ import '../repos/parking_repo.dart';
 import '../repos/pass_push_repo.dart';
 import '../repos/qr_repo.dart';
 import '../repos/staff_repo.dart';
+import '../repos/sync_repo.dart';
 
 /// Session: null = guest. Riverpod StateProvider để GoRouter redirect.
 final sessionProvider = StateProvider<AppUser?>((ref) => null);
@@ -89,11 +90,29 @@ final staffRepoProvider =
 final syncQueueProvider =
     Provider<SyncQueue>((ref) => SyncQueue(ref.watch(dbProvider)));
 
+/// MO-026 MOB-1 — worker đồng bộ 2 chiều (outbox push + pull mine-only).
+/// Loader PB tái dùng `_loadPb` (null khi chưa init → coi như offline).
+final syncRepoProvider = Provider<SyncRepo>(
+    (ref) => SyncRepo(ref.watch(dbProvider), () => _loadPb(ref)));
+
+/// Trạng thái sync hiển thị 1 dòng nhỏ ở UI (không banner đỏ khi offline).
+/// null = chưa chạy vòng nào (mở app lần đầu / guest chưa login).
+final syncStatusProvider = StateProvider<SyncStatus?>((ref) => null);
+
 final offlineProvider = StreamProvider<bool>((ref) {
   final c = Connectivity();
   return c.onConnectivityChanged
       .map((results) => results.contains(ConnectivityResult.none));
 });
+
+/// MO-026 MOB-1 — 1 dòng trạng thái sync (không banner đỏ khi offline).
+/// - `at` null + offline → chưa đồng bộ lần nào: "Ngoại tuyến — …".
+class SyncStatus {
+  const SyncStatus({this.at, this.offline = true});
+
+  final DateTime? at;
+  final bool offline;
+}
 
 /// Breadcrumb vai trò cho redirect: guest / customer / staff / admin.
 String roleOf(AppUser? u) => u == null ? 'guest' : u.roleName;

@@ -15,6 +15,7 @@ import '../state/providers.dart';
 import '../state/session_actions.dart';
 import '../widgets/plate_field.dart';
 import '../widgets/qr_views.dart';
+import '../widgets/sync_status.dart';
 import '../widgets/ui.dart';
 
 /// MO-024 (QA-3): snackbar trung thực theo kết quả đẩy THẬT lên quầy —
@@ -156,8 +157,19 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(fb.text)),
         );
+        // MO-026: sau push thành công → 1 vòng pull để vé local khớp server.
+        if (pushResult == PassPushResult.pushed) {
+          try {
+            final r = await ref.read(syncRepoProvider).syncNow(user: me);
+            ref.read(syncStatusProvider.notifier).state =
+                SyncStatus(at: r.at, offline: false);
+            if (mounted) _refreshPasses();
+          } catch (_) {
+            // Best-effort — vé local đã đúng, pull sau cũng được.
+          }
+        }
         // MO-015: rationale xin quyền sau hành động liên quan đầu tiên.
-        await maybeShowRationale(context, ref);
+        if (mounted) await maybeShowRationale(context, ref);
       }
     } on RepoException catch (e) {
       setState(() => _err = e.message);
@@ -224,6 +236,8 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
                 message:
                     'Thông báo đang tắt — có thể lỡ nhắc vé sắp hết hạn.',
               ),
+              // MO-026 MOB-1: dòng trạng thái sync (offline không banner đỏ).
+              const SyncStatusLine(compact: true),
               const Text('Vé đang dùng', style: AppText.cardTitle),
               const SizedBox(height: AppGaps.s12),
               FutureBuilder<List<SessionRow>>(

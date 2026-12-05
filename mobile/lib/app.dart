@@ -378,6 +378,15 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     } catch (_) {
       // Bỏ qua — cờ pending còn thì lần sau thử lại.
     }
+    // MO-026 MOB-1 — 1 vòng push outbox + pull mine-only sau login:
+    // best-effort nền, không chặn UI, không báo đỏ (kết quả → syncStatus).
+    try {
+      final r = await ref.read(syncRepoProvider).syncNow(user: session);
+      ref.read(syncStatusProvider.notifier).state =
+          SyncStatus(at: r.at, offline: r.offline && r.at == null);
+    } catch (_) {
+      // Bỏ qua — outbox còn thì lần mở app sau thử tiếp.
+    }
   }
 
   @override

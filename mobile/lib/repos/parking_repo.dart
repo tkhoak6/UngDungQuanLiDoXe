@@ -2,6 +2,7 @@ import '../core/fee.dart';
 import '../core/validators.dart';
 import '../db/app_db.dart';
 import '../models/entities.dart';
+import 'sync_repo.dart';
 
 class RepoException implements Exception {
   const RepoException(this.code, this.message);
@@ -219,7 +220,13 @@ WHERE v.license_plate = ? AND ps.status = 'parked' LIMIT 1
           where: 'id = ?',
           whereArgs: [held['id']],
         );
+        // MO-026: consume mã giữ chỗ → enqueue active (server checked_in).
+        await SyncRepo.enqueue(
+            txn, entity: 'reservations', entityId: held['id'] as int);
       }
+      // MO-026: check-in → outbox xe + session (ghi cùng transaction).
+      await SyncRepo.enqueue(txn, entity: 'vehicles', entityId: vehicleId);
+      await SyncRepo.enqueue(txn, entity: 'sessions', entityId: sessionId);
       return SessionRow(
         id: sessionId,
         ticketCode: code,
@@ -334,6 +341,15 @@ LIMIT 1
         'note': discount > 0 ? 'Giam ${discountReason!.trim()}' : '',
         'pending_sync': 1,
       });
+      // MO-026: check-out → outbox session (completed) + payment mới.
+      await SyncRepo.enqueue(txn, entity: 'sessions', entityId: sessionId);
+      final payRows = await txn.rawQuery(
+          'SELECT id FROM payments WHERE session_id = ? ORDER BY id DESC LIMIT 1',
+          [sessionId]);
+      if (payRows.isNotEmpty) {
+        await SyncRepo.enqueue(
+            txn, entity: 'payments', entityId: payRows.first['id'] as int);
+      }
       return fee.total;
     });
   }
