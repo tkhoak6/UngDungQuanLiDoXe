@@ -1,5 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useState, type JSX } from 'react';
 import { Alert, Badge, Button, Dialog, EmptyState, Field, RetryPanel, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
+import { PaymentBlockedBanner } from '../components/PaymentBlockedBanner';
 import { callApi } from '../lib/api';
 import { allSessionPlates, lookupSessionPlate, rememberSessionPlate } from '../lib/api';
 import { mockApi, mockSessionPlates } from '../lib/mockApi';
@@ -477,6 +478,9 @@ export function SessionsPage(): JSX.Element {
 
   return (
     <div>
+      {/* FE-049 (nối BE-045 money-gate): banner đỏ khi đẩy payments tạm giữ —
+          đặt đỉnh màn Thu phí (cả 2 tab check-in/out đều thu tiền/duyệt vé). */}
+      <PaymentBlockedBanner />
       <div className="tabs" role="tablist" aria-label="Check-in / Check-out">
         <button className="tab" role="tab" aria-selected={tab === 'in'} onClick={() => setTab('in')}>Check-in</button>
         <button className="tab" role="tab" aria-selected={tab === 'out'} onClick={() => setTab('out')}>Check-out</button>

@@ -57,6 +57,8 @@ import type {
   StaffPermissionsInput,
   StaffProfileUpdateInput,
   StaffSelfProfile,
+  SyncNowOutput,
+  SyncStatusOutput,
   TransferVehicleOwnerInput,
   TxListInput,
   TxListOutput,
@@ -241,6 +243,11 @@ export interface RendererApi {
   // `pb:status` guard none để render badge offline; `pb:test` admin-only.
   pbStatus(): Promise<ApiResult<PbStatus>>;
   testPbConnection(url?: string): Promise<ApiResult<PbTestResult>>;
+  // FE-049 (nối BE-043/BE-045 money-gate): trạng thái sync nền
+  // (`payment_blocked` → banner đỏ màn tiền) + chạy 1 vòng tay.
+  // `sync:status` guard none; `sync:now` staff.
+  syncStatus(): Promise<ApiResult<SyncStatusOutput>>;
+  syncNow(): Promise<ApiResult<SyncNowOutput>>;
   // Management area M3 (nối BE-015 backup/restore, admin-only):
   // backup: save-dialog ở main khi thiếu dest_path. restore: open-dialog ở
   // main khi thiếu source_path (KHÔNG gửi binary từ renderer) → needRestart.
@@ -870,6 +877,26 @@ const backendApi: RendererApi = {
   async testNotify(sample) {
     const res = await (getBridge() as InvokeBridge).invoke('notify:test', sample ? { sample } : {});
     return toResult(res);
+  },
+
+  // FE-049 (nối BE-043/BE-045): renderer đọc `sync:status.payment_blocked`
+  // → banner đỏ màn Thu phí/Đối soát; `sync:now` cho nút "Đồng bộ ngay".
+  async syncStatus() {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('sync:status', undefined);
+      return toResult<SyncStatusOutput>(res);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không đọc được trạng thái đồng bộ' };
+    }
+  },
+
+  async syncNow() {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('sync:now', undefined);
+      return toResult<SyncNowOutput>(res);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Đồng bộ thất bại — vui lòng thử lại' };
+    }
   },
 
   // FE-022 (nối BE-016/BE-017): trạng thái + kiểm tra máy chủ PocketBase.

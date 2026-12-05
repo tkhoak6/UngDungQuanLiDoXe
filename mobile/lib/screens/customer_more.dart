@@ -161,8 +161,12 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
         if (pushResult == PassPushResult.pushed) {
           try {
             final r = await ref.read(syncRepoProvider).syncNow(user: me);
-            ref.read(syncStatusProvider.notifier).state =
-                SyncStatus(at: r.at, offline: false);
+            ref.read(syncStatusProvider.notifier).state = SyncStatus(
+              at: r.at,
+              offline: r.at == null ? true : r.offline,
+              pending: r.pending,
+              payBlocked: r.payBlocked,
+            );
             if (mounted) _refreshPasses();
           } catch (_) {
             // Best-effort — vé local đã đúng, pull sau cũng được.

@@ -99,6 +99,45 @@ class SyncRepo {
     }
   }
 
+  /// Đếm outbox còn pending (mirror desktop `getPendingCount`, DS-027 §1c).
+  /// Không throw — bảng chưa migrate → 0.
+  Future<int> pendingOutboxCount() async {
+    try {
+      final d = await _db.db;
+      final r = await d.rawQuery(
+          "SELECT COUNT(*) AS c FROM sync_outbox WHERE synced_at IS NULL AND (last_error IS NULL OR last_error NOT LIKE '[PERMANENT]%')");
+      return ((r.first['c'] as int?) ?? 0);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Cờ gate lite persist trong `sync_kv` (MO-027 P3 — không reset im lặng
+  /// sang vòng sau). Mở khóa khi 1 payment đẩy thành công.
+  Future<bool> _getPayBlockedFlag() async {
+    try {
+      final d = await _db.db;
+      final rows = await d.query('sync_kv',
+          where: 'k = ?', whereArgs: ['pay_blocked'], limit: 1);
+      if (rows.isEmpty) return false;
+      return ((rows.first['v'] as String?) ?? '') == '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _setPayBlockedFlag(bool blocked) async {
+    try {
+      final d = await _db.db;
+      if (blocked) {
+        await d.insert('sync_kv', {'k': 'pay_blocked', 'v': '1'},
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      } else {
+        await d.delete('sync_kv', where: 'k = ?', whereArgs: ['pay_blocked']);
+      }
+    } catch (_) {}
+  }
+
   /// Chạy 1 vòng push + pull. Không throw — mọi lỗi → [SyncResult] offline.
   /// [user] null (guest) → chỉ pull zones/spots công khai, bỏ qua mine-only.
   Future<SyncResult> syncNow({AppUser? user}) async {
@@ -137,33 +176,64 @@ class SyncRepo {
     final devId = await deviceId();
     var pushed = 0;
     var pulled = 0;
+    var pullOk = 0;
+    var pullFailed = 0;
+    var payBlocked = await _getPayBlockedFlag();
     try {
-      pushed = await _pushAll(pb, lot: lot, customerId: customerId, devId: devId);
+      final pr = await _pushAll(pb, lot: lot, customerId: customerId, devId: devId);
+      pushed = pr.pushed;
+      payBlocked = pr.payBlocked;
     } catch (_) {
       // Push fail 1 phần — pull vẫn chạy (không chặn UI).
+      payBlocked = await _getPayBlockedFlag();
     }
     try {
-      pulled = await _pullAll(pb,
+      final lr = await _pullAll(pb,
           lot: lot, customerId: customerId, devId: devId, user: user);
+      pulled = lr.pulled;
+      pullOk = lr.ok;
+      pullFailed = lr.failed;
     } catch (_) {
-      // Pull fail → giữ local, báo offline nhẹ.
-      if (pushed == 0 && pulled == 0) return const SyncResult(offline: true);
+      // Pull fail toàn bộ ở tầng _pullAll (hiếm — từng collection đã nuốt
+      // lỗi riêng) → coi như không collection nào thành công.
+      pullFailed += 1;
     }
-    if (pushed == 0 && pulled == 0) {
-      // Không có gì mới nhưng mạng OK → vẫn là 1 lần đồng bộ thành công.
-      return SyncResult(offline: false, pushed: 0, pulled: 0, at: DateTime.now());
+    final pending = await pendingOutboxCount();
+    // MO-027 P1 (DS-027 §1 a/a2): CHỈ đóng dấu `at = now` khi ≥1 collection
+    // pull không lỗi. Vòng thất bại toàn phần (mất mạng giữa chừng sau auth,
+    // PB 500/timeout từng collection) KHÔNG được đóng dấu mới — caller giữ
+    // `at` cũ và hiện dòng "lúc HH:MM" (trung thực, không success giả).
+    // `failed > 0` phân biệt "kéo về 0 vì lỗi" với "kéo về 0 vì không có gì mới".
+    if (pullOk == 0) {
+      return SyncResult(
+          offline: true,
+          pushed: pushed,
+          pulled: pulled,
+          failed: pullFailed,
+          payBlocked: payBlocked,
+          pending: pending);
     }
-    return SyncResult(offline: false, pushed: pushed, pulled: pulled, at: DateTime.now());
+    return SyncResult(
+        offline: false,
+        pushed: pushed,
+        pulled: pulled,
+        failed: pullFailed,
+        payBlocked: payBlocked,
+        pending: pending,
+        at: DateTime.now());
   }
 
   // ---------------- PUSH ----------------
 
-  Future<int> _pushAll(
+  /// Đẩy outbox theo thứ tự §2.4. Trả số row đã synced + cờ gate lite
+  /// (đã persist — xem [_getPayBlockedFlag]).
+  Future<({int pushed, bool payBlocked})> _pushAll(
     PbClient pb, {
     required String lot,
     required String customerId,
     required String devId,
   }) async {
+    final persistedBlocked = await _getPayBlockedFlag();
     final d = await _db.db;
     late List<Map<String, Object?>> rows;
     try {
@@ -173,9 +243,9 @@ class SyncRepo {
           orderBy: 'id',
           limit: 100);
     } catch (_) {
-      return 0; // Chưa migrate → chưa có gì để đẩy.
+      return (pushed: 0, payBlocked: persistedBlocked); // Chưa migrate → chưa có gì để đẩy.
     }
-    if (rows.isEmpty) return 0;
+    if (rows.isEmpty) return (pushed: 0, payBlocked: persistedBlocked);
     rows.sort((a, b) {
       final pa = pushPriority(a['entity'] as String);
       final pb2 = pushPriority(b['entity'] as String);
@@ -184,7 +254,11 @@ class SyncRepo {
     });
     var ok = 0;
     var payFails = 0;
-    var payBlocked = false;
+    // MO-027 P3 (DS-027 §3): gate lite PERSIST qua các vòng (sync_kv),
+    // không còn là biến local reset im lặng. Khi đã khóa, bỏ qua payments
+    // cho tới khi 1 payment đẩy thành công (mở khóa) — thu ngân thấy dòng
+    // vàng trong SyncStatusLine suốt thời gian khóa.
+    var payBlocked = persistedBlocked;
     for (final r in rows) {
       final id = r['id'] as int;
       final entity = r['entity'] as String;
@@ -199,7 +273,14 @@ class SyncRepo {
           devId: devId);
       if (res == _PushOutcome.pushed) {
         ok++;
-        if (entity == 'payments') payFails = 0;
+        if (entity == 'payments') {
+          payFails = 0;
+          if (payBlocked) {
+            // 1 payment qua được → mở khóa, xóa cờ persist.
+            payBlocked = false;
+            await _setPayBlockedFlag(false);
+          }
+        }
       } else if (res == _PushOutcome.offline) {
         break; // Rớt mạng giữa chừng → dừng, lần sau thử tiếp.
       } else if (res == _PushOutcome.deferred) {
@@ -207,11 +288,14 @@ class SyncRepo {
       } else if (entity == 'payments' && res == _PushOutcome.error) {
         payFails++;
         // Money-safety gate (lite, mirror BE-045): 3 lỗi payment liên tiếp
-        // → khóa nhóm payments đợt này (giữ pending, không xóa local).
-        if (payFails >= 3) payBlocked = true;
+        // → khóa nhóm payments (giữ pending, không xóa local), persist cờ.
+        if (payFails >= 3 && !payBlocked) {
+          payBlocked = true;
+          await _setPayBlockedFlag(true);
+        }
       }
     }
-    return ok;
+    return (pushed: ok, payBlocked: payBlocked);
   }
 
   Future<_PushOutcome> _pushOne(
@@ -731,26 +815,40 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
 
   // ---------------- PULL ----------------
 
-  Future<int> _pullAll(
+  /// Pull từng collection — mỗi collection trả null khi fetch lỗi
+  /// (phân biệt "lỗi" với "không có gì mới", DS-027 §1 a2). `ok` = số
+  /// collection fetch thành công (quyết định có đóng dấu `at` không).
+  Future<({int pulled, int ok, int failed})> _pullAll(
     PbClient pb, {
     required String lot,
     required String customerId,
     required String devId,
     AppUser? user,
   }) async {
-    var n = 0;
-    n += await _pullZones(pb, lot: lot, devId: devId);
-    n += await _pullSpots(pb, lot: lot, devId: devId);
+    var pulled = 0;
+    var ok = 0;
+    var failed = 0;
+    void tally(int? r) {
+      if (r == null) {
+        failed++;
+      } else {
+        ok++;
+        pulled += r;
+      }
+    }
+
+    tally(await _pullZones(pb, lot: lot, devId: devId));
+    tally(await _pullSpots(pb, lot: lot, devId: devId));
     // Mine-only: chỉ khi đã login (guest → bỏ qua, không lộ dữ liệu người khác).
     if (user != null) {
       final phone = user.phone ?? user.username;
-      n += await _pullVehicles(pb, lot: lot, customerId: customerId, devId: devId, phone: phone);
-      n += await _pullPasses(pb, lot: lot, customerId: customerId, devId: devId, phone: phone);
-      n += await _pullReservations(pb, lot: lot, customerId: customerId, devId: devId, user: user);
-      n += await _pullSessions(pb, lot: lot, customerId: customerId, devId: devId, phone: phone);
-      n += await _pullPayments(pb, lot: lot, devId: devId);
+      tally(await _pullVehicles(pb, lot: lot, customerId: customerId, devId: devId, phone: phone));
+      tally(await _pullPasses(pb, lot: lot, customerId: customerId, devId: devId, phone: phone));
+      tally(await _pullReservations(pb, lot: lot, customerId: customerId, devId: devId, user: user));
+      tally(await _pullSessions(pb, lot: lot, customerId: customerId, devId: devId, phone: phone));
+      tally(await _pullPayments(pb, lot: lot, devId: devId));
     }
-    return n;
+    return (pulled: pulled, ok: ok, failed: failed);
   }
 
   String _lotFilter(String lot) =>
@@ -777,7 +875,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     } catch (_) {}
   }
 
-  Future<int> _pullZones(PbClient pb, {required String lot, required String devId}) async {
+  Future<int?> _pullZones(PbClient pb, {required String lot, required String devId}) async {
     final last = await _lastPull('zones');
     late List<RecordModel> items;
     try {
@@ -790,7 +888,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     String? maxUpdated = last;
@@ -890,7 +988,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
-  Future<int> _pullSpots(PbClient pb, {required String lot, required String devId}) async {
+  Future<int?> _pullSpots(PbClient pb, {required String lot, required String devId}) async {
     final last = await _lastPull('spots');
     late List<RecordModel> items;
     try {
@@ -903,7 +1001,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     String? maxUpdated = last;
@@ -1031,7 +1129,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
-  Future<int> _pullVehicles(PbClient pb,
+  Future<int?> _pullVehicles(PbClient pb,
       {required String lot, required String customerId, required String devId, required String phone}) async {
     late List<RecordModel> items;
     try {
@@ -1043,7 +1141,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     for (final rec in items) {
@@ -1112,7 +1210,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
-  Future<int> _pullPasses(PbClient pb,
+  Future<int?> _pullPasses(PbClient pb,
       {required String lot, required String customerId, required String devId, required String phone}) async {
     late List<RecordModel> items;
     try {
@@ -1123,7 +1221,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     for (final rec in items) {
@@ -1228,7 +1326,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     });
   }
 
-  Future<int> _pullReservations(PbClient pb,
+  Future<int?> _pullReservations(PbClient pb,
       {required String lot,
       required String customerId,
       required String devId,
@@ -1243,7 +1341,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     for (final rec in items) {
@@ -1436,7 +1534,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
-  Future<int> _pullSessions(PbClient pb,
+  Future<int?> _pullSessions(PbClient pb,
       {required String lot, required String customerId, required String devId, required String phone}) async {
     late List<RecordModel> items;
     try {
@@ -1447,7 +1545,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
           sort: '-updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
-      return 0;
+      return null;
     }
     var n = 0;
     for (final rec in items) {
@@ -1568,7 +1666,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
-  Future<int> _pullPayments(PbClient pb, {required String lot, required String devId}) async {
+  Future<int?> _pullPayments(PbClient pb, {required String lot, required String devId}) async {
     try {
       final d = await _db.db;
       // Sessions gần đây đã map → pull payments theo từng session (giới hạn 20).
@@ -1608,7 +1706,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
       }
       return n;
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 
@@ -1680,12 +1778,34 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
 }
 
 /// Kết quả 1 vòng sync — không throw, không banner đỏ.
+///
+/// MO-027 P1/P3 (DS-027 §1+§3): `at` chỉ non-null khi ≥1 collection pull
+/// không lỗi (caller giữ `at` cũ khi offline); `failed` phân biệt "kéo về 0
+/// vì lỗi" với "kéo về 0 vì không có gì mới"; `payBlocked` lộ gate lite ra UI;
+/// `pending` mirror số outbox còn kẹt để hiện "Còn N thay đổi chưa gửi".
 class SyncResult {
-  const SyncResult({required this.offline, this.pushed = 0, this.pulled = 0, this.at});
+  const SyncResult({
+    required this.offline,
+    this.pushed = 0,
+    this.pulled = 0,
+    this.failed = 0,
+    this.payBlocked = false,
+    this.pending = 0,
+    this.at,
+  });
 
   final bool offline;
   final int pushed;
   final int pulled;
+
+  /// Số collection pull fetch lỗi trong vòng này.
+  final int failed;
+
+  /// Gate money-safety lite đang khóa nhóm payments (persist qua các vòng).
+  final bool payBlocked;
+
+  /// Số row outbox còn pending sau vòng này.
+  final int pending;
   final DateTime? at;
 }
 

@@ -419,7 +419,9 @@ class _MapScreenState extends ConsumerState<MapScreen>
         children: [
           PlateText(c.spotNumber, size: 24),
           const SizedBox(height: AppGaps.s8),
-          Text('Khu ${zone.code} · ${vnd(zone.pricePerHour)}/giờ',
+          // MO-027 P2a (DS-027 §2a): zone pull về giá local = 0 →
+          // KHÔNG render "0₫/giờ" (hiểu lầm miễn phí) mà "Liên hệ quầy".
+          Text(zonePriceLabel(code: zone.code, pricePerHour: zone.pricePerHour),
               style: AppText.body),
           const SizedBox(height: AppGaps.s16),
           if (st == SpotUiState.free && session != null)

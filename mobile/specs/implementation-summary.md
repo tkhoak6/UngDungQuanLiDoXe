@@ -761,3 +761,81 @@
 - `flutter test` ? **All tests passed! (193 tests: 173 cu + 20 moi MO-026)**
 - grep `print(|debugPrint(` trong `lib/` ? 0 match that (3 match la `fingerprint` trong remember_session_store — khong phai print)
 - KHONG chay app, KHONG dung desktop/Electron (theo contract).
+---
+
+# MO-027 - Sync trung thuc mobile (noi DS-027 S1/S2a/S3-mobile: 3 FAIL)
+
+## Pham vi (theo contract MO-027)
+
+- Chi `mobile/*`. Doc `D:\DA\specs\design-qa-05.md` S1/S2a/S3 (FAIL + file:dong),
+  `lib/repos/sync_repo.dart`, `lib/widgets/sync_status.dart`,
+  `lib/state/providers.dart`, `lib/screens/map_screen.dart`,
+  `lib/data/sync_engine.dart` TRUC TIEP.
+- KHONG dung desktop, KHONG sua server, KHONG man doi soat D4 full,
+  KHONG cursor-pagination (>200 rows da khai o MO-026), KHONG doi engine LWW.
+
+## Quyet dinh
+
+### P1 - SyncStatusLine trung thuc (DS-027 S1 a/a2/b/c)
+
+- `SyncResult` mo rong: `pushed/pulled` (giu) + `failed` (so collection pull
+  fetch loi) + `payBlocked` (gate lite) + `pending` (outbox con ket) + `at`.
+- Tung `_pull*` (7 collection) tra `int?`: `null` = fetch loi (phan biet voi
+  `0` = khong co gi moi). `_pullAll` gom thanh `(pulled, ok, failed)`.
+- `syncNow` CHI dong dau `at = now` khi `pullOk >= 1` (>=1 collection pull
+  khong loi). Vong that bai toan phan -> `SyncResult(offline: true, at: null)`
+  - caller giu `at` cu, UI hien "Ngoai tuyen (lan cuoi luc HH:MM)" (khong
+  success gia, khong gio cu gia vo moi). `failed > 0` phan biet "keo ve 0 vi
+  loi" voi "keo ve 0 vi khong co gi moi".
+- `SyncStatus` + `pending`/`payBlocked` (mirror desktop `sync:status.pending`).
+  `pendingOutboxCount()` dem `sync_outbox WHERE synced_at IS NULL`
+  (loai `[PERMANENT]`, khong throw). Pure `syncLineText()` (test duoc):
+  chua sync -> dong offline; offline + at cu -> "lan cuoi luc HH:MM";
+  pending > 0 -> "Con N thay doi chua gui."
+- 3 call site (`sync_status._refresh`, `app._maybeLaunchSweep`,
+  `customer_more` sau push ve) deu truyen `pending`/`payBlocked`, giu `at` cu
+  khi `r.at == null`.
+
+### P2a - Gia zone pull 0d (DS-027 S2a)
+
+- Pure `zonePriceLabel()`: `pricePerHour <= 0` -> "Khu X - Lien he quay"
+  (KHONG render "0d/gio"); gia duong giu format `vnd()` ("5.000 d/gio").
+- `map_screen.dart` (sheet chi tiet o) dung helper nay. Seed local van co
+  gia that nen chi zone pull (gia local-only = 0) moi roi vao nhanh an.
+
+### P3-mobile - Gate lite lo ra UI + persist (DS-027 S3)
+
+- Co `pay_blocked` persist trong `sync_kv` (`_get/_setPayBlockedFlag`,
+  idempotent, khong throw): 3 loi payment lien tiep -> khoa + luu co; 1 payment
+  day thanh cong -> mo khoa + xoa co. Khong con reset im lang sang vong sau.
+- `SyncResult.payBlocked` -> `SyncStatus.payBlocked` -> `SyncStatusLine` dong
+  vang (`AppColors.warningText`, khong them mau ngoai tokens):
+  "... Thanh toan tam giu dong bo - bao quay."
+
+### P2b/P2c, #4 (ghi ro - ngoai scope, khong code)
+
+- 2b (reservation trung bi skip im lang) + 2c (copy "pending" local vs
+  "confirmed" server): chap nhan defer sang Phase D4 dung plan QA; khong them
+  man xung dot/mock copy trong MO-027.
+- #4 cursor-pagination + pull payments 20 sessions: giu nguyen gioi han MO-026.
+
+## File da tao/sua (chi `mobile/`)
+
+| File | Thay doi |
+|---|---|
+| `lib/repos/sync_repo.dart` | `SyncResult` + `failed/payBlocked/pending`; `_pull*` -> `int?` (null = loi fetch); `_pullAll` -> `(pulled, ok, failed)`; `_pushAll` -> `(pushed, payBlocked)` + persist co `sync_kv.pay_blocked` (khoa 3 loi, mo khi 1 payment qua); `syncNow` chi `at=now` khi `pullOk>=1`, else offline + giu at cu; + `pendingOutboxCount()` |
+| `lib/state/providers.dart` | `SyncStatus` + `pending/payBlocked`; pure `syncLineText()` + `zonePriceLabel()` (dung `vnd()`) |
+| `lib/widgets/sync_status.dart` | `_refresh` giu at cu + luu pending/payBlocked; offline+at cu -> "lan cuoi luc HH:MM"; payBlocked -> dong vang; tach `_line()` |
+| `lib/screens/map_screen.dart` | Sheet chi tiet o dung `zonePriceLabel()` (gia 0 -> "Lien he quay") |
+| `lib/app.dart`, `lib/screens/customer_more.dart` | Call site truyen `pending`/`payBlocked`, giu at cu khi `r.at == null` |
+| `test/sync_truthful_mo027_test.dart` (moi, 8 tests) | `syncLineText` 5 + `zonePriceLabel` 3 |
+
+## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` -> **No issues found!**
+- `flutter test` -> **All tests passed! (201 tests: 193 cu + 8 moi MO-027)**
+- grep `print(|debugPrint(` trong `sync_repo.dart` + `sync_status.dart` -> 0 match
+- KHONG chay app, KHONG dung desktop/Electron (theo contract).
+- Chua cover tren VM (ghi ro cho QA): gate persist qua restart (sync_kv tren DB
+  that), pending count voi outbox that, pull loi tung collection voi PB staging
+  (timeout/500), dong vang gate tren man hinh that, "Lien he quay" voi zone pull moi.

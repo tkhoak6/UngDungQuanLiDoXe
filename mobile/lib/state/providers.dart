@@ -2,6 +2,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/format.dart';
 import '../data/pb_client.dart';
 import '../data/qr_key_store.dart';
 import '../data/remember_session_store.dart';
@@ -105,13 +106,46 @@ final offlineProvider = StreamProvider<bool>((ref) {
       .map((results) => results.contains(ConnectivityResult.none));
 });
 
-/// MO-026 MOB-1 — 1 dòng trạng thái sync (không banner đỏ khi offline).
+/// MO-026 MOB-1 + MO-027 P1/P3 — 1 dòng trạng thái sync (không banner đỏ).
 /// - `at` null + offline → chưa đồng bộ lần nào: "Ngoại tuyến — …".
+/// - `pending` > 0 → thêm "Còn N thay đổi chưa gửi".
+/// - `payBlocked` → dòng vàng cảnh báo thu ngân (gate lite persist).
 class SyncStatus {
-  const SyncStatus({this.at, this.offline = true});
+  const SyncStatus(
+      {this.at, this.offline = true, this.pending = 0, this.payBlocked = false});
 
   final DateTime? at;
   final bool offline;
+
+  /// Số thay đổi local còn kẹt chưa đẩy lên server.
+  final int pending;
+
+  /// Gate money-safety lite đang khóa nhóm payments.
+  final bool payBlocked;
+}
+
+/// Pure — text 1 dòng trạng thái sync (MO-027 P1, test được không cần widget).
+/// - Chưa sync lần nào → dòng offline.
+/// - Offline + có `at` cũ → "Ngoại tuyến (lần cuối lúc HH:MM)…" (giờ cũ gắn
+///   chữ "lúc", không giả vờ vừa xong — DS-027 §1b).
+/// - Online + `at` → "Đã đồng bộ HH:MM"; kèm pending khi > 0.
+String syncLineText({required DateTime? at, required bool offline, int pending = 0}) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  final pend = pending > 0 ? ' Còn $pending thay đổi chưa gửi.' : '';
+  if (at == null) return 'Ngoại tuyến — sẽ đồng bộ khi có mạng.$pend';
+  if (offline) {
+    return 'Ngoại tuyến (lần cuối lúc ${two(at.hour)}:${two(at.minute)})'
+        ' — sẽ đồng bộ khi có mạng.$pend';
+  }
+  return 'Đã đồng bộ ${two(at.hour)}:${two(at.minute)}.$pend';
+}
+
+/// Pure — nhãn giá khu trên map (MO-027 P2a, DS-027 §2a).
+/// Zone pull về local giá = 0 (local-only) → KHÔNG render "0₫/giờ"
+/// (gây hiểu là miễn phí) mà hiện "Liên hệ quầy".
+String zonePriceLabel({required String code, required int pricePerHour}) {
+  if (pricePerHour <= 0) return 'Khu $code · Liên hệ quầy';
+  return 'Khu $code · ${vnd(pricePerHour)}/giờ';
 }
 
 /// Breadcrumb vai trò cho redirect: guest / customer / staff / admin.

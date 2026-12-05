@@ -1474,3 +1474,89 @@ check-in/duyệt vé.
 - Chưa chạy: click-through Electron với backend BE-041 thật (guard staff,
   biển lạ, SĐT/lý do invalid từ server, đổi owner rồi check-in lại thấy tên
   mới) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-049 — Banner đỏ `payment_blocked` ở màn Thu phí + Đối soát ca (nối DS-027 §3)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `./specs/design-qa-05.md` §3
+(desktop `src/main/ipc-handlers.ts:561-571` trả `payment_blocked` /
+`payment_block_reason` qua `sync:status` nhưng renderer 0 nơi đọc —
+grep `payment_blocked|sync:status` trong `src/renderer/` = 0 match trước
+FE-049) + `src/shared/types.ts` (`SyncStatusOutput`) TRỰC TIẾP. Không đụng
+main/DB (engine/gate của BE-045 giữ nguyên)/mobile, không restart app.
+
+### QUYẾT ĐỊNH điểm đặt (ghi rõ): SessionsPage + AttendancePage
+
+- `SessionsPage` (màn Thu phí, đỉnh page — cả 2 tab): điểm thu tiền duy
+  nhất của quầy (check-out thu phí + check-in auto-link vé tháng).
+- `AttendancePage` (tab Chấm công, trên banner "chốt bù"): điểm đối soát
+  ca — quầy thấy ngay khi gate khóa, khớp đề xuất DS-027 §3 ("banner đỏ ở
+  màn Thu phí/Đối soát ca").
+- KHÔNG đặt ở RevenuePage/ManagementReports: báo cáo là read-only hậu
+  kiểm, không thu tiền — banner ở đó gây ồn sai chỗ.
+
+### Contract (tin tưởng BE-043/BE-045 song song)
+
+- `sync:status` guard none → `SyncStatusOutput` (có `payment_blocked` /
+  `payment_block_reason`); `sync:now` staff → `SyncNowOutput` (BE-043 §2).
+- Gate khóa: engine giữ row pending, chỉ dừng đẩy nhóm payments — copy
+  banner nói rõ "vẫn thu tiền bình thường" (không chặn quầy sai như gate).
+
+### Types mirror (`renderer/types.ts`)
+
+- Mới `SyncStatusOutput` + `SyncNowOutput` (mirror `src/shared/types.ts`
+  BE-043/BE-045: `payment_blocked/payment_block_reason`, `reason`
+  `ok|offline|no-lot|pull-error`, `pulled/pushed/pending`).
+
+### Adapter + mock (`lib/api.ts`, `lib/mockApi.ts`)
+
+- `RendererApi.syncStatus()/syncNow()` → IPC typed `sync:status`/`sync:now`
+  (backend cũ thiếu kênh → throw → bắt + lỗi Việt thân thiện, cùng pattern
+  FE-035 `cancelTodayReservation`); `sync:now` trả message BE render thẳng.
+- Mock mirror contract + điều khiển QA không cần backend:
+  `mockSyncState {online, paymentBlocked, paymentReason, pending}` (mặc
+  định unblocked + online) + export `__setMockSyncState(patch)` (ghi đè
+  từng phần). `syncStatus` blocked → `payment_block_reason` từ state, offline
+  → `last_error` Việt; `syncNow` offline → `{ran:false, reason:'offline'}`,
+  blocked → `{ran:true}` + message "vẫn tạm giữ" (KHÔNG tự mở gate — gate
+  do engine quyết, QA mở bằng setter).
+
+### Hook + banner (`lib/useSyncStatus.ts` mới, `components/PaymentBlockedBanner.tsx` mới)
+
+- `useSyncStatus(pollMs = 30000)`: poll cùng nhịp các poll sẵn có (fee tick
+  30s, giữ chỗ 60s) + bỏ qua khi tab ẩn (`document.hidden`) — KHÔNG spam
+  IPC. Trả `{status, data, error, blocked, reason, online, syncing,
+  syncMessage, reload, syncNow}`; `syncNow` xong refresh cờ ngay.
+- `PaymentBlockedBanner` (tự chứa, không props): 5 states —
+  loading (dòng chờ `role="status"`, không đỏ oan lúc boot) ·
+  error (warning + "Thử lại", không đỏ khi chưa chắc gate mở) ·
+  offline chưa blocked (warning "Mất kết nối… vẫn thu tiền bình thường…",
+  không đỏ oan như MO-010 đã sửa) ·
+  blocked (danger `role="alert"`, copy nguyên văn contract: "Đồng bộ thanh
+  toán đang tạm giữ: {reason} — vẫn thu tiền bình thường, báo kỹ thuật đối
+  soát." + nút "Đồng bộ ngay" `aria-busy`, kết quả inline `role="status"`
+  + nút "Kiểm tra lại trạng thái") ·
+  unblocked (ẩn hẳn — không banner xanh ồn).
+
+### Files
+
+- `src/renderer/types.ts` (mới 2 interfaces mirror).
+- `src/renderer/lib/api.ts` (interface + impl bridge + try/catch).
+- `src/renderer/lib/mockApi.ts` (mock state + setter + 2 IPC).
+- `src/renderer/lib/useSyncStatus.ts` (mới, poll 30s + skip hidden).
+- `src/renderer/components/PaymentBlockedBanner.tsx` (mới, 5 states).
+- `src/renderer/pages/SessionsPage.tsx` (banner đỉnh page thu phí).
+- `src/renderer/pages/AttendancePage.tsx` (banner tab đối soát ca).
+
+### Verification (FE-049)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Không `console.log` (`src/renderer`: 0 match).
+- `npm run build:renderer` (vite) → **built in 6.87s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron với engine BE-045 thật (khóa gate 3 lỗi
+  payment → banner đỏ 2 màn + "Đồng bộ ngay" → message; browser-dev:
+  `__setMockSyncState({paymentBlocked:true, paymentReason:'…'})` →
+  banner đỏ, `{online:false}` → warning offline) — chờ designer QA tay
+  (Phase 3).

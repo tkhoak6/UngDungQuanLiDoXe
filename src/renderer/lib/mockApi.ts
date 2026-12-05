@@ -52,6 +52,8 @@ import type {
   NotifyEvent,
   ParkingSettings,
   RestoreFromFileOutput,
+  SyncNowOutput,
+  SyncStatusOutput,
   TxListInput,
   TxRow,
 } from '../types';
@@ -419,6 +421,20 @@ let mockSettings: ParkingSettings = {
   vietqr_enabled: true,
   updated_at: '2026-10-24T08:00:00Z',
 };
+
+// FE-049: trạng thái sync/mock money-gate cho browser-dev (browser không có
+// IPC thật). Mặc định unblocked + online; QA điều khiển qua
+// `__setMockSyncState` (ghi đè từng phần, không reset phần còn lại).
+export const mockSyncState: { online: boolean; paymentBlocked: boolean; paymentReason: string | null; pending: number } = {
+  online: true,
+  paymentBlocked: false,
+  paymentReason: null,
+  pending: 0,
+};
+
+export function __setMockSyncState(patch: Partial<{ online: boolean; paymentBlocked: boolean; paymentReason: string | null; pending: number }>): void {
+  Object.assign(mockSyncState, patch);
+}
 
 const attendance: Attendance[] = (() => {
   const today = todayLocal();
@@ -2108,6 +2124,59 @@ export const mockApi: RendererApi = {
       return { ok: true, data: { quiet: false, fired: fired.filter((f) => f.event === sample), deferred: [] } };
     }
     return { ok: true, data: { quiet: false, fired, deferred: [] } };
+  },
+
+  // FE-049 mock `sync:status`/`sync:now` (mirror BE-043/BE-045 money-gate).
+  // Mặc định unblocked + online để QA luồng thường; QA bật gate bằng
+  // `__setMockSyncState({ paymentBlocked: true, paymentReason: '…' })`,
+  // giả offline bằng `{ online: false }` — không cần backend thật.
+  async syncStatus(): Promise<ApiResult<SyncStatusOutput>> {
+    await delay(200);
+    return {
+      ok: true,
+      data: {
+        online: mockSyncState.online,
+        parking_lot: mockSettings.pb_parking_lot,
+        device_id: 'mock-device-1',
+        last_pull: { zones: null, spots: null, reservations: null },
+        pending: mockSyncState.pending,
+        last_run_at: new Date().toISOString(),
+        last_error: mockSyncState.online ? null : 'Mất kết nối máy chủ online.',
+        payment_blocked: mockSyncState.paymentBlocked,
+        payment_block_reason: mockSyncState.paymentBlocked ? mockSyncState.paymentReason : null,
+      },
+    };
+  },
+
+  async syncNow(): Promise<ApiResult<SyncNowOutput>> {
+    await delay(600);
+    if (!mockSyncState.online) {
+      return { ok: true, data: { ran: false, reason: 'offline', message: 'Mất kết nối — sẽ đồng bộ khi có mạng.', pending: mockSyncState.pending } };
+    }
+    if (mockSyncState.paymentBlocked) {
+      return {
+        ok: true,
+        data: {
+          ran: true,
+          reason: 'ok',
+          message: 'Đã chạy 1 vòng — thanh toán vẫn tạm giữ, báo kỹ thuật đối soát.',
+          pulled: { zones: 0, spots: 0, reservations: 0 },
+          pushed: { zones: 0, spots: 0, vehicles: 0, passes: 0, sessions: 0, payments: 0, reservations: 0, refunds: 0, total: 0 },
+          pending: mockSyncState.pending,
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        ran: true,
+        reason: 'ok',
+        message: 'Đồng bộ xong.',
+        pulled: { zones: 0, spots: 0, reservations: 0 },
+        pushed: { zones: 0, spots: 0, vehicles: 0, passes: 0, sessions: 0, payments: 0, reservations: 0, refunds: 0, total: 0 },
+        pending: mockSyncState.pending,
+      },
+    };
   },
 
   // FE-048 mock `vehicles:transfer-owner` (mirror contract BE-041): guard staff

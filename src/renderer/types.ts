@@ -747,3 +747,38 @@ export interface NotifyTestOutput {
   fired: NotifyFireItem[]; // Toast đã bắn (hoặc sẽ bắn ngay khi dry-run ngoài giờ im lặng)
   deferred: NotifyFireItem[]; // bị hoãn tới 06:05 (E1/E4 trong quiet-hours)
 }
+
+// ---- Sync nền 2 chiều (nối BE-043/BE-045/BE-046, mirrors src/shared/types.ts) ----
+// FE-049: renderer đọc `sync:status.payment_blocked` → banner đỏ ở màn tiền.
+// `sync:status` guard none (badge offline); `sync:now` staff (chạy 1 vòng tay).
+export interface SyncStatusOutput {
+  online: boolean; // ping /api/health gần nhất
+  parking_lot: string | null; // null = chưa cấu hình = local-only
+  device_id: string; // định danh máy quầy (UUID, 1 lần/máy)
+  last_pull: Record<string, string | null>; // entity → updated server lớn nhất đã pull
+  pending: number; // số row outbox chưa đẩy (synced_at IS NULL)
+  last_run_at: string | null; // ISO lần worker/sync:now chạy gần nhất
+  last_error: string | null; // lỗi Việt gọn lần chạy gần nhất (không payload)
+  // BE-045 (D3): safety gate tiền — true = tạm dừng đẩy nhóm payments trong phiên.
+  payment_blocked: boolean;
+  payment_block_reason: string | null;
+}
+
+export interface SyncNowOutput {
+  ran: boolean; // false = bỏ qua (offline/chưa cấu hình lot)
+  reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
+  message?: string; // câu tiếng Việt render trực tiếp
+  pulled?: { zones: number; spots: number; reservations: number };
+  pushed?: {
+    zones: number;
+    spots: number;
+    vehicles: number;
+    passes: number;
+    sessions: number;
+    payments: number;
+    reservations: number;
+    refunds: number;
+    total: number;
+  };
+  pending?: number; // outbox còn lại sau vòng này
+}

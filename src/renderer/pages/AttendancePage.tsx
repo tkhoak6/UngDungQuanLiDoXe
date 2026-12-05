@@ -11,6 +11,7 @@ import { AttendanceShifts } from './AttendanceShifts';
 import { AttendanceTable, type AttendanceRange } from './AttendanceTable';
 import { CheckInDialog, CheckOutDialog } from './AttendanceDialogs';
 import { NotifyFallbackBanner, NotifyRationaleDialog } from '../components/NotifyBanner';
+import { PaymentBlockedBanner } from '../components/PaymentBlockedBanner';
 import { shouldShowNotifyRationale } from '../lib/notify';
 
 type Status = 'loading' | 'error' | 'ready';
@@ -378,6 +379,9 @@ export function AttendancePage({ highlightAttendanceId = null }: { highlightAtte
 
       {!(isAdmin && tab === 'shifts') && (
       <>
+      {/* FE-049 (nối BE-045 money-gate): banner đỏ ở điểm đối soát ca —
+          quầy thấy ngay khi gate khóa mà không cần mở màn khác. */}
+      <PaymentBlockedBanner />
       {pending !== null && (
         <div
           style={{ marginBottom: 12 }}

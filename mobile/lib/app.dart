@@ -382,8 +382,12 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     // best-effort nền, không chặn UI, không báo đỏ (kết quả → syncStatus).
     try {
       final r = await ref.read(syncRepoProvider).syncNow(user: session);
-      ref.read(syncStatusProvider.notifier).state =
-          SyncStatus(at: r.at, offline: r.offline && r.at == null);
+      ref.read(syncStatusProvider.notifier).state = SyncStatus(
+        at: r.at,
+        offline: r.at == null ? true : r.offline,
+        pending: r.pending,
+        payBlocked: r.payBlocked,
+      );
     } catch (_) {
       // Bỏ qua — outbox còn thì lần mở app sau thử tiếp.
     }
