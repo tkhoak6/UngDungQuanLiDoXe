@@ -3,7 +3,7 @@
 
 import { callApi } from './api';
 import { mockApi } from './mockApi';
-import { formatDateTime, formatVND } from './format';
+import { formatDateShort, formatDateTime, formatVND } from './format';
 import { TX_KIND_LABEL, downloadXls } from './management';
 import type { PaymentMethod, TxKind, TxRow } from '../types';
 
@@ -66,6 +66,22 @@ export interface SummaryKpi {
   revenue: number;
   entries: number;
   avg: number;
+}
+
+/** Báo cáo doanh thu theo ngày: popup in tổng hợp + bảng chi tiết (pattern
+ * giống openSummaryPrint — popup là document riêng nên không dính CSS in K80
+ * của app; user chọn "Lưu thành PDF" ở hộp thoại in để ra PDF thật). */
+export function openRevenuePrint(
+  filter: { from: string; to: string; zoneLabel: string; kindLabel: string },
+  summary: SummaryKpi & { exits: number; casual: number; monthly: number },
+  rows: Array<{ day: string; entries: number; exits: number; casual: number; monthly: number; total: number }>,
+): { ok: boolean; error?: string } {
+  const w = window.open('', '_blank', 'width=900,height=700');
+  if (!w) return { ok: false, error: 'Trình duyệt chặn cửa sổ in — cho phép popup để xuất PDF.' };
+  const bodyRows = rows.map((r) => `<tr><td>${formatDateShort(r.day)}</td><td style="text-align:right">${r.entries}</td><td style="text-align:right">${r.exits}</td><td style="text-align:right">${formatVND(r.casual)}</td><td style="text-align:right">${formatVND(r.monthly)}</td><td style="text-align:right"><b>${formatVND(r.total)}</b></td></tr>`).join('');
+  w.document.write(`<html><head><meta charset="utf-8"><title>Báo cáo doanh thu ${filter.from} → ${filter.to}</title></head><body style="font-family:sans-serif"><h2>Báo cáo doanh thu ${filter.from} → ${filter.to}</h2><p>${filter.zoneLabel} · ${filter.kindLabel}</p><p>Tổng doanh thu: <b>${formatVND(summary.revenue)}</b> · Tổng lượt xe: <b>${summary.entries}</b> · Trung bình/lượt: <b>${formatVND(summary.avg)}</b></p><table border="1" cellpadding="4" cellspacing="0"><tr><th>Ngày</th><th>Lượt vào</th><th>Lượt ra</th><th>Vé lượt</th><th>Vé tháng</th><th>Tổng</th></tr>${bodyRows}<tr><td><b>Tổng</b></td><td style="text-align:right"><b>${summary.entries}</b></td><td style="text-align:right"><b>${summary.exits}</b></td><td style="text-align:right"><b>${formatVND(summary.casual)}</b></td><td style="text-align:right"><b>${formatVND(summary.monthly)}</b></td><td style="text-align:right"><b>${formatVND(summary.revenue)}</b></td></tr></table><p>${rows.length} ngày — chi tiết từng ngày như bảng trên màn hình.</p><script>window.print()<\/script></body></html>`);
+  w.document.close();
+  return { ok: true };
 }
 
 /** PDF = bản in tổng hợp + phụ lục tối đa 500 dòng (spec M1.2). */

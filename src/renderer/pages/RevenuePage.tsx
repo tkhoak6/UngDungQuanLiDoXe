@@ -3,6 +3,8 @@ import { Button, EmptyState, RetryPanel, SkeletonRows, Toasts, type ToastItem } 
 import { callApi } from '../lib/api';
 import { mockApi } from '../lib/mockApi';
 import { formatDateShort, formatVND, todayLocal } from '../lib/format';
+import { downloadXls } from '../lib/management';
+import { openRevenuePrint } from '../lib/management-export';
 import type { MonthlyPass, ParkingZone } from '../types';
 
 type Status = 'loading' | 'error' | 'empty' | 'ready';
@@ -135,15 +137,71 @@ export function RevenuePage(): JSX.Element {
 
   const maxTotal = Math.max(1, ...rows.map((r) => r.total));
 
-  async function handleExport(kind: 'excel' | 'pdf'): Promise<void> {
-    setExporting(kind);
-    setProgress(0);
-    for (const p of [25, 55, 85, 100]) {
-      await new Promise((r) => setTimeout(r, 220));
-      setProgress(p);
+  // FE-045: xuất thật qua downloadXls (zero-dep .xls, pattern ActivityPage +
+  // lib/management) — đúng bảng đang hiển thị + dòng TỔNG + KPI trong tiêu đề.
+  // Không còn toast tên file bịa: toast hiện filename thật vừa tải.
+  async function handleExportExcel(): Promise<void> {
+    if (rows.length === 0) {
+      pushToast('danger', 'Không có dữ liệu để xuất — mở rộng khoảng ngày hoặc đổi khu vực.');
+      return;
     }
+    setExporting('excel');
+    setProgress(30);
+    const zoneLabel = zoneId === 'all' ? 'Mọi khu vực' : (zones.find((z) => z.id === zoneId)?.name ?? 'Mọi khu vực');
+    const kindLabel = ticketKind === 'all' ? 'Mọi loại vé' : ticketKind === 'casual' ? 'Vé lượt' : 'Vé tháng';
+    const head = ['Ngày', 'Lượt vào', 'Lượt ra', 'Vé lượt (VND)', 'Vé tháng (VND)', 'Tổng (VND)'];
+    const body = rows.map((r) => [
+      formatDateShort(r.day),
+      String(r.entries),
+      String(r.exits),
+      String(Math.round(r.casual)),
+      String(Math.round(r.monthly)),
+      String(Math.round(r.total)),
+    ]);
+    body.push([
+      'TỔNG',
+      String(totals.entries),
+      String(totals.exits),
+      String(Math.round(totals.casual)),
+      String(Math.round(totals.monthly)),
+      String(Math.round(totals.total)),
+    ]);
+    const filename = `bao_cao_doanh_thu_${to.replaceAll('-', '')}.xls`;
+    downloadXls(
+      filename,
+      `Báo cáo doanh thu ${from} → ${to} — ${zoneLabel} · ${kindLabel} — Tổng ${formatVND(totals.total)} · ${totals.entries} lượt xe · TB/lượt ${formatVND(totals.entries === 0 ? 0 : totals.total / totals.entries)}`,
+      head,
+      body,
+    );
+    setProgress(100);
+    await new Promise((r) => setTimeout(r, 150));
     setExporting(null);
-    pushToast('success', `Xuất xong: bao_cao_${to.replaceAll('-', '')}.${kind === 'excel' ? 'xlsx' : 'pdf'}`);
+    pushToast('success', `Xuất xong: ${filename} (${rows.length} ngày)`);
+  }
+
+  // FE-045: KHÔNG có lib PDF trong project (không jspdf) → chọn in qua popup
+  // print (pattern openSummaryPrint của ManagementReports): popup là document
+  // riêng nên không dính CSS in K80 của app; user chọn "Lưu thành PDF" ở hộp
+  // thoại in để ra PDF thật. Không toast giả.
+  function handleExportPdf(): void {
+    if (rows.length === 0) {
+      pushToast('danger', 'Không có dữ liệu để xuất — mở rộng khoảng ngày hoặc đổi khu vực.');
+      return;
+    }
+    setExporting('pdf');
+    const zoneLabel = zoneId === 'all' ? 'Mọi khu vực' : (zones.find((z) => z.id === zoneId)?.name ?? 'Mọi khu vực');
+    const kindLabel = ticketKind === 'all' ? 'Mọi loại vé' : ticketKind === 'casual' ? 'Vé lượt' : 'Vé tháng';
+    const out = openRevenuePrint(
+      { from, to, zoneLabel, kindLabel },
+      { revenue: totals.total, entries: totals.entries, avg: totals.entries === 0 ? 0 : totals.total / totals.entries, exits: totals.exits, casual: totals.casual, monthly: totals.monthly },
+      rows,
+    );
+    setExporting(null);
+    if (!out.ok) {
+      pushToast('danger', out.error ?? 'Xuất PDF thất bại.');
+      return;
+    }
+    pushToast('success', 'Đã mở bản in doanh thu — chọn "Lưu thành PDF" ở hộp thoại in.');
   }
 
   return (
@@ -172,10 +230,10 @@ export function RevenuePage(): JSX.Element {
           <option value="monthly">Vé tháng</option>
         </select>
         <span className="spacer" />
-        <button className="btn btn-neutral" disabled={exporting !== null} aria-busy={exporting === 'excel'} onClick={() => void handleExport('excel')}>
+        <button className="btn btn-neutral" disabled={exporting !== null || rows.length === 0} aria-busy={exporting === 'excel'} title={rows.length === 0 ? 'Không có dữ liệu để xuất' : undefined} onClick={() => void handleExportExcel()}>
           {exporting === 'excel' ? `Đang xuất ${progress}%` : 'Xuất Excel'}
         </button>
-        <button className="btn btn-neutral" disabled={exporting !== null} aria-busy={exporting === 'pdf'} onClick={() => void handleExport('pdf')}>
+        <button className="btn btn-neutral" disabled={exporting !== null || rows.length === 0} aria-busy={exporting === 'pdf'} title={rows.length === 0 ? 'Không có dữ liệu để xuất' : undefined} onClick={handleExportPdf}>
           {exporting === 'pdf' ? `Đang xuất ${progress}%` : 'Xuất PDF'}
         </button>
       </div>

@@ -1218,3 +1218,60 @@ Chủ sản phẩm yêu cầu gỡ hẳn màn "Đổi mật khẩu bắt buộc"
 
 - `npx tsc --noEmit` → **pass** (0 lỗi).
 - → **verified**.
+
+---
+
+## FE-045 — Xuất Excel/PDF thật trang Báo cáo (nối RV desktop)
+
+Chỉ `src/renderer/pages/RevenuePage.tsx` + `src/renderer/lib/management-export.ts`
+(mới helper dùng chung). Không đụng main/DB/mobile, không restart app.
+
+### Vấn đề
+
+- `handleExport` cũ chỉ animate progress + toast tên file bịa
+  (`bao_cao_<to>.xlsx/.pdf`) — KHÔNG tạo file, sai cả đuôi `.xlsx` (project
+  dùng `.xls` zero-dep HTML-table).
+
+### Excel thật (`handleExportExcel`)
+
+- Dùng `downloadXls` có sẵn (`lib/management.ts:172`) — đúng pattern
+  ActivityPage/ManagementReports, không thêm dep.
+- Nội dung = đúng bảng đang hiển thị: Ngày (dd/mm/yyyy) · Lượt vào · Lượt ra ·
+  Vé lượt · Vé tháng · Tổng (số thô, không ký hiệu ₫ để Excel tính toán được) +
+  dòng **TỔNG** cuối + KPI đầu trang nhúng trong tiêu đề sheet (tổng · lượt xe ·
+  TB/lượt) + nhãn filter (khu vực · loại vé) để đối soát đúng kỳ đang xem.
+- Filename thật `bao_cao_doanh_thu_YYYYMMDD.xls` (`to` compact, khớp mẫu
+  `management-export.ts:50-63`); toast success hiện **tên file thật vừa tải**
+  + số ngày (`Xuất xong: {filename} ({N} ngày)`).
+- Nút disable khi `rows.length === 0` (+ `title` "Không có dữ liệu để xuất");
+  guard empty toast danger khi gọi programmatic.
+
+### PDF (QUYẾT ĐỊNH — ghi rõ): popup print, KHÔNG lib mới
+
+- Project chưa có lib PDF (không jspdf) → KHÔNG thêm dep chỉ để xuất 1 bảng.
+  Chọn popup print qua helper mới `openRevenuePrint` trong
+  `lib/management-export.ts` (pattern `openSummaryPrint` của ManagementReports):
+  popup là document riêng nên **không dính CSS in K80** của app (in trực tiếp
+  trang sẽ ra trắng vì `@media print` chỉ hiện `.print-area`); user chọn
+  **"Lưu thành PDF"** ở hộp thoại in để ra PDF thật.
+- Popup gồm: kỳ + nhãn filter, KPI (tổng · lượt xe · TB/lượt), bảng đủ cột +
+  dòng TỔNG. Popup chặn → lỗi Việt thân thiện; thành công → toast trung thực
+  "Đã mở bản in doanh thu — chọn…" (không toast giả "xuất xong PDF").
+
+### Files
+
+- `src/renderer/pages/RevenuePage.tsx` (xóa `handleExport` giả → 2 handler
+  thật + disable empty).
+- `src/renderer/lib/management-export.ts` (mới `openRevenuePrint` + import
+  `formatDateShort`).
+
+### Verification (FE-045)
+
+- `npx tsc --noEmit` → **pass** (0 lỗi).
+- Không `console.log` (grep `RevenuePage.tsx`: 0 match).
+- `npm run build:renderer` (vite) → **built in 8.18s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron (bấm 2 nút → file `.xls` rớt vào Downloads
+  mở được bằng Excel + popup in → Save as PDF; case popup-blocked) — không có
+  DevTools/browser trong môi trường này → **partially_verified**, chờ designer
+  QA tay (Phase 3).
