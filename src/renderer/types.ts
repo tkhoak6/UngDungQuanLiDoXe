@@ -367,6 +367,44 @@ export interface PassConfirmOutput {
   payment: Payment | null; // approve → payment thu tại quầy; reject → null
 }
 
+// ---- Cầu vé mobile 1 chiều (BE-040, FE-046) — mirrors src/shared/types.ts.
+// Server PocketBase passes KHÔNG có status 'pending' (enum active/expired/
+// suspended/cancelled) và thiếu pass_code/customer_name/customer_phone/zone —
+// mobile POST suspended+unpaid+note marker, desktop map về shape dưới
+// (field server thiếu → null). Import về local thành `pending` rồi duyệt theo
+// luồng cũ (`passes:confirm`).
+export interface RemotePendingPass {
+  server_id: string; // id record PocketBase (dùng cho import-remote)
+  license_plate: string | null; // UPPERCASE, strip space (null = thiếu)
+  vehicle_type_raw: string | null; // enum server gốc
+  vehicle_type: VehicleType | null; // map local (null = desktop chưa hỗ trợ)
+  customer_name: string | null; // parse từ note (server không có cột)
+  customer_phone: string | null; // parse từ note (server không có cột)
+  mobile_code: string | null; // code= trong note (mã mobile-local, chỉ hiển thị)
+  package_months: 1 | 3 | 6 | 12 | null; // months= trong note (fallback pass_type)
+  zone_id: null; // server passes không có field zone → luôn null (= mọi khu)
+  start_date: string | null; // YYYY-MM-DD
+  end_date: string | null; // YYYY-MM-DD
+  price: number | null; // VND (giữ nguyên giá mobile khi import)
+  payment_method_raw: string | null; // enum server gốc
+  payment_method: PaymentMethod | null; // map local (null → default 'cash')
+  pass_type: string | null; // monthly/quarterly/yearly (tham khảo)
+  note: string | null; // note gốc server
+  server_created: string | null;
+  importable: boolean; // false = hiện cho quầy thấy nhưng chặn import
+  import_block_reason: string | null; // lý do chặn (tiếng Việt)
+  already_imported: boolean; // true = vé này đã nhập về local trước đó
+}
+
+export interface PassesPendingRemoteOutput {
+  rows: RemotePendingPass[]; // sort server created desc
+  lot_filter_applied: boolean; // false = desktop chưa cấu hình bãi → hiện mọi bãi (demo)
+}
+
+export interface PassesImportRemoteInput {
+  server_id: string; // id record PocketBase từ pending-remote
+}
+
 // Staff area S3 (spec ./specs/staff-area.md §S3, nối BE-013) — mirrors
 // src/shared/types.ts. Ca + chấm công/bàn giao. Quy ước ca đêm:
 // work_date = NGÀY BẮT ĐẦU CA; đối soát lệch chỉ Warning, không chặn.

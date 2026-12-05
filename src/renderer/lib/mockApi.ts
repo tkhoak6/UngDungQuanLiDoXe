@@ -24,7 +24,9 @@ import type {
   ParkingSession,
   ParkingZone,
   PassConfirmInput,
+  PassesPendingRemoteOutput,
   PaymentMethod,
+  RemotePendingPass,
   Reservation,
   RevenueDaily,
   SessionsDaily,
@@ -539,6 +541,108 @@ function mockShiftRevenue(me: number, from: string, to: string): { cash: number;
   }
   return out;
 }
+
+// FE-046 mock cầu vé mobile (mirror BE-040 `passes:pending-remote` +
+// `passes:import-remote`): 2 vé chờ demo (1 nhập được + 1 đã nhập trước đó) +
+// FE-047 thêm 1 vé thiếu danh tính (vẫn nhập được, FE cảnh báo đối soát) +
+// 1 dòng rác chặn import (xe đạp — local CHECK chỉ car/motorbike).
+// `lot_filter_applied: false` = demo quầy chưa cấu hình mã bãi → hiện mọi bãi.
+const remotePendingSeeds: RemotePendingPass[] = (() => {
+  const start = todayLocal();
+  return [
+    {
+      server_id: 'pb-demo-0001',
+      license_plate: '51H-88888',
+      vehicle_type_raw: 'motorbike',
+      vehicle_type: 'motorbike',
+      customer_name: 'Nguyễn Văn Mobile',
+      customer_phone: '0905555101',
+      mobile_code: 'MT-9-0007',
+      package_months: 3,
+      zone_id: null,
+      start_date: start,
+      end_date: addMonths(start, 3),
+      price: 900000,
+      payment_method_raw: 'bank_transfer',
+      payment_method: 'transfer',
+      pass_type: 'quarterly',
+      note: '[PENDING_REVIEW] code=MT-9-0007; name=Nguyen Van Mobile; phone=0905555101; months=3',
+      server_created: `${start}T09:15:00.000Z`,
+      importable: true,
+      import_block_reason: null,
+      already_imported: false,
+    },
+    {
+      server_id: 'pb-demo-0002',
+      license_plate: '51G-24680',
+      vehicle_type_raw: 'car',
+      vehicle_type: 'car',
+      customer_name: 'Trần Thị Mobile',
+      customer_phone: '0905555102',
+      mobile_code: 'MT-9-0008',
+      package_months: 1,
+      zone_id: null,
+      start_date: start,
+      end_date: addMonths(start, 1),
+      price: 300000,
+      payment_method_raw: 'cash',
+      payment_method: 'cash',
+      pass_type: 'monthly',
+      note: '[PENDING_REVIEW] code=MT-9-0008; name=Tran Thi Mobile; phone=0905555102; months=1',
+      server_created: `${start}T08:40:00.000Z`,
+      importable: true,
+      import_block_reason: null,
+      already_imported: true, // demo badge "Đã nhập" + chặn nhập lại
+    },
+    {
+      server_id: 'pb-demo-0003',
+      license_plate: 'XEDAP01',
+      vehicle_type_raw: 'bicycle',
+      vehicle_type: null, // desktop chưa hỗ trợ — local CHECK chỉ car/motorbike
+      customer_name: 'Lê Văn Đạp',
+      customer_phone: '0905555103',
+      mobile_code: 'MT-9-0009',
+      package_months: 1,
+      zone_id: null,
+      start_date: start,
+      end_date: addMonths(start, 1),
+      price: 300000,
+      payment_method_raw: 'momo',
+      payment_method: 'e_wallet',
+      pass_type: 'monthly',
+      note: '[PENDING_REVIEW] code=MT-9-0009; name=Le Van Dap; phone=0905555103; months=1',
+      server_created: `${start}T08:05:00.000Z`,
+      importable: false,
+      import_block_reason: 'Loại xe đạp chưa được hỗ trợ — chỉ nhận ô tô/xe máy.',
+      already_imported: false,
+    },
+    {
+      // FE-047 (nối DS-024 QA-1): vé thiếu danh tính nhưng vẫn nhập được
+      // (BE chỉ chặn thiếu plate/type/ngày/giá) — FE hiện badge đối soát +
+      // dialog xác nhận trước nhập + toast cảnh báo sau nhập.
+      server_id: 'pb-demo-0004',
+      license_plate: '51H-44680',
+      vehicle_type_raw: 'motorbike',
+      vehicle_type: 'motorbike',
+      customer_name: null,
+      customer_phone: null,
+      mobile_code: null,
+      package_months: 1,
+      zone_id: null,
+      start_date: start,
+      end_date: addMonths(start, 1),
+      price: 300000,
+      payment_method_raw: 'cash',
+      payment_method: 'cash',
+      pass_type: 'monthly',
+      note: '[PENDING_REVIEW] months=1',
+      server_created: `${start}T07:50:00.000Z`,
+      importable: true,
+      import_block_reason: null,
+      already_imported: false,
+    },
+  ];
+})();
 
 export const mockApi: RendererApi = {
   // FE-026 mock remember-me (mirror BE-023): remember=true → cấp token demo
@@ -1457,6 +1561,59 @@ export const mockApi: RendererApi = {
     if (row.status !== 'pending') return { ok: false, error: `Mã ${code} không còn hiệu lực — không thể hủy.` };
     reservations.splice(idx, 1, { ...row, status: 'cancelled', updated_at: now });
     return { ok: true, data: reservations[idx] };
+  },
+
+  // FE-046 mock `passes:pending-remote` + `passes:import-remote` (mirror BE-040):
+  // guard `pass_sale`; import thành công → INSERT vé `pending` vào passes[]
+  // (hiện ngay ở tab "Chờ xác nhận", duyệt bằng `confirmPass` như vé tại chỗ).
+  async pendingRemotePasses(): Promise<ApiResult<PassesPendingRemoteOutput>> {
+    await delay(350);
+    const deniedRemote = mockRequirePerm(currentStaffId, 'pass_sale');
+    if (deniedRemote) return { ok: false, error: deniedRemote };
+    return { ok: true, data: { rows: [...remotePendingSeeds], lot_filter_applied: false } };
+  },
+
+  async importRemotePass(serverId: string): Promise<ApiResult<MonthlyPass>> {
+    await delay(500);
+    const deniedImp = mockRequirePerm(currentStaffId, 'pass_sale');
+    if (deniedImp) return { ok: false, error: deniedImp };
+    const idx = remotePendingSeeds.findIndex((r) => r.server_id === serverId);
+    if (idx === -1) return { ok: false, error: 'Không tìm thấy vé chờ trên máy chủ — bấm Tải lại.' };
+    const row = remotePendingSeeds[idx];
+    if (!row.importable) return { ok: false, error: row.import_block_reason ?? 'Vé này chưa nhập được.' };
+    if (row.already_imported) {
+      return { ok: false, error: `Vé ${row.license_plate ?? row.mobile_code ?? ''} đã nhập về quầy trước đó — xem ở tab Chờ xác nhận.` };
+    }
+    // Thiếu field thiết yếu (biển/ngày/giá) → chặn như backend bước 5.
+    if (!row.license_plate || !row.start_date || !row.end_date || row.price === null || row.vehicle_type === null) {
+      return { ok: false, error: 'Thông tin vé trên máy chủ chưa đủ — đối soát với khách rồi nhập tay tại quầy.' };
+    }
+    // Trùng local: biển số + kỳ hạn giao nhau với vé pending/active (mirror H6).
+    const plateU = row.license_plate.toUpperCase();
+    const clash = passes.find((p) => {
+      if (passPlates[p.pass_code] !== plateU || (p.status !== 'pending' && p.status !== 'active')) return false;
+      return p.end_date >= row.start_date! && p.start_date <= row.end_date!;
+    });
+    if (clash) return { ok: false, error: `Biển số này đã có vé ${clash.pass_code} còn hiệu lực/chờ xác nhận — duyệt vé đó trước.` };
+    const pass: MonthlyPass = {
+      id: 2000 + passes.length,
+      pass_code: `MT-2026-${String(400 + passes.length).padStart(4, '0')}`,
+      vehicle_id: Date.now() % 100000,
+      zone_id: null, // server không có zone → mọi khu
+      customer_name: row.customer_name ?? 'Khách mobile',
+      customer_phone: row.customer_phone ?? '',
+      start_date: row.start_date,
+      end_date: row.end_date,
+      price: row.price, // giữ nguyên giá mobile, không tính lại
+      status: 'pending',
+      created_by: currentStaffId,
+      created_at: mockNowStamp(),
+      updated_at: mockNowStamp(),
+    };
+    passes.push(pass);
+    passPlates[pass.pass_code] = plateU;
+    remotePendingSeeds.splice(idx, 1, { ...row, already_imported: true });
+    return { ok: true, data: pass };
   },
 
   // FE-034 H4 mock `reservations:today` (mirror BE-027): guard `reservation`

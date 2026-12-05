@@ -51,21 +51,27 @@ class _SettingsForm extends ConsumerStatefulWidget {
 
 class _SettingsFormState extends ConsumerState<_SettingsForm> {
   late final TextEditingController _url;
+  late final TextEditingController _lot;
   bool _saving = false;
   bool _testing = false;
+  bool _savingLot = false;
   PbHealth? _health;
   String? _urlErr;
+  String? _lotErr;
+  String? _lotMsg;
   String? _msg;
 
   @override
   void initState() {
     super.initState();
     _url = TextEditingController(text: widget.pb.baseUrl);
+    _lot = TextEditingController(text: widget.pb.parkingLotId ?? '');
   }
 
   @override
   void dispose() {
     _url.dispose();
+    _lot.dispose();
     super.dispose();
   }
 
@@ -116,6 +122,28 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
   Future<void> _resetDefault() async {
     _url.text = PbClient.defaultUrl;
     await _save();
+  }
+
+  /// MO-023 — lưu ID bãi (contract §19.3: `parking_lot*` bắt buộc lúc POST
+  /// vé chờ; desktop lọc hàng chờ theo đúng id này do system_admin cấp).
+  Future<void> _saveLot() async {
+    setState(() {
+      _savingLot = true;
+      _lotErr = null;
+      _lotMsg = null;
+    });
+    try {
+      await widget.pb.setParkingLot(_lot.text);
+      if (mounted) {
+        setState(() => _lotMsg = widget.pb.parkingLotId == null
+            ? 'Đã xóa — vé mới chỉ lưu trên máy.'
+            : 'Đã lưu ID bãi.');
+      }
+    } on PbConfigException catch (e) {
+      setState(() => _lotErr = e.message);
+    } finally {
+      if (mounted) setState(() => _savingLot = false);
+    }
   }
 
   @override
@@ -186,6 +214,55 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                   const SizedBox(height: AppGaps.s8),
                   Text(_msg!, style: AppText.helper),
                 ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: AppGaps.s16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(AppGaps.s16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('Bãi xe (đồng bộ vé)', style: AppText.cardTitle),
+                const SizedBox(height: AppGaps.s12),
+                TextField(
+                  controller: _lot,
+                  textInputAction: TextInputAction.done,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  onSubmitted: (_) => _saveLot(),
+                  decoration: InputDecoration(
+                    labelText: 'ID bãi (do quản trị viên cấp)',
+                    hintText: 'VD 4fxhu2zxfd7k',
+                    errorText: _lotErr,
+                  ),
+                  onChanged: (_) => setState(() {
+                    _lotErr = null;
+                    _lotMsg = null;
+                  }),
+                ),
+                const SizedBox(height: AppGaps.s12),
+                SizedBox(
+                  height: 48,
+                  child: PrimaryButton(
+                    label: _savingLot ? 'Đang lưu…' : 'Lưu ID bãi',
+                    loading: _savingLot,
+                    onPressed: _saveLot,
+                  ),
+                ),
+                if (_lotMsg != null) ...[
+                  const SizedBox(height: AppGaps.s8),
+                  Text(_lotMsg!, style: AppText.helper),
+                ],
+                const SizedBox(height: AppGaps.s8),
+                const Text(
+                  'Vé tháng đăng ký trên máy sẽ tự đẩy lên máy chủ cho quầy '
+                  'duyệt (để trống = chỉ lưu trên máy). Không thanh toán '
+                  'online — trả tiền tại quầy khi nhận vé.',
+                  style: AppText.helper,
+                ),
               ],
             ),
           ),

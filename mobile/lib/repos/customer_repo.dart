@@ -1,6 +1,7 @@
 import '../core/fee.dart';
 import '../core/reservations.dart';
 import '../core/validators.dart';
+import '../data/remote_pass_push.dart';
 import '../db/app_db.dart';
 import '../models/entities.dart';
 import 'parking_repo.dart';
@@ -122,7 +123,8 @@ WHERE $where ORDER BY ps.check_in_at DESC LIMIT $limit
     final rows = await d.rawQuery('''
 SELECT p.id, p.pass_code, v.license_plate,
   COALESCE(z.code, 'Mọi khu') AS zone_code,
-  p.start_date, p.end_date, p.price, p.status
+  p.start_date, p.end_date, p.price, p.status,
+  p.remote_push_pending
 FROM monthly_passes p
 JOIN vehicles v ON v.id = p.vehicle_id
 LEFT JOIN parking_zones z ON z.id = p.zone_id
@@ -138,6 +140,9 @@ WHERE p.customer_phone = ? ORDER BY p.end_date DESC
               endDate: r['end_date'] as String,
               price: r['price'] as int,
               status: r['status'] as String,
+              // MO-024 (QA-3): badge "Chờ mạng — quầy chưa thấy".
+              remotePushPending:
+                  ((r['remote_push_pending'] as int?) ?? 0) == 1,
             ))
         .toList();
   }
@@ -230,6 +235,9 @@ WHERE v.license_plate = ? AND p.status IN ('pending','active') LIMIT 1
         'price': price,
         'status': 'pending',
         'created_by': userId,
+        // MO-023: vé mới luôn thử đẩy lên server 1 lần (best-effort nền —
+        // thiếu mạng/chưa cấu hình bãi thì giữ cờ, retry lần mở app sau).
+        'remote_push_pending': 1,
       });
       return PassRow(
         id: id,
@@ -240,8 +248,28 @@ WHERE v.license_plate = ? AND p.status IN ('pending','active') LIMIT 1
         endDate: end,
         price: price,
         status: 'pending',
+        // MO-024: vé mới INSERT với `remote_push_pending = 1` ở trên.
+        remotePushPending: true,
       );
     });
+  }
+
+  /// MO-024 (QA-4): loại xe thật của biển số đã có trong máy (null = biển
+  /// mới — caller dùng loại xe user chọn trên form). Chuẩn hóa biển y hệt
+  /// `requestPass` để cùng 1 biển luôn ra cùng 1 kết quả.
+  Future<String?> findVehicleType(String plate) async {
+    final clean = Validators.normalizePlate(plate);
+    if (clean.isEmpty) return null;
+    final d = await _db.db;
+    final rows = await d.query(
+      'vehicles',
+      columns: ['vehicle_type'],
+      where: 'license_plate = ?',
+      whereArgs: [clean],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['vehicle_type'] as String?;
   }
 
   Future<void> cancelPass(int passId, String phone) async {
@@ -256,6 +284,63 @@ WHERE v.license_plate = ? AND p.status IN ('pending','active') LIMIT 1
       throw const RepoException(
           'CANNOT_CANCEL', 'Chỉ hủy được vé đang chờ xác nhận của bạn.');
     }
+  }
+
+  /// MO-023 — vé pending local còn cờ đẩy lên server (retry lần mở app sau).
+  /// `months` suy ra từ kỳ hạn (best-effort); vé kỳ lạ không đoán được →
+  /// months = -1, caller xóa pending (quầy xử lý tay).
+  Future<List<PendingPassPush>> pendingRemotePushes() async {
+    final d = await _db.db;
+    final rows = await d.rawQuery('''
+SELECT p.id, p.pass_code, v.license_plate, v.vehicle_type,
+  p.start_date, p.end_date, p.price,
+  p.customer_name, p.customer_phone
+FROM monthly_passes p JOIN vehicles v ON v.id = p.vehicle_id
+WHERE p.remote_push_pending = 1 AND p.status = 'pending'
+ORDER BY p.id
+''');
+    return [
+      for (final r in rows)
+        PendingPassPush(
+          localId: r['id'] as int,
+          passCode: r['pass_code'] as String,
+          licensePlate: r['license_plate'] as String,
+          vehicleType: r['vehicle_type'] as String,
+          startDate: r['start_date'] as String,
+          endDate: r['end_date'] as String,
+          price: (r['price'] as int?) ?? 0,
+          customerName: (r['customer_name'] as String?) ?? '',
+          customerPhone: (r['customer_phone'] as String?) ?? '',
+          months: monthsBetween(
+                r['start_date'] as String,
+                r['end_date'] as String,
+              ) ??
+              -1,
+        ),
+    ];
+  }
+
+  /// MO-023 — đẩy thành công: lưu id record server + tắt cờ.
+  Future<void> markRemotePushed(int localId, String serverId) async {
+    final d = await _db.db;
+    await d.update(
+      'monthly_passes',
+      {'remote_server_id': serverId, 'remote_push_pending': 0},
+      where: 'id = ?',
+      whereArgs: [localId],
+    );
+  }
+
+  /// MO-023 — không đẩy nữa (loại xe desktop không hỗ trợ / server 400 /
+  /// vé dữ liệu lạ). Vé local GIỮ NGUYÊN — quầy duyệt tay, KHÔNG báo đỏ.
+  Future<void> clearRemotePending(int localId) async {
+    final d = await _db.db;
+    await d.update(
+      'monthly_passes',
+      {'remote_push_pending': 0},
+      where: 'id = ?',
+      whereArgs: [localId],
+    );
   }
 
   Future<List<ReservationRow>> myReservations(int userId) async {

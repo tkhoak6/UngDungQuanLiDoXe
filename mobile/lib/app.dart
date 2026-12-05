@@ -370,6 +370,14 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     } catch (_) {
       // Daily sweep + lần mở sau bù tiếp — không chặn UI.
     }
+    // MO-023 — thử lại vé pending chưa đẩy lên server (nối BE-040):
+    // best-effort nền, KHÔNG báo gì ra UI (thiếu mạng/chưa cấu hình bãi
+    // thì giữ cờ, lần mở app sau thử tiếp).
+    try {
+      await ref.read(passPushRepoProvider).retryPending();
+    } catch (_) {
+      // Bỏ qua — cờ pending còn thì lần sau thử lại.
+    }
   }
 
   @override

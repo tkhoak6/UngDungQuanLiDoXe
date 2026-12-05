@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -8,11 +10,48 @@ import '../core/tokens.dart';
 import '../models/entities.dart';
 import '../notifications/notifications.dart';
 import '../repos/parking_repo.dart';
+import '../repos/pass_push_repo.dart';
 import '../state/providers.dart';
 import '../state/session_actions.dart';
 import '../widgets/plate_field.dart';
 import '../widgets/qr_views.dart';
 import '../widgets/ui.dart';
+
+/// MO-024 (QA-3): snackbar trung thực theo kết quả đẩy THẬT lên quầy —
+/// KHÔNG banner đỏ, KHÔNG success vô điều kiện như MO-023.
+/// `stillPending` mirror đúng cờ `remote_push_pending` mà
+/// `PassPushRepo.pushOne` vừa ghi (pending = quầy chưa thấy, retry lần mở
+/// app sau). Pure — test trực tiếp, không chạm BuildContext.
+({String text, bool stillPending}) passPushFeedback(PassPushResult r) {
+  switch (r) {
+    case PassPushResult.pushed:
+      return (
+        text: 'Đã gửi tới quầy — mang tiền ra quầy để kích hoạt.',
+        stillPending: false,
+      );
+    case PassPushResult.offline:
+    case PassPushResult.skippedNoSession:
+    case PassPushResult.skippedNoLot:
+    case PassPushResult.serverError:
+      return (
+        text: 'Đã lưu trên máy — quầy chưa thấy, sẽ tự gửi khi có mạng.',
+        stillPending: true,
+      );
+    case PassPushResult.skippedVehicleType:
+      // Xe lạ (ngoài car/motorbike): push BỊ CHẶN từ trước khi POST (không
+      // bao giờ gửi sai loại lên server), vé local giữ nguyên.
+      return (
+        text: 'Đã lưu trên máy — loại xe này quầy xử lý tay, '
+            'cứ báo quầy khi ra.',
+        stillPending: false,
+      );
+    case PassPushResult.fatal:
+      return (
+        text: 'Đã lưu trên máy — mang xe ra quầy để đối soát trực tiếp.',
+        stillPending: false,
+      );
+  }
+}
 
 /// Vé tháng (P3 xếp dọc): Section A vé đang dùng + Section B vé của tôi.
 /// MO-015 E1: [highlightCode] từ deep-link → viền + badge pulse 1 lần.
@@ -29,6 +68,10 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
   final _plate = TextEditingController();
   int? _zoneId;
   int _months = 1;
+  // MO-024 (QA-4): chọn loại xe thay vì hardcode 'car' (mirror staff_ops).
+  // Biển số đã có xe trong máy → loại xe thật của xe đó THẮNG selector;
+  // selector chỉ dùng cho biển mới.
+  String _vehicleType = 'car';
   bool _saving = false;
   String? _err;
   // MO-013: giữ Future qua rebuild — ô biển số nằm trong FutureBuilder, tạo
@@ -66,9 +109,15 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
       _err = null;
     });
     try {
-      await ref.read(customerRepoProvider).requestPass(
+      // MO-024 (QA-4): bỏ hardcode `vehicleType: 'car'` — gửi đúng loại xe
+      // thật. Xe đã có trong máy thắng selector; biển mới dùng selector.
+      final known =
+          await ref.read(customerRepoProvider).findVehicleType(_plate.text);
+      final effectiveType =
+          (known != null && known.isNotEmpty) ? known : _vehicleType;
+      final pass = await ref.read(customerRepoProvider).requestPass(
             plate: _plate.text,
-            vehicleType: 'car',
+            vehicleType: effectiveType,
             zoneId: _zoneId,
             months: _months,
             userId: me.id,
@@ -76,13 +125,36 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
             customerPhone: me.phone ?? me.username,
           );
       _plate.clear();
+      // MO-024 (QA-3): chờ kết quả đẩy THẬT rồi mới báo — success chỉ khi
+      // `pushed`; còn pending (offline/chưa cấu hình) → note trung thực,
+      // KHÔNG banner đỏ (pushOne best-effort, không bao giờ throw).
+      // Timeout TOTAL 25s thắng mọi timeout nội bộ (8s loader + 15s/rpc)
+      // để spinner không kẹt khi mạng treo.
+      final pushResult = await ref
+          .read(passPushRepoProvider)
+          .pushOne(
+            PendingPassPush(
+              localId: pass.id,
+              passCode: pass.passCode,
+              licensePlate: pass.licensePlate,
+              vehicleType: effectiveType,
+              startDate: pass.startDate,
+              endDate: pass.endDate,
+              price: pass.price,
+              customerName: me.fullName,
+              customerPhone: me.phone ?? me.username,
+              months: _months,
+            ),
+          )
+          .timeout(
+        const Duration(seconds: 25),
+        onTimeout: () => PassPushResult.offline,
+      );
       if (mounted) {
         _refreshPasses();
+        final fb = passPushFeedback(pushResult);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-                'Đã gửi đăng ký — mang tiền ra quầy để kích hoạt.'),
-          ),
+          SnackBar(content: Text(fb.text)),
         );
         // MO-015: rationale xin quyền sau hành động liên quan đầu tiên.
         await maybeShowRationale(context, ref);
@@ -214,9 +286,8 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
                     subtitle: Text(
                         '${p.licensePlate} · ${p.zoneCode}\n${p.startDate} → ${p.endDate} · ${vnd(p.price)}'),
                     isThreeLine: true,
-                    trailing: focused
-                        ? _PulseBadge(child: _passBadge(p.status))
-                        : _passBadge(p.status),
+                    trailing:
+                        _passTrailing(p, focused: focused),
                   );
                   if (!focused) return Card(child: tile);
                   // MO-015 E1: highlight row từ deep-link.
@@ -266,6 +337,24 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
                         setState(() => _zoneId = v),
                   );
                 },
+              ),
+              const SizedBox(height: AppGaps.s12),
+              // MO-024 (QA-4): chọn loại xe — thay hardcode 'car' (mirror
+              // staff_ops). Biển đã có xe trong máy thì loại xe thật thắng.
+              const Text('Loại xe', style: AppText.body),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'car', label: Text('Ô tô')),
+                  ButtonSegment(value: 'motorbike', label: Text('Xe máy')),
+                ],
+                selected: {_vehicleType},
+                onSelectionChanged: (s) =>
+                    setState(() => _vehicleType = s.first),
+              ),
+              const SizedBox(height: AppGaps.s8),
+              const Text(
+                'Biển số đã có xe trong máy sẽ dùng đúng loại xe cũ.',
+                style: AppText.helper,
               ),
               const SizedBox(height: AppGaps.s12),
               const Text('Gói', style: AppText.body),
@@ -327,6 +416,25 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
       default:
         return AppBadge.warning(s);
     }
+  }
+
+  /// MO-024 (QA-3): badge trạng thái đẩy — vé còn cờ `remote_push_pending`
+  /// (mới lưu trên máy, quầy CHƯA thấy) hiện thêm badge neutral
+  /// "Chờ mạng — quầy chưa thấy", KHÔNG banner đỏ.
+  Widget _passTrailing(PassRow p, {required bool focused}) {
+    final status =
+        focused ? _PulseBadge(child: _passBadge(p.status)) : _passBadge(p.status);
+    if (!p.remotePushPending) return status;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        status,
+        const SizedBox(height: 4),
+        AppBadge.warning('Chờ mạng — quầy chưa thấy'),
+      ],
+    );
   }
 }
 

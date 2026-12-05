@@ -41,6 +41,7 @@ import type {
   ParkingSettings,
   ParkingZone,
   PassConfirmInput,
+  PassesPendingRemoteOutput,
   PaymentMethod,
   PbStatus,
   PbTestResult,
@@ -178,6 +179,12 @@ export interface RendererApi {
   // Staff duyệt pending trong màn Vé tháng (passes:confirm: pending → active +
   // INSERT payments, hoặc pending → cancelled). payment_method default 'cash'.
   confirmPass(input: PassConfirmInput): Promise<ApiResult<MonthlyPass>>;
+  // FE-046 (nối BE-040 cầu vé mobile 1 chiều): hàng chờ đăng ký trên app
+  // mobile (`passes:pending-remote`, guard staff + pass_sale) + nhập 1 vé về
+  // local thành `pending` (`passes:import-remote {server_id}`) rồi duyệt bằng
+  // `confirmPass` như vé đăng ký tại chỗ. Giá giữ nguyên giá mobile.
+  pendingRemotePasses(): Promise<ApiResult<PassesPendingRemoteOutput>>;
+  importRemotePass(serverId: string): Promise<ApiResult<MonthlyPass>>;
   // Vé pending của chính mình (badge "Chờ xác nhận" ở Xe của tôi / Hồ sơ).
   // Backend thật: IPC `customer:passes` mine-only (BE-010) — không còn
   // workaround localStorage. Mock (browser dev) lọc thẳng passes[] mine-only.
@@ -737,6 +744,28 @@ const backendApi: RendererApi = {
       return toResult(res);
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Không hủy được giữ chỗ — vui lòng thử lại' };
+    }
+  },
+
+  // FE-046 (nối BE-040): hàng chờ mobile + nhập về quầy (giữ nguyên giá mobile).
+  async pendingRemotePasses(): Promise<ApiResult<PassesPendingRemoteOutput>> {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('passes:pending-remote', {});
+      return toResult(res);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Không tải được vé từ mobile' };
+    }
+  },
+
+  // Caller nhớ biển số vào plate cache (backend chỉ trả MonthlyPass theo
+  // vehicle_id — tab "Chờ xác nhận" render biển số từ cache này).
+  async importRemotePass(serverId: string): Promise<ApiResult<MonthlyPass>> {
+    try {
+      const res = await (getBridge() as InvokeBridge).invoke('passes:import-remote', { server_id: serverId });
+      if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Nhập vé thất bại' };
+      return { ok: true, data: res.data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Nhập vé thất bại' };
     }
   },
 

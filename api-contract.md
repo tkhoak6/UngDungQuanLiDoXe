@@ -874,3 +874,128 @@ export interface NotifyTestOutput { quiet: boolean; fired: NotifyFireItem[]; def
 - Check bù lúc mở app: rebuild timer E2/E4 từ SQLite + bắn bù 1 lần (E2 quá fire-time nhưng còn hạn → bắn ngay).
 - Renderer TODO: đăng ký `notify:deep-link`, mở đúng tab + highlight row; banner fallback khi user tắt thông báo OS (§5.2); xin quyền theo rationale §5.1 (desktop: `Settings → System → Notifications`).
 - IPC cũ KHÔNG đổi: hooks schedule/cancel nằm trong `customer:reserve(-cancel)`, `sessions:check-in` (consume mã), `attendance:check-in/out`, `passes:renew` — mọi lỗi scheduler đều try/catch, không phá kết quả nghiệp vụ.
+
+---
+
+## 19. Cầu vé mobile 1 chiều (BE-040, demo nối RV04)
+
+Khách đăng ký vé trên mobile (DB local trên điện thoại) → quầy desktop không
+thấy vì khác DB. Server PocketBase ĐÃ có collection `monthly_passes`. Cầu demo:
+mobile POST vé chờ lên server, desktop đọc + nhập 1 vé về local rồi duyệt theo
+luồng cũ. KHÔNG sync 2 chiều full (để P2).
+
+### 19.1. Vì sao không dùng `status='pending'` trên server
+
+Enum server thật (`specs/pb-server-map.json`, collection `monthly_passes`):
+
+```text
+status: active / expired / suspended / cancelled   (KHÔNG có 'pending')
+```
+
+Quy ước demo cho "vé chờ quầy duyệt":
+
+```text
+status = 'suspended' + payment_status = 'unpaid' + note mở đầu '[PENDING_REVIEW] ...'
+```
+
+Desktop lọc đúng 3 điều kiện này (+ `parking_lot` khi đã cấu hình bãi).
+Vé `active`/`paid` ngoài luồng (VD duyệt tay trên server) KHÔNG hiện ở hàng chờ.
+
+### 19.2. IPC desktop mới (guard staff + `pass_sale`, như `passes:list/confirm`)
+
+```ts
+// Đọc hàng chờ từ server (map MonthlyPass-like, field thiếu → null).
+'passes:pending-remote': {
+  input: { limit?: number }; // default 50, max 100
+  output: IpcResult<{
+    rows: RemotePendingPass[]; // sort server created desc
+    lot_filter_applied: boolean; // false = chưa cấu hình bãi → hiện mọi bãi (demo)
+  }>;
+}
+// Nhập 1 vé server về local thành `pending` → duyệt/hoàn tiền bằng
+// passes:confirm / passes:cancel như vé khách đăng ký trên desktop.
+'passes:import-remote': {
+  input: { server_id: string }; // id record PocketBase
+  output: IpcResult<MonthlyPass>; // status 'pending', zone NULL (= mọi khu)
+}
+```
+
+`RemotePendingPass` (đủ để quầy đối soát trước khi nhập; `null` = server thiếu field):
+
+```ts
+export interface RemotePendingPass {
+  server_id: string;
+  license_plate: string | null;      // UPPERCASE, strip space
+  vehicle_type_raw: string | null;   // enum server gốc
+  vehicle_type: VehicleType | null;  // null = desktop chưa hỗ trợ (chỉ car/motorbike)
+  customer_name: string | null;      // parse từ note (server KHÔNG có cột)
+  customer_phone: string | null;     // parse từ note (server KHÔNG có cột)
+  mobile_code: string | null;        // code= trong note (mã mobile-local, chỉ hiển thị)
+  package_months: 1 | 3 | 6 | 12 | null; // months= trong note (fallback pass_type)
+  zone_id: null;                     // server passes KHÔNG có field zone → luôn null
+  start_date: string | null; end_date: string | null; // YYYY-MM-DD
+  price: number | null;              // VND — giữ nguyên khi import (không tính lại)
+  payment_method_raw: string | null;
+  payment_method: PaymentMethod | null; // cash→cash, bank_transfer/vietqr→transfer,
+                                       // momo→e_wallet (null → default 'cash')
+  pass_type: string | null;          // monthly/quarterly/yearly (tham khảo)
+  note: string | null; server_created: string | null;
+  importable: boolean;               // false = hiện nhưng chặn import
+  import_block_reason: string | null;// lý do chặn (tiếng Việt, hiện trực tiếp)
+  already_imported: boolean;         // true = đã nhập về local trước đó
+}
+```
+
+Luật `import-remote` (trong transaction + `runWithCodeRetry` như H5):
+
+1. `server_id` rỗng → từ chối. Đã nhập cùng phiên app (registry memory) → trả
+   vé local cũ + message, không đẻ vé thứ hai.
+2. Fetch `getOne(server_id)` (timeout 8s): 401 → "Phiên online hết hạn — đăng
+   nhập lại"; 403 → nhờ system_admin mở rule list; 404 → bảng chưa có; rớt
+   mạng/timeout → message mạng. Vé không còn suspended+unpaid+marker → từ chối
+   ("không ở trạng thái chờ duyệt").
+3. Desktop đã cấu hình `parking_lot` mà `record.parking_lot` khác → chặn
+   (tránh nhập nhầm bãi). Chưa cấu hình → bỏ qua (demo).
+4. Trùng local: biển số + kỳ hạn giao nhau với vé `pending`/`active` → chặn
+   (cùng luật chống chồng H6) — quầy duyệt vé local có sẵn.
+5. `vehicle_type` ngoài car/motorbike (VD bicycle/e_bike/truck) → chặn (local
+   `vehicles` CHECK chỉ nhận 2 loại). Ngày/giá server sai → chặn.
+6. Upsert vehicle tối thiểu (giữ xe local đã có; mới → owner_name/phone từ
+   note, rỗng → "Khách mobile"/""). INSERT vé `pending`, `zone_id = NULL`,
+   `price` = giá mobile, `created_by` = staff nhập. Link serverId↔localId giữ
+   **memory** (KHÔNG cột DB mới — restart mất nhưng luật trùng plate ở bước 4
+   vẫn chặn nhập trùng lần 2).
+
+### 19.3. CONTRACT cho mobile (flutter làm sau — tên field ĐÚNG schema server)
+
+Mobile khi khách đăng ký pending PHẢI POST lên `monthly_passes` đủ field sau
+(`*` = server bắt buộc; sai tên field → server 400, desktop không bao giờ thấy):
+
+| Field server | Giá trị mobile gửi | Ghi chú |
+|---|---|---|
+| `parking_lot*` | id bãi do system_admin cấp | desktop lọc theo đúng id này |
+| `customer*` | id user customer đã login online | demo yêu cầu mobile đã đăng nhập online |
+| `vehicle` | BỎ QUA (không gửi) | xe chưa có trên server là bình thường — desktop tạo vehicle local lúc import (giới hạn: xe server-side không dùng tới) |
+| `license_plate*` | biển số UPPERCASE, strip space | desktop `normalizePlate` lại |
+| `vehicle_type*` | `motorbike` hoặc `car` | KHÔNG gửi bicycle/e_bike/truck (desktop chặn import — local CHECK chỉ 2 loại) |
+| `price*` | VND integer ≥ 0 (công thức như quầy) | desktop giữ nguyên, không tính lại |
+| `start_date*` / `end_date*` | `YYYY-MM-DD`, `end > start` | nên cùng quy tắc desktop: `[today, today+60]` |
+| `status` | **`'suspended'`** | KHÔNG gửi `'pending'` — enum server không có, sẽ 400 |
+| `payment_status` | **`'unpaid'`** | cặp với suspended = "chờ duyệt" |
+| `payment_method` | `cash` / `vietqr` / `bank_transfer` / `momo` | ý định thanh toán (tham khảo) |
+| `pass_type` | `monthly` / `quarterly` / `yearly` | tương ứng gói 1/3/12 tháng |
+| `note` | **`'[PENDING_REVIEW] code=<mã mobile>; name=<họ tên>; phone=<SĐT>; months=<1\|3\|6\|12>; <tự do>'`** | BẮT BUỘC prefix (desktop lọc + parse từ đây vì server thiếu cột tên/SĐT/pass_code/zone). VD: `[PENDING_REVIEW] code=MT-9-0007; name=Nguyen Van A; phone=0901234567; months=3` |
+| `created_by` | không gửi (server tự gán theo auth) | — |
+
+Giới hạn demo (đã chốt, không sửa BE-040):
+
+- Xe chưa có trên server: KHÔNG sao (`vehicle` không gửi — nếu server bắt
+  `vehicle*` mà mobile chưa tạo kịp → POST 400, quầy không thấy; mobile nên
+  tạo `vehicles` trước: `license_plate*` + `parking_lot*` + `vehicle_type*`
+  rồi gắn id vào — desktop vẫn bỏ qua id này).
+- Vé giới hạn khu trên mobile: server passes KHÔNG có field zone → nhập về
+  luôn thành `zone NULL` (= mọi khu); quầy đối soát phạm vi bằng miệng.
+- Tên/SĐT/pass_code mobile: chỉ sống trong `note` (parse best-effort; thiếu
+  key nào → desktop hiện null, vẫn nhập được nếu đủ biển/ngày/giá).
+- 1 chiều: duyệt/từ chối chỉ đổi DB local quầy, KHÔNG viết ngược lên server
+  (P2 mới sync trạng thái + thanh toán online).

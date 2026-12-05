@@ -1275,3 +1275,126 @@ Chỉ `src/renderer/pages/RevenuePage.tsx` + `src/renderer/lib/management-export
   mở được bằng Excel + popup in → Save as PDF; case popup-blocked) — không có
   DevTools/browser trong môi trường này → **partially_verified**, chờ designer
   QA tay (Phase 3).
+
+---
+
+## FE-046 — Quầy nhận vé pending từ mobile (nối BE-040)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `src/shared/types.ts`
+(`RemotePendingPass`, ApiMap `passes:pending-remote`/`passes:import-remote`),
+`src/renderer/pages/PassesPage.tsx` (tab "Chờ xác nhận" + `pendingCount`),
+`./specs/backend-summary.md` §BE-040 TRỰC TIẾP. Không đụng main/DB/mobile,
+không restart app. Rebuild renderer. Không đổi luồng duyệt/hoàn tiền cũ
+(import xong dùng y chang `handleConfirm`).
+
+### Types mirror (`renderer/types.ts`)
+
+- Mới `RemotePendingPass`, `PassesPendingRemoteOutput`, `PassesImportRemoteInput`
+  (mirror `src/shared/types.ts` BE-040: `zone_id: null` = mọi khu, `price` giữ
+  nguyên khi import, `importable`/`import_block_reason`/`already_imported`).
+
+### Adapter + mock (`lib/api.ts`, `lib/mockApi.ts`)
+
+- `RendererApi.pendingRemotePasses()` → IPC `passes:pending-remote {}` typed
+  (backend cũ thiếu kênh → throw → lỗi Việt thân thiện);
+  `importRemotePass(serverId)` → `passes:import-remote {server_id}` → trả
+  `MonthlyPass` (caller nhớ biển số vào plate cache vì backend chỉ trả theo
+  `vehicle_id`).
+- Mock 2 IPC: `pendingRemotePasses` (guard `pass_sale`, 3 rows demo —
+  1 nhập được `51H-88888`, 1 đã nhập `51G-24680` badge "Đã nhập", 1 xe đạp
+  chặn import + lý do; `lot_filter_applied: false`) + `importRemotePass`
+  (miss → "bấm Tải lại"; `!importable` → block reason; đã nhập → message đã
+  nhập; thiếu field → đối soát tay; clash plate pending/active → message H6;
+  OK → INSERT vé `pending` zone NULL giá mobile + đánh `already_imported`).
+
+### UI (`pages/PassesPage.tsx`)
+
+- Seg "Vé tại quầy | Vé từ mobile (N)" trên toolbar; qua mobile → panel riêng
+  (tải lười lần đầu, ô search chung lọc mã/tên/SĐT/biển số; filter local ẩn).
+- Bảng: Mã mobile · Khách (tên + SĐT) · Biển số · Gói · Hiệu lực · Giá mobile ·
+  Trạng thái (Chờ nhập warning / Đã nhập muted / Chưa nhập được danger + lý do)
+  · nút "Nhập về quầy" từng vé (disable khi `!importable` hoặc đang nhập,
+  `title` = lý do chặn; fail hiện thẳng message BE qua toast danger).
+- `lot_filter_applied=false` → Alert warning "hiện mọi bãi (chưa cấu hình mã
+  bãi)". Footnote: giá giữ nguyên, vé nhập xong ở tab Chờ xác nhận.
+- Import thành công → `rememberPassPlate` + toast success + `statusFilter`
+  preset `pending` + reload cả 2 list → vé xuất hiện ở tab "Chờ xác nhận" như
+  vé đăng ký tại chỗ → duyệt/thu tiền bằng `handleConfirm` cũ (không đổi).
+- States: loading (`SkeletonRows`) / error (`RetryPanel`) / empty
+  (`EmptyState` hướng dẫn) / success. a11y: `aria-pressed` seg,
+  `aria-busy` nút đang nhập, `aria-label` từng nút.
+
+### Verification (FE-046)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0).
+- Ad-hoc renderer strict tsc: **0 lỗi mới** — grep mọi identifier FE-046
+  (`RemotePending|loadRemote|remotePanel|importRemote|pendingRemote|
+  lotFiltered|importingId|remoteFiltered|remoteView|rememberPassPlate`) 0 hit;
+  còn lại y hệt baseline pre-existing (FE-032/FE-037/FE-041: mockApi
+  duplicate imports, `myProfile` toResult, `end_date` never…).
+- Không `console.log` (4 file đổi: 0 match).
+- `npm run build:renderer` (vite) → **built in 6.81s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron với server PB thật (mobile POST đúng
+  contract §19.3 → quầy thấy dòng → nhập → pending → duyệt thu tiền; nhập lại
+  → message đã nhập/trùng) — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-047 — Cảnh báo đối soát vé mobile thiếu danh tính + nút "Đã nhập" (nối DS-024 QA-1/QA-2)
+
+Chỉ `src/renderer/pages/PassesPage.tsx` (+ 1 seed mock trong `lib/mockApi.ts`,
++ append file này). Đọc `./specs/design-qa-03.md` (QA-1 FAIL + QA-2
+should-fix) + `src/shared/types.ts` (`RemotePendingPass`: `customer_name` /
+`customer_phone` / `mobile_code` đều nullable — server không có cột riêng, BE
+parse từ note) TRỰC TIẾP. Không đụng main/DB/mobile (persist `Khách mobile`
+của BE giữ nguyên), không restart app. Rebuild renderer.
+
+### QA-1 [must-fix] — tên/SĐT/mã mobile null không còn hiện "—" lặng lẽ
+
+- Helper `isMissingIdentity(r)`: thiếu bất kỳ field nào trong 3
+  (`customer_name` / `customer_phone` / `mobile_code` null/rỗng).
+- Dòng thiếu → ô Khách hiện thêm `<Badge tone="warning">` inline:
+  "Thiếu thông tin từ mobile — đối soát với khách trước khi duyệt"
+  (tên null vẫn render "—" như cũ nhưng không còn lặng lẽ).
+- Nút "Nhập về quầy" của dòng thiếu → `handleImportClick` mở Dialog xác nhận
+  "Nhập vé thiếu thông tin?" (Alert warning: nhập về lưu tạm "Khách mobile",
+  đối soát trước khi duyệt + chi tiết biển số/gói/hiệu lực/giá mobile) với
+  2 nút [Để sau] / [Nhập + đối soát sau]. Đủ danh tính → nhập thẳng như cũ.
+- Sau import thiếu danh tính → toast success như cũ + toast warning kèm:
+  "Thiếu tên/SĐT từ mobile (lưu tạm "Khách mobile") — đối soát với khách
+  trước khi duyệt." (persist BE `custName='Khách mobile'`, `custPhone=''`
+  giữ nguyên — ngoài scope FE).
+- Mock: thêm seed `pb-demo-0004` (plate `51H-44680`, 3 field null,
+  `importable: true`) để QA luồng cảnh báo ngay trên web.
+
+### QA-2 [should-fix ×2] — nút "Đã nhập" disable thật + nhãn "Trùng vé local"
+
+- Should-fix 1: `handleImportRemote` + `handleImportClick` early-return khi
+  `already_imported`; nút disable `!importable || already_imported ||
+  importingId !== null` (+ `aria-disabled`), nhãn "Đã nhập" khi đã nhập,
+  title/aria-label "đã nhập — xem ở tab Chờ xác nhận". Không còn bấm được
+  rồi mới nhận message mềm từ BE.
+- Should-fix 2: BE gộp clash-plate-local (H6) vào `already_imported` nên FE
+  tự đối chiếu local — helper `isLocalClash(r)` (biển số qua plate cache +
+  kỳ giao nhau + status pending/active, mirror điều kiện BE) → dòng clash
+  gắn badge riêng "Trùng vé local" + hint "duyệt vé sẵn có", title nút
+  "đã có vé local — duyệt vé sẵn có". Vé đã nhập thật (không clash, vd seed
+  `51G-24680`) vẫn badge "Đã nhập" như cũ.
+
+### States / a11y
+
+- Loading/error/empty/success của panel mobile giữ nguyên (FE-046).
+- Badge cảnh báo trong ô Khách (text, không màu-only); dialog confirm dùng
+  `Dialog` có sẵn (focus-trap/Esc); nút đã nhập có `aria-disabled` +
+  `aria-label` phân biệt 2 trạng thái; đang nhập giữ `aria-busy` + "Đang nhập…".
+
+### Verification (FE-047)
+
+- `npx tsc --noEmit` → **pass** (EXIT:0).
+- Không `console.log` (grep `PassesPage.tsx`: 0 match).
+- `npm run build:renderer` (vite) → **built in 6.21s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron (dòng thiếu danh tính → badge + dialog
+  confirm → nhập → 2 toast; nút "Đã nhập" không bấm được; clash plate thật
+  từ server → badge "Trùng vé local") — chờ designer QA tay (Phase 3).

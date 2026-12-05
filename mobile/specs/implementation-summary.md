@@ -518,3 +518,150 @@
   máy cũ (DB v5) mở app → migration v6 đổi đúng 3 tên legacy, tên custom
   giữ nguyên; legend 6 mục hiển thị đủ trên màn nhỏ (wrap 2 hàng).
 
+
+---
+
+# MO-023 � �?y v� pending l�n server (c?u 1 chi?u, n?i BE-040)
+
+## Ph?m vi (theo contract MO-023)
+
+- Ch? `mobile/*`. �?c `D:\DA\api-contract.md` �19.3 + `D:\DA\specs\backend-summary.md`
+  �BE-040 + `lib/repos/customer_repo.dart` TR?C TI?P.
+- KH�NG d?ng desktop, KH�NG ch?y app, KH�NG Firebase m?i.
+- Security: d�ng phi�n PB s?n c� (kh�ng c?m token th�), kh�ng log secret
+  (grep `print|debugPrint` = 0 trong file d?i; ch? `dev.log` tr?ng th�i d?y).
+
+## Quy?t d?nh
+
+- POST d�ng CONTRACT �19.3 (t�n field ��NG schema server `monthly_passes`):
+  `parking_lot*` + `customer*` (id auth record online) + `license_plate*`
+  (UPPERCASE strip space) + `vehicle_type*` (ch? car/motorbike) + `price*` +
+  `start/end_date*` + `status='"'"'suspended'"'"'` (KH�NG `pending` � enum server
+  kh�ng c�, g?i sai ? 400) + `payment_status='"'"'unpaid'"'"'` + `note` prefix
+  `[PENDING_REVIEW] code=�; name=�; phone=�; months=�` B?T BU?C. B? `vehicle`
+  khi chua t?o du?c xe; KH�NG g?i `created_by` (server t? g�n).
+- Best-effort tuy?t d?i: v� local t?o xong TRU?C (c? `remote_push_pending=1`),
+  d?y ch?y n?n sau (KH�NG await, KH�NG ch?n flow local, KH�NG b�o d?).
+  Thi?u m?ng/h?t phi�n/chua c?u h�nh b�i ? gi? c?, th? l?i l?n m? app sau
+  (trong `_maybeLaunchSweep` sau login, d?ng s?m khi offline).
+- Xe t?o best-effort tru?c (`vehicles`: license_plate* + parking_lot* +
+  vehicle_type* + customer?); tr�ng bi?n ? t�m id cu t�i d�ng; m?i l?i ?
+  POST v� kh�ng k�m `vehicle` (desktop b? qua id n�y � gi?i h?n 1).
+- L?i ph�n 3 nh�m (pure `classifyPushStatus`): offline (null/timeout) ?
+  gi? c?; 400 ? fatal, x�a c? (retry v� �ch, v� local gi?, qu?y duy?t tay);
+  401/403/404/5xx ? gi? c?, l?n sau th? ti?p.
+
+## File d� t?o/s?a (ch? `mobile/`)
+
+| File | Thay d?i |
+|---|---|
+| `lib/data/remote_pass_push.dart` (m?i, pure) | Prefix, `isPushableVehicleType`, `passTypeForMonths` (1?monthly, 3?quarterly, 12?yearly, 6?null b? field), `buildPendingNote` (VD kh?p contract + `;`/xu?ng d�ng trong t�n ? space), `buildMonthlyPassBody`, `buildVehicleBody`, `escapePbFilterValue`, `classifyPushStatus`, `monthsBetween` (do�n g�i t? k? h?n cho retry v� cu) |
+| `lib/data/pb_client.dart` | + `parkingLotKey`/`parkingLotId`/`setParkingLot` (validate `[A-Za-z0-9_-]{1,100}`, r?ng = x�a) � mirror desktop `pb_parking_lot` |
+| `lib/db/app_db.dart` | version 6?7; `monthly_passes` + `remote_server_id TEXT` + `remote_push_pending INTEGER DEFAULT 0` (`_create` + `_migratePassRemotePush` idempotent + backfill pending cu ? 1) |
+| `lib/models/entities.dart` | + `PendingPassPush` (localId/passCode/plate/type/dates/price/name/phone/months) |
+| `lib/repos/customer_repo.dart` | `requestPass` INSERT + `remote_push_pending: 1`; + `pendingRemotePushes()` / `markRemotePushed()` / `clearRemotePending()` |
+| `lib/repos/pass_push_repo.dart` (m?i) | `pushOne` (KH�NG throw � m?i l?i ? `PassPushResult`) + `retryPending` (d?ng s?m khi offline/h?t phi�n/thi?u b�i) + `_ensureVehicleId`/`_findVehicleId` best-effort |
+| `lib/state/providers.dart` | + `passPushRepoProvider` (loader PB t�i d�ng `_loadPb`) |
+| `lib/screens/customer_more.dart` | `_submit`: gi? `PassRow` tr? v? ? `unawaited(pushOne(...))` n?n sau khi toast local; months/vehicleType/t�n/S�T t? scope form |
+| `lib/app.dart` | `_maybeLaunchSweep`: + `retryPending()` best-effort sau sweep E1/E4 (im l?ng) |
+| `lib/screens/server_settings.dart` | + card "B�i xe (d?ng b? v�)": � ID b�i + Luu (validate field-level), helper "d? tr?ng = ch? luu tr�n m�y" |
+| `test/remote_pass_push_mo023_test.dart` (m?i, 19 tests) | note format/marker/`;`-trong-t�n/extra; pass_type 4 case; vehicle guard 2; body d? field + c?p suspended/unpaid + b? vehicle/created_by + pass_type null + normalize; classify 3; escape 1; monthsBetween 2; vehicle body 1 |
+
+## 4 gi?i h?n BE d� n�u (ghi r�, kh�ng ph?i bug c�n s�t)
+
+1. **Xe chua c� tr�n server** � t?o best-effort tru?c, g?n id n?u du?c, fail
+   th� POST v� kh�ng k�m `vehicle`; n?u server b?t `vehicle*` m� t?o xe cung
+   fail ? 400 ? fatal (v� local gi?, qu?y duy?t tay).
+2. **V� gi?i h?n khu ? m?i khu** � server passes KH�NG c� field zone n�n v�
+   nh?p v? lu�n `zone NULL`; qu?y d?i so�t ph?m vi b?ng mi?ng.
+3. **T�n/S�T/pass_code ch? s?ng trong `note`** � parse best-effort ph�a
+   desktop; thi?u key n�o hi?n null, v?n nh?p du?c n?u d? bi?n/ng�y/gi�.
+4. **1 chi?u** � duy?t/t? ch?i ch? d?i DB local qu?y, KH�NG vi?t ngu?c l�n
+   server (sync tr?ng th�i + thanh to�n online l� P2).
+
+## P2 c�n l?i (ghi r�)
+
+1. Sync 2 chi?u (tr?ng th�i duy?t + thanh to�n vi?t ngu?c l�n server).
+2. Test live 2 m�y th?t: mobile POST (c?n ID b�i + t�i kho?n online d� login)
+   ? qu?y `passes:pending-remote` th?y d�ng ? `passes:import-remote` ? v�
+   `pending` local ? `passes:confirm` duy?t thu ti?n; nh?p l?i c�ng v� ?
+   message d� nh?p.
+3. Vehicle server-side d�ng th?t (hi?n desktop b? qua id mobile g?i).
+4. V� zone-scoped th?t khi server c� field zone (hi?n lu�n m?i khu).
+
+## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (165 tests: 146 cũ + 19 mới MO-023)**
+- grep `print(|debugPrint(` trong 10 file đổi → 0 match (`dev.log` không tính)
+- KHÔNG chạy app, KHÔNG đụng desktop/Electron (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): POST thật lên PB (cần mạng + ID bãi +
+  phiên online), retry sau restart, migration v7 trên DB v6 cũ (backfill
+  pending), ô ID bãi lưu/xóa ở màn Máy chủ.
+
+---
+
+# MO-024 — Trạng thái đẩy vé + đúng loại xe (nối DS-024 design-qa-03 QA-3/QA-4)
+
+## Phạm vi (theo contract MO-024)
+
+- Chỉ `mobile/*`. Đọc `./specs/design-qa-03.md` (QA-3 FAIL + QA-4 must-fix),
+  `mobile/lib/repos/pass_push_repo.dart`, `mobile/lib/data/remote_pass_push.dart`
+  TRỰC TIẾP.
+- KHÔNG đụng desktop, KHÔNG chạy app.
+- KHÔNG đổi contract §19.3, KHÔNG báo đỏ khi offline (giữ nguyên best-effort).
+
+## Quyết định
+
+### QA-4 (must-fix): bỏ hardcode `vehicleType: 'car'`
+
+- Form đăng ký vé có thêm **SegmentedButton [Ô tô | Xe máy]** (mirror
+  `staff_ops.dart`), default `'car'` (giữ hành vi cũ cho biển mới khi user
+  không đổi).
+- `_submit` resolve **loại xe thật**: biển đã có xe trong máy → dùng
+  `vehicle_type` của xe đó qua `CustomerRepo.findVehicleType` (chuẩn hóa biển
+  y hệt `requestPass`, xe cũ THẮNG selector + dùng cho cả check `ZONE_MISMATCH`
+  lẫn payload push); biển mới → dùng selector.
+- **Xe lạ thì sao (quyết định ghi rõ):** form chỉ cho chọn car/motorbike nên vé
+  mới luôn hợp lệ; vé cũ nào lọt `vehicle_type` lạ vào DB local → `pushOne`
+  (MO-023, giữ nguyên) **chặn từ trước khi POST** (`skippedVehicleType`: xóa
+  pending, giữ vé local, quầy xử lý tay) — **không bao giờ gửi sai loại lên
+  server**. Snackbar nhánh này báo rõ "loại xe này quầy xử lý tay" (neutral,
+  không đỏ).
+
+### QA-3: snackbar + badge phản ánh thật trạng thái push
+
+- `_submit` **await `pushOne`** (best-effort, không bao giờ throw) rồi mới hiện
+  snackbar qua pure `passPushFeedback(PassPushResult)` — `stillPending` mirror
+  đúng cờ `remote_push_pending` vừa ghi:
+  - `pushed` → "Đã gửi tới quầy — mang tiền ra quầy để kích hoạt."
+  - `offline/skippedNoSession/skippedNoLot/serverError` → "Đã lưu trên máy —
+    quầy chưa thấy, sẽ tự gửi khi có mạng." (còn pending, retry lần mở app sau)
+  - `skippedVehicleType` → "Đã lưu trên máy — loại xe này quầy xử lý tay…"
+  - `fatal` → "Đã lưu trên máy — mang xe ra quầy để đối soát trực tiếp."
+  - Toàn neutral SnackBar — KHÔNG banner đỏ (đúng hợp đồng best-effort).
+- Timeout TOTAL 25s (`onTimeout → offline`) thắng mọi timeout nội bộ (8s loader
+  + 15s/rpc) để spinner "Đang gửi…" không kẹt khi mạng treo.
+- `PassRow.remotePushPending` (default `false`, tương thích vé cũ) + `myPasses`
+  SELECT thêm `p.remote_push_pending` → dòng vé còn cờ hiện thêm badge warning
+  **"Chờ mạng — quầy chưa thấy"** dưới badge trạng thái (giữ pulse khi highlight
+  deep-link). `requestPass` trả vé mới với `remotePushPending: true`.
+
+## File đã tạo/sửa (chỉ `mobile/`)
+
+| File | Thay đổi |
+|---|---|
+| `lib/models/entities.dart` | `PassRow` + `remotePushPending` (default `false`) |
+| `lib/repos/customer_repo.dart` | `myPasses` SELECT + map `remote_push_pending`; `requestPass` trả `remotePushPending: true`; + `findVehicleType(plate)` (null = biển mới) |
+| `lib/screens/customer_more.dart` | + pure `passPushFeedback()`; `_submit` resolve loại xe thật + await push + snackbar trung thực (timeout TOTAL 25s); + SegmentedButton loại xe + helper; + `_passTrailing()` badge pending |
+| `test/pass_push_status_mo024_test.dart` (mới, 8 tests) | mapping đủ 7 `PassPushResult` + không copy đỏ/lỗi + `PassRow` default/true |
+
+## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (173 tests: 165 cũ + 8 mới MO-024)**
+- grep `print|debugPrint` trong `customer_more.dart` → 0 match
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): snackbar/badge thật khi offline→online,
+  selector xe máy → server nhận đúng `motorbike`, timeout TOTAL 25s khi mạng
+  treo, badge pending mất sau retry mở app thành công.

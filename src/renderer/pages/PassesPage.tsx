@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'rea
 import { Plus, Trash2 } from 'lucide-react';
 import { Alert, Badge, Button, Dialog, EmptyState, Field, RetryPanel, SkeletonRows, Toasts, type ToastItem } from '../components/ui';
 import { callApi } from '../lib/api';
-import { allPassPlates, lookupPassPlate } from '../lib/api';
+import { allPassPlates, lookupPassPlate, rememberPassPlate } from '../lib/api';
 import { mockApi, mockPassPlates } from '../lib/mockApi';
 import { formatDateShort, formatVND, isValidVNPhone, todayLocal } from '../lib/format';
-import type { MonthlyPass, ParkingZone, PassStatus, PaymentMethod, VehicleType } from '../types';
+import type { MonthlyPass, ParkingZone, PassStatus, PaymentMethod, RemotePendingPass, VehicleType } from '../types';
 import { NotifyFallbackBanner } from '../components/NotifyBanner';
 
 type Status = 'loading' | 'error' | 'ready';
@@ -109,6 +109,97 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   }, []);
 
+  // FE-046 (nối BE-040): tab "Vé từ mobile" — hàng chờ đăng ký trên app
+  // mobile (server PB). Nhập 1 vé về local thành `pending` rồi duyệt/thu
+  // tiền bằng `handleConfirm` như vé đăng ký tại chỗ (luồng cũ, không đổi).
+  const [remoteView, setRemoteView] = useState(false);
+  const [remoteStatus, setRemoteStatus] = useState<Status>('loading');
+  const [remoteError, setRemoteError] = useState('');
+  const [remoteRows, setRemoteRows] = useState<RemotePendingPass[]>([]);
+  const [lotFiltered, setLotFiltered] = useState(true);
+  const [importingId, setImportingId] = useState<string | null>(null);
+
+  const loadRemote = useCallback(async () => {
+    setRemoteStatus('loading');
+    const res = await callApi((a) => a.pendingRemotePasses(), () => mockApi.pendingRemotePasses());
+    if (!res.ok) {
+      setRemoteError(res.error ?? 'Không tải được vé từ mobile');
+      setRemoteStatus('error');
+      return;
+    }
+    setRemoteRows(res.data?.rows ?? []);
+    setLotFiltered(res.data?.lot_filter_applied ?? true);
+    setRemoteStatus('ready');
+  }, []);
+
+  // Tải lười lần đầu mở tab mobile (lỗi → RetryPanel trong tab tự tải lại).
+  useEffect(() => {
+    if (remoteView && remoteStatus === 'loading' && remoteRows.length === 0 && remoteError === '') {
+      void loadRemote();
+    }
+  }, [remoteView, remoteStatus, remoteRows.length, remoteError, loadRemote]);
+
+  // FE-047 (nối DS-024 QA-1/QA-2): xác nhận nhập khi thiếu danh tính mobile.
+  // BE cố ý KHÔNG chặn import thiếu name/phone/code (block chỉ xét
+  // plate/type/ngày/giá) nên FE bù cue "cần đối soát" + confirm trước nhập.
+  const [importConfirm, setImportConfirm] = useState<RemotePendingPass | null>(null);
+
+  // QA-1: thiếu bất kỳ field danh tính nào từ mobile (BE parse từ note,
+  // server không có cột riêng → null khi khách bỏ trống).
+  function isMissingIdentity(r: RemotePendingPass): boolean {
+    return !r.customer_name?.trim() || !r.customer_phone?.trim() || !r.mobile_code?.trim();
+  }
+
+  // QA-2 should-fix 2: BE gộp clash-plate-local vào `already_imported`
+  // (ipc-handlers H6) nên FE tự đối chiếu local (biển + kỳ giao nhau +
+  // pending/active) để gắn nhãn đúng "Trùng vé local" thay vì "Đã nhập".
+  function isLocalClash(r: RemotePendingPass): boolean {
+    if (!r.license_plate || !r.start_date || !r.end_date) return false;
+    const plateU = r.license_plate.toUpperCase();
+    return passes.some((p) => {
+      if (p.status !== 'pending' && p.status !== 'active') return false;
+      const pp = plates[p.pass_code] ?? lookupPassPlate(p.pass_code) ?? '';
+      if (pp.toUpperCase() !== plateU) return false;
+      return !(p.end_date < r.start_date! || p.start_date > r.end_date!);
+    });
+  }
+
+  async function handleImportRemote(row: RemotePendingPass): Promise<void> {
+    if (!row.importable || row.already_imported || importingId !== null) return;
+    setImportingId(row.server_id);
+    const res = await callApi((a) => a.importRemotePass(row.server_id), () => mockApi.importRemotePass(row.server_id));
+    setImportingId(null);
+    if (!res.ok) {
+      // Trùng vé / đã nhập / sai trạng thái server → hiện thẳng message BE.
+      pushToast('danger', res.error ?? 'Nhập vé thất bại');
+      return;
+    }
+    // Backend chỉ trả MonthlyPass theo vehicle_id — nhớ biển số vào cache để
+    // vé mới hiện biển số ngay ở tab "Chờ xác nhận".
+    if (row.license_plate && res.data) rememberPassPlate(res.data.pass_code, row.license_plate);
+    // QA-1: import thiếu danh tính persist `Khách mobile` chìm vào DB local —
+    // quầy phải được báo ngay để đối soát trước khi duyệt.
+    const missing = isMissingIdentity(row);
+    pushToast('success', `Đã nhập vé ${row.license_plate ?? row.mobile_code ?? ''} về quầy — xem ở tab Chờ xác nhận.`);
+    if (missing) {
+      pushToast('warning', 'Thiếu tên/SĐT từ mobile (lưu tạm "Khách mobile") — đối soát với khách trước khi duyệt.');
+    }
+    setStatusFilter('pending'); // vé mới về luôn `pending`
+    void load();
+    void loadRemote();
+  }
+
+  // QA-1: thiếu danh tính → mở dialog xác nhận trước khi nhập (quầy cam kết
+  // đối soát tay), đủ danh tính → nhập thẳng như cũ.
+  function handleImportClick(row: RemotePendingPass): void {
+    if (!row.importable || row.already_imported || importingId !== null) return;
+    if (isMissingIdentity(row)) {
+      setImportConfirm(row);
+      return;
+    }
+    void handleImportRemote(row);
+  }
+
   // Drawer a11y (spec §e): Esc closes + focus returns to the row trigger.
   const drawerCloseRef = useRef<HTMLButtonElement>(null);
   const drawerTrigger = useRef<Element | null>(null);
@@ -166,6 +257,133 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
   }, [passes, query, expiringOnly, statusFilter, plates]);
 
   const pendingCount = useMemo(() => passes.filter((p) => p.status === 'pending').length, [passes]);
+
+  // FE-046: tìm trong hàng chờ mobile theo mã/tên/SĐT/biển số (chung ô search).
+  const remoteFiltered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return remoteRows;
+    return remoteRows.filter((r) =>
+      `${r.mobile_code ?? ''} ${r.customer_name ?? ''} ${r.customer_phone ?? ''} ${(r.license_plate ?? '').toLowerCase()}`.includes(q),
+    );
+  }, [remoteRows, query]);
+
+  // FE-046: panel "Vé từ mobile" — đủ 4 states (loading/error/empty/success)
+  // như bảng local. Import xong → vé hiện ở tab "Chờ xác nhận".
+  const remotePanel = remoteStatus === 'loading'
+    ? (
+      <div className="card" aria-busy="true" aria-label="Đang tải vé từ mobile"><SkeletonRows rows={4} /></div>
+    )
+    : remoteStatus === 'error'
+      ? (
+        <div className="card"><RetryPanel message={remoteError} onRetry={() => void loadRemote()} /></div>
+      )
+      : remoteFiltered.length === 0
+        ? (
+          <div className="card">
+            <EmptyState
+              title="Chưa có vé chờ từ mobile"
+              hint="Khách đăng ký trên app mobile sẽ hiện ở đây — quầy nhập về rồi duyệt như vé tại chỗ."
+            />
+          </div>
+        )
+        : (
+          <>
+            {!lotFiltered && (
+              <div style={{ marginBottom: 8 }}>
+                <Alert tone="warning">Đang hiện vé mọi bãi (quầy chưa cấu hình mã bãi trên máy chủ).</Alert>
+              </div>
+            )}
+            <div className="table-wrap">
+              <table className="grid">
+                <thead>
+                  <tr>
+                    <th scope="col">Mã mobile</th>
+                    <th scope="col">Khách</th>
+                    <th scope="col">Biển số</th>
+                    <th scope="col">Gói</th>
+                    <th scope="col">Hiệu lực</th>
+                    <th scope="col">Giá mobile</th>
+                    <th scope="col">Trạng thái</th>
+                    <th scope="col"><span className="sr-only">Hành động</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {remoteFiltered.map((r) => (
+                    <tr key={r.server_id}>
+                      <td className="mono">{r.mobile_code ?? '—'}</td>
+                      <td style={{ fontSize: 16 }}>
+                        {r.customer_name?.trim() ? r.customer_name : '—'}
+                        <div style={{ fontSize: 12, color: 'var(--color-text-60)' }}>{r.customer_phone?.trim() ? r.customer_phone : ''}</div>
+                        {isMissingIdentity(r) && (
+                          <div style={{ marginTop: 4 }}>
+                            <Badge tone="warning">Thiếu thông tin từ mobile — đối soát với khách trước khi duyệt</Badge>
+                          </div>
+                        )}
+                      </td>
+                      <td className="mono">{r.license_plate ?? '—'}</td>
+                      <td>{r.package_months !== null && r.package_months !== undefined ? `${r.package_months} tháng` : (r.pass_type ?? '—')}</td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {r.start_date && r.end_date ? `${formatDateShort(r.start_date)} → ${formatDateShort(r.end_date)}` : '—'}
+                      </td>
+                      <td className="mono">{r.price !== null && r.price !== undefined ? formatVND(r.price) : '—'}</td>
+                      <td>
+                        {r.already_imported ? (
+                          isLocalClash(r) ? (
+                            <>
+                              <Badge tone="warning">Trùng vé local</Badge>
+                              <div style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 4 }}>Biển số đã có vé chờ xác nhận/còn hiệu lực — duyệt vé sẵn có.</div>
+                            </>
+                          ) : (
+                            <Badge tone="muted">Đã nhập</Badge>
+                          )
+                        ) : !r.importable ? (
+                          <>
+                            <Badge tone="danger">Chưa nhập được</Badge>
+                            {r.import_block_reason && (
+                              <div style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 4 }}>{r.import_block_reason}</div>
+                            )}
+                          </>
+                        ) : (
+                          <Badge tone="warning">Chờ nhập</Badge>
+                        )}
+                      </td>
+                      <td className="row-actions">
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={!r.importable || r.already_imported || importingId !== null}
+                          aria-busy={importingId === r.server_id}
+                          aria-disabled={!r.importable || r.already_imported || importingId !== null}
+                          title={
+                            r.already_imported
+                              ? (isLocalClash(r)
+                                ? 'Biển số đã có vé local — duyệt vé sẵn có, không nhập thêm'
+                                : 'Vé này đã nhập về quầy — xem ở tab Chờ xác nhận')
+                              : !r.importable
+                                ? (r.import_block_reason ?? 'Vé này chưa nhập được')
+                                : isMissingIdentity(r)
+                                  ? 'Nhập vé về quầy (thiếu tên/SĐT từ mobile — cần đối soát khi duyệt)'
+                                  : 'Nhập vé về quầy thành vé chờ xác nhận'
+                          }
+                          onClick={() => handleImportClick(r)}
+                          aria-label={
+                            r.already_imported
+                              ? `Vé ${r.license_plate ?? r.mobile_code ?? ''} đã nhập — xem ở tab Chờ xác nhận`
+                              : `Nhập vé ${r.license_plate ?? r.mobile_code ?? ''} về quầy`
+                          }
+                        >
+                          {importingId === r.server_id ? 'Đang nhập…' : r.already_imported ? 'Đã nhập' : 'Nhập về quầy'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--color-text-60)', marginTop: 8 }}>
+              Giá giữ nguyên theo mobile, không tính lại. Vé sau khi nhập hiện ở tab Chờ xác nhận — duyệt/thu tiền như vé đăng ký tại chỗ.
+            </p>
+          </>
+        );
 
   // FE-025: deep-link E1 — scroll tới row vé sau khi rows render (filter có thể
   // ẩn vé; row-flash chỉ áp khi row hiển thị — user bỏ filter để thấy).
@@ -322,31 +540,42 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
     <div>
       {/* FE-025 (spec §5.2): banner fallback khi toast bị chặn/tắt (E1 vé sắp hết). */}
       <NotifyFallbackBanner surface="passes" />
+      {/* FE-046 (nối BE-040): nguồn vé — tại quầy (local) hoặc chờ từ mobile (server). */}
+      <div className="seg" role="group" aria-label="Nguồn vé" style={{ marginBottom: 12, alignSelf: 'flex-start' }}>
+        <button type="button" aria-pressed={!remoteView} onClick={() => setRemoteView(false)}>Vé tại quầy</button>
+        <button type="button" aria-pressed={remoteView} onClick={() => setRemoteView(true)}>
+          Vé từ mobile{remoteStatus === 'ready' && remoteRows.length > 0 ? ` (${remoteRows.length})` : ''}
+        </button>
+      </div>
       <div className="toolbar" role="search">
         <input id="global-search" className="input search-input" aria-label="Tìm vé tháng" placeholder="Tìm biển số / tên / mã vé…" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <select
-          className="select"
-          style={{ width: 170 }}
-          aria-label="Lọc theo trạng thái"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as 'all' | PassStatus)}
-        >
-          <option value="all">Tất cả trạng thái</option>
-          <option value="pending">Chờ xác nhận{pendingCount > 0 ? ` (${pendingCount})` : ''}</option>
-          <option value="active">Còn hạn</option>
-          <option value="expired">Hết hạn</option>
-          <option value="cancelled">Đã hủy</option>
-          <option value="suspended">Tạm khóa</option>
-        </select>
-        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
-          <input type="checkbox" checked={expiringOnly} onChange={(e) => setExpiringOnly(e.target.checked)} />
-          Hết hạn ≤ 7 ngày
-        </label>
+        {!remoteView && (
+          <>
+            <select
+              className="select"
+              style={{ width: 170 }}
+              aria-label="Lọc theo trạng thái"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | PassStatus)}
+            >
+              <option value="all">Tất cả trạng thái</option>
+              <option value="pending">Chờ xác nhận{pendingCount > 0 ? ` (${pendingCount})` : ''}</option>
+              <option value="active">Còn hạn</option>
+              <option value="expired">Hết hạn</option>
+              <option value="cancelled">Đã hủy</option>
+              <option value="suspended">Tạm khóa</option>
+            </select>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+              <input type="checkbox" checked={expiringOnly} onChange={(e) => setExpiringOnly(e.target.checked)} />
+              Hết hạn ≤ 7 ngày
+            </label>
+          </>
+        )}
         <span className="spacer" />
         <button className="btn btn-primary" onClick={openCreate}><Plus size={16} strokeWidth={2} aria-hidden="true" /> Đăng ký vé mới</button>
       </div>
 
-      {rows.length === 0 ? (
+      {remoteView ? remotePanel : rows.length === 0 ? (
         <div className="card">
           <EmptyState
             title={passes.length === 0 ? 'Chưa có vé tháng nào' : 'Không tìm thấy vé'}
@@ -577,6 +806,34 @@ export function PassesPage({ highlightPassCode = null }: { highlightPassCode?: s
           <div className="dialog-foot">
             <button className="btn btn-neutral" onClick={() => setCancelTarget(null)}>Giữ vé</button>
             <button className="btn btn-danger" onClick={() => void handleCancel()}>Xác nhận hủy</button>
+          </div>
+        </Dialog>
+      )}
+
+      {importConfirm && (
+        <Dialog title="Nhập vé thiếu thông tin?" onClose={() => setImportConfirm(null)} label="Xác nhận nhập vé mobile thiếu danh tính">
+          <div style={{ marginBottom: 12 }}>
+            <Alert tone="warning">Vé này thiếu tên/SĐT từ mobile — nhập về sẽ lưu tạm &quot;Khách mobile&quot;. Đối soát với khách trước khi duyệt.</Alert>
+          </div>
+          <p style={{ fontSize: 14, margin: '0 0 4px' }}>
+            Biển số: <strong className="mono">{importConfirm.license_plate ?? '—'}</strong>
+            {' · '}Gói: {importConfirm.package_months !== null && importConfirm.package_months !== undefined ? `${importConfirm.package_months} tháng` : (importConfirm.pass_type ?? '—')}
+          </p>
+          <p className="mono" style={{ fontSize: 14, margin: '0 0 4px' }}>
+            Hiệu lực: {importConfirm.start_date && importConfirm.end_date ? `${formatDateShort(importConfirm.start_date)} → ${formatDateShort(importConfirm.end_date)}` : '—'}
+          </p>
+          <p className="mono" style={{ fontSize: 14, margin: '0 0 4px' }}>
+            Giá mobile: {importConfirm.price !== null && importConfirm.price !== undefined ? formatVND(importConfirm.price) : '—'}
+          </p>
+          <div className="dialog-foot">
+            <button className="btn btn-neutral" onClick={() => setImportConfirm(null)}>Để sau</button>
+            <Button
+              onClick={() => { const row = importConfirm; setImportConfirm(null); void handleImportRemote(row); }}
+              disabled={importingId !== null}
+              aria-busy={importingId !== null}
+            >
+              Nhập + đối soát sau
+            </Button>
           </div>
         </Dialog>
       )}

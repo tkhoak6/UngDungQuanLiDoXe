@@ -9,7 +9,7 @@ import path from 'node:path';
 import type { AppDb } from './db';
 import { sweepExpiredReservations } from './db';
 import { localAddDays, localNowStr, localTodayStr } from './localtime';
-import { loadParkingSettings, recordLastBackup, saveParkingSettings, type ConfigPatch } from './app-config';
+import { getPbParkingLot, loadParkingSettings, recordLastBackup, saveParkingSettings, type ConfigPatch } from './app-config';
 import { checkpointWithRetry, dbFilePath, stampLong, stampShort, validateRestoreFile } from './backup-restore';
 import { AppError, establishSessionFromUserId, getCurrentUser, hashPassword, loginOnlineFirst, logout, refreshCurrentUser, registerCustomerOnlineFirst, requireCustomer, requirePerm, requireRole, resolvePerms, toUserDTO } from './auth';
 import {
@@ -22,7 +22,15 @@ import {
   revokeRememberToken,
   RESUME_FAIL_DELAY_MS,
 } from './session-store';
-import { pbGetStatus, PbNoFallbackError, pbTestConnection } from './pb-client';
+import {
+  buildPendingRemoteFilter,
+  getRemoteImportedLocalId,
+  mapRemotePass,
+  markRemoteImported,
+  pbReadErrorMessage,
+  withPbTimeout,
+} from './remote-passes';
+import { getPbClient, pbGetStatus, PB_COLLECTIONS, PbNoFallbackError, pbTestConnection } from './pb-client';
 import { calculateFee, calculatePassPrice } from './fee-calculator';
 // BE-038 (payment-upgrade.md §1 + §3 BE-6 option B): BE build payload EMVCo
 // VietQR trả kèm preview-fee — FE chỉ render, không nhúng logic EMVCo.
@@ -85,6 +93,7 @@ import {
   type ParkingZone,
   type QrPayloadOutput,
   type QrVerifyOutput,
+  type RemotePendingPass,
   type PassConfirmInput,
   type PassConfirmOutput,
   type PassStatus,
@@ -1369,6 +1378,149 @@ export function registerIpcHandlers(db: AppDb): void {
       return ok(out, `Đã kích hoạt vé ${out.pass.pass_code} — đã thu ${out.pass.price.toLocaleString('vi-VN')}₫ tại quầy.`);
     }
     return ok(out, reason ? `Đã từ chối vé ${out.pass.pass_code} (lý do: ${reason})` : `Đã từ chối vé ${out.pass.pass_code}`);
+  });
+
+  // ---- cầu vé mobile 1 chiều (BE-040, demo nối RV04) ----
+  // Server `monthly_passes` KHÔNG có status 'pending' (enum server:
+  // active/expired/suspended/cancelled — specs/pb-server-map.json) nên quy ước
+  // demo: hàng chờ = suspended + payment_status unpaid + note mở đầu
+  // '[PENDING_REVIEW]'. `pending-remote` đọc server → map MonthlyPass-like
+  // (field thiếu → null, dòng rác → bỏ qua, không crash). `import-remote`
+  // nhập 1 vé về local thành `pending` (validate trùng plate/giao nhau như H6,
+  // upsert vehicle tối thiểu) → duyệt/hoàn tiền theo luồng cũ
+  // (passes:confirm/cancel). KHÔNG migration (không cột mới; link
+  // serverId↔localId giữ memory — restart mất nhưng clash plate local vẫn
+  // chặn nhập trùng lần 2).
+  register(db, 'passes:pending-remote', 'staff', async (d, input) => {
+    requireRole('staff');
+    requirePerm(d, 'pass_sale');
+    const pb = getPbClient(d);
+    if (!pb) throw new AppError('Chưa cấu hình máy chủ online — vào Cấu hình để nhập địa chỉ.');
+    const limit = Math.min(100, Math.max(1, input.limit ?? 50));
+    const lot = getPbParkingLot(d); // null = chưa cấu hình → hiện mọi bãi (demo)
+    let items: unknown[];
+    try {
+      const res = await withPbTimeout((signal) =>
+        pb.collection(PB_COLLECTIONS.passes).getList(1, limit, {
+          filter: buildPendingRemoteFilter(lot),
+          sort: '-created',
+          signal,
+        }),
+      );
+      items = res.items;
+    } catch (e) {
+      if (e instanceof PbNoFallbackError) throw e;
+      throw new AppError(pbReadErrorMessage(e));
+    }
+    // Statement clash local tái dùng (plate + giao nhau pending/active) —
+    // vé nhập zone NULL (= mọi khu) giao mọi phạm vi nên chỉ cần overlap.
+    const clashStmt = d.prepare(
+      `SELECT mp.pass_code AS pass_code FROM monthly_passes mp JOIN vehicles v ON v.id = mp.vehicle_id
+        WHERE v.license_plate = ? AND mp.status IN ('pending', 'active')
+          AND NOT (mp.end_date < ? OR mp.start_date > ?) LIMIT 1`,
+    );
+    const rows: RemotePendingPass[] = [];
+    for (const it of items) {
+      const m = mapRemotePass(it);
+      if (!m) continue; // dòng rác server → bỏ qua, không crash list
+      let already = m.server_id ? getRemoteImportedLocalId(m.server_id) !== null : false;
+      if (!already && m.license_plate && m.start_date && m.end_date) {
+        const hit = clashStmt.get(m.license_plate, m.start_date, m.end_date) as { pass_code: string } | undefined;
+        already = !!hit;
+      }
+      rows.push({ ...m, already_imported: already });
+    }
+    return ok(
+      { rows, lot_filter_applied: lot !== null },
+      lot !== null ? 'Đã đồng bộ vé mobile chờ duyệt.' : 'Chưa cấu hình bãi xe — đang hiện vé mọi bãi (demo).',
+    );
+  });
+
+  register(db, 'passes:import-remote', 'staff', async (d, input) => {
+    const me = requireRole('staff');
+    requirePerm(d, 'pass_sale');
+    const serverId = (input.server_id ?? '').trim();
+    if (!serverId) throw new AppError('Thiếu id vé trên máy chủ');
+    // Nhập trùng cùng phiên app: trả vé local đã nhập, không đẻ vé thứ hai.
+    const dupId = getRemoteImportedLocalId(serverId);
+    if (dupId !== null) {
+      const dup = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(dupId) as MonthlyPass | undefined;
+      if (dup) return ok(dup, `Vé này đã nhập về quầy (${dup.pass_code}) — duyệt ở Duyệt vé như bình thường.`);
+    }
+    const pb = getPbClient(d);
+    if (!pb) throw new AppError('Chưa cấu hình máy chủ online — vào Cấu hình để nhập địa chỉ.');
+    let rec: unknown;
+    try {
+      rec = await withPbTimeout((signal) => pb.collection(PB_COLLECTIONS.passes).getOne(serverId, { signal }));
+    } catch (e) {
+      if (e instanceof PbNoFallbackError) throw e;
+      throw new AppError(pbReadErrorMessage(e));
+    }
+    if (rec === null || typeof rec !== 'object') throw new AppError('Không tìm thấy vé trên máy chủ');
+    const m = mapRemotePass(rec, serverId);
+    if (!m || !m.importable || !m.license_plate || !m.vehicle_type || !m.start_date || !m.end_date || m.price === null) {
+      throw new AppError(m?.import_block_reason ?? 'Vé trên máy chủ không đủ dữ liệu để nhập');
+    }
+    // Vé thuộc bãi khác (khi desktop đã cấu hình lot) → chặn nhập nhầm bãi.
+    // parking_lot là relation: nhận string id hoặc expand object {id}.
+    const lot = getPbParkingLot(d);
+    if (lot !== null) {
+      const rawLot = (rec as Record<string, unknown>).parking_lot;
+      const recLotStr =
+        typeof rawLot === 'string'
+          ? rawLot.trim()
+          : rawLot !== null && typeof rawLot === 'object'
+            ? (() => {
+                const id = (rawLot as Record<string, unknown>).id;
+                return typeof id === 'string' ? id.trim() : '';
+              })()
+            : '';
+      if (recLotStr && recLotStr !== lot) {
+        throw new AppError('Vé này thuộc bãi xe khác — không nhập về quầy này');
+      }
+    }
+    const plate = normalizePlate(m.license_plate); // throw khi biển lạ
+    // Trùng plate local (nhập phiên trước/restart, hoặc quầy bán thẳng lúc chờ)
+    // → chặn như H6, quầy duyệt vé local có sẵn thay vì đẻ vé thứ hai.
+    const clash = d
+      .prepare(
+        `SELECT pass_code FROM monthly_passes mp JOIN vehicles v ON v.id = mp.vehicle_id
+          WHERE v.license_plate = ? AND mp.status IN ('pending', 'active')
+            AND NOT (mp.end_date < ? OR mp.start_date > ?) LIMIT 1`,
+      )
+      .get(plate, m.start_date, m.end_date) as { pass_code: string } | undefined;
+    if (clash) {
+      throw new AppError(`Biển số này đã có vé ${clash.pass_code} chờ xác nhận/còn hiệu lực — duyệt vé đó thay vì nhập mới`);
+    }
+    const startDate: string = m.start_date;
+    const endDate: string = m.end_date;
+    const price: number = m.price;
+    const vehicleType: VehicleType = m.vehicle_type;
+    const custName = (m.customer_name ?? '').trim() || 'Khách mobile';
+    const custPhone = m.customer_phone ?? '';
+    const tx = d.transaction(() => {
+      let vehicle = d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined;
+      if (!vehicle) {
+        const r = d
+          .prepare(`INSERT INTO vehicles (license_plate, vehicle_type, owner_name, owner_phone) VALUES (?, ?, ?, ?)`)
+          .run(plate, vehicleType, custName, custPhone);
+        vehicle = d.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(r.lastInsertRowid) as Vehicle;
+      }
+      // Giữ nguyên giá + kỳ hạn mobile (không tính lại giá quầy — cầu demo 1 chiều).
+      const code = passCode(d, new Date());
+      const r = d
+        .prepare(
+          `INSERT INTO monthly_passes
+             (pass_code, vehicle_id, zone_id, customer_name, customer_phone, start_date, end_date, price, status, created_by)
+           VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?)`,
+        )
+        .run(code, vehicle.id, custName, custPhone, startDate, endDate, price, me.id);
+      return d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(r.lastInsertRowid) as MonthlyPass;
+    });
+    // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
+    const pass = runWithCodeRetry(() => tx(), 'Trùng mã vé — vui lòng thử lại');
+    markRemoteImported(serverId, pass.id);
+    return ok(pass, `Đã nhập vé ${m.mobile_code ?? serverId} về quầy (${pass.pass_code}) — duyệt ở Duyệt vé như bình thường.`);
   });
 
   // ---- reports (admin only; staff shift view via payments:list mine_only) ----

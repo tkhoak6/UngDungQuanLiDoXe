@@ -11,6 +11,7 @@ import '../repos/auth_repo.dart';
 import '../repos/customer_repo.dart';
 import '../repos/hybrid_auth_repo.dart';
 import '../repos/parking_repo.dart';
+import '../repos/pass_push_repo.dart';
 import '../repos/qr_repo.dart';
 import '../repos/staff_repo.dart';
 
@@ -73,6 +74,13 @@ final parkingRepoProvider =
     Provider<ParkingRepo>((ref) => ParkingRepo(ref.watch(dbProvider)));
 final customerRepoProvider =
     Provider<CustomerRepo>((ref) => CustomerRepo(ref.watch(dbProvider)));
+
+/// MO-023 — cầu vé pending local → server (best-effort, nối BE-040).
+/// Loader PB tái dùng `_loadPb` (null khi chưa init → push coi như offline).
+final passPushRepoProvider = Provider<PassPushRepo>((ref) => PassPushRepo(
+      ref.watch(customerRepoProvider),
+      () => _loadPb(ref),
+    ));
 final qrKeyStoreProvider = Provider<QrKeyStore>((ref) => QrKeyStore());
 final qrRepoProvider = Provider<QrTicketRepo>(
     (ref) => QrTicketRepo(ref.watch(dbProvider), ref.watch(qrKeyStoreProvider)));

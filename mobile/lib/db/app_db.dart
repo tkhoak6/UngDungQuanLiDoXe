@@ -70,7 +70,9 @@ class AppDb {
       // v4 (MO-018): thêm `remember_tokens` (hash-only, mirror BE-023).
       // v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync`.
       // v6 (MO-022): chuẩn chữ khu có dấu (nối FE-040) — migration idempotent.
-      version: 6,
+      // v7 (MO-023): monthly_passes + `remote_server_id`/`remote_push_pending`
+      // (cầu vé 1 chiều lên server — retry lần mở app sau).
+      version: 7,
       onCreate: _create,
       onUpgrade: _upgrade,
     );
@@ -151,6 +153,10 @@ CREATE TABLE monthly_passes (
   price INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
   created_by INTEGER REFERENCES users(id),
+  -- MO-023: cầu vé 1 chiều lên server (BE-040). NULL = chưa đẩy;
+  -- pending = 1 → thử lại lần mở app sau (thiếu mạng thì giữ, không chặn local).
+  remote_server_id TEXT,
+  remote_push_pending INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 )''');
@@ -258,6 +264,9 @@ CREATE INDEX idx_remember_user ON remember_tokens(user_id)''');
   /// v4 → v5 (MO-020 RV5-04/15): thêm `users.needs_server_sync` (idempotent).
   /// v5 → v6 (MO-022): chuẩn chữ tên khu có dấu (nối FE-040, idempotent,
   /// chỉ đổi đúng 3 giá trị legacy — tên custom giữ nguyên).
+  /// v6 → v7 (MO-023): monthly_passes + `remote_server_id` (id record
+  /// server sau khi đẩy) + `remote_push_pending` (1 = thử lại lần mở app
+  /// sau); backfill vé pending cũ chưa đẩy → pending = 1.
   Future<void> _upgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
       await _ensureDemoStaff(db);
@@ -294,6 +303,31 @@ ON remember_tokens(user_id)''');
     if (oldVersion < 6) {
       await _migrateZoneNamesToAccented(db);
     }
+    if (oldVersion < 7) {
+      await _migratePassRemotePush(db);
+    }
+  }
+
+  /// MO-023: thêm 2 cột cầu vé lên server (idempotent — chạy lại 0 lỗi).
+  /// Backfill: vé pending cũ chưa có server id → pending = 1 để lần mở app
+  /// sau thử đẩy (đúng contract "thiếu mạng → thử lại lần mở app sau").
+  Future<void> _migratePassRemotePush(Database db) async {
+    final cols = await db.rawQuery('PRAGMA table_info(monthly_passes)');
+    final names = {
+      for (final c in cols) (c['name'] as String?) ?? '',
+    };
+    if (!names.contains('remote_server_id')) {
+      await db.execute('ALTER TABLE monthly_passes ADD COLUMN remote_server_id TEXT');
+    }
+    if (!names.contains('remote_push_pending')) {
+      await db.execute(
+          'ALTER TABLE monthly_passes ADD COLUMN remote_push_pending INTEGER NOT NULL DEFAULT 0');
+    }
+    await db.rawUpdate(
+      "UPDATE monthly_passes SET remote_push_pending = 1 "
+      "WHERE status = 'pending' AND remote_server_id IS NULL "
+      "AND remote_push_pending = 0",
+    );
   }
 
   /// MO-022: đổi đúng 3 giá trị seed cũ không dấu → có dấu (nối FE-040).

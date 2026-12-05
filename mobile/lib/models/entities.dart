@@ -258,6 +258,9 @@ class PassRow {
     required this.endDate,
     required this.price,
     required this.status,
+    // MO-024 (QA-3): cờ đẩy lên quầy — true = mới lưu trên máy, quầy chưa
+    // thấy (hiện badge "Chờ mạng — quầy chưa thấy", không banner đỏ).
+    this.remotePushPending = false,
   });
 
   final int id;
@@ -268,6 +271,36 @@ class PassRow {
   final String endDate;
   final int price;
   final String status;
+  final bool remotePushPending;
+}
+
+/// MO-023 — 1 vé pending local chờ đẩy lên server (nối BE-040).
+/// `months` exact lúc tạo (UI truyền); retry các vé cũ suy ra từ kỳ hạn
+/// qua [monthsBetween] trong `data/remote_pass_push.dart`.
+class PendingPassPush {
+  const PendingPassPush({
+    required this.localId,
+    required this.passCode,
+    required this.licensePlate,
+    required this.vehicleType,
+    required this.startDate,
+    required this.endDate,
+    required this.price,
+    required this.customerName,
+    required this.customerPhone,
+    required this.months,
+  });
+
+  final int localId;
+  final String passCode;
+  final String licensePlate;
+  final String vehicleType;
+  final String startDate;
+  final String endDate;
+  final int price;
+  final String customerName;
+  final String customerPhone;
+  final int months;
 }
 
 class ReservationRow {

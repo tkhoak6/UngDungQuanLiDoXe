@@ -17,6 +17,9 @@ class PbClient {
 
   static const String urlKey = 'pb_url';
   static const String authKey = 'pb_auth';
+
+  /// ID bãi PocketBase do system_admin cấp (mirror desktop `pb_parking_lot`).
+  static const String parkingLotKey = 'pb_parking_lot';
   static const String defaultUrl = 'https://mqaue7.bot-keep.xyz';
 
   static const Duration rpcTimeout = Duration(seconds: 15);
@@ -26,6 +29,30 @@ class PbClient {
   late PocketBase _pb;
 
   PocketBase get client => _pb;
+
+  /// ID bãi PocketBase do system_admin cấp (contract §19.3: `parking_lot*`
+  /// bắt buộc lúc POST vé chờ; desktop lọc hàng chờ theo đúng id này).
+  /// null = chưa cấu hình → KHÔNG đẩy vé (giữ pending, thử lại sau).
+  String? get parkingLotId {
+    final v = _prefs.getString(parkingLotKey)?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  /// Lưu ID bãi (validate như desktop `getPbParkingLot`).
+  /// Rỗng/null = xóa cấu hình (về local-only cho cầu vé).
+  Future<void> setParkingLot(String? raw) async {
+    final t = (raw ?? '').trim();
+    if (t.isEmpty) {
+      await _prefs.remove(parkingLotKey);
+      return;
+    }
+    if (!RegExp(r'^[A-Za-z0-9_-]{1,100}$').hasMatch(t)) {
+      throw const PbConfigException(
+        'ID bãi chưa đúng (chỉ chữ/số/_/-).',
+      );
+    }
+    await _prefs.setString(parkingLotKey, t);
+  }
 
   /// URL đang dùng (đã chuẩn hóa; hỏng → default, không throw).
   String get baseUrl {

@@ -1344,3 +1344,58 @@ DB packaged app nằm ở `<userData>/parking.db`.
 - `src/main/db.ts` (`seedBcryptPlaceholders`): seed pass mặc định set cờ `0` (trước đây 1). Cột DB + field `UserDTO.must_change_password` giữ nguyên (compat schema/types, không migration mới).
 - Khuyến nghị: đổi pass mặc định (`admin`/`Admin@123`, `staff01`/`Staff@123`) bằng tay sau bàn giao.
 - ### Verification (BE-039): `npx tsc --noEmit` → **pass**; **Status: partially_verified** (chưa click-through Electron thật).
+
+## BE-040 — Quầy thấy vé pending từ mobile 1 chiều (nối RV04, demo)
+
+- Vấn đề: khách đăng ký vé trên mobile (DB local trên điện thoại) → quầy
+  desktop không thấy vì khác DB. Server PocketBase ĐÃ có `monthly_passes`
+  nhưng enum **không có `pending`** (`active/expired/suspended/cancelled` —
+  `specs/pb-server-map.json`) và **thiếu** `pass_code/customer_name/
+  customer_phone/zone` → không map 1-1 được.
+- Quyết định: quy ước demo "vé chờ duyệt" = `status='suspended'` +
+  `payment_status='unpaid'` + `note` mở đầu `'[PENDING_REVIEW] code=…;
+  name=…; phone=…; months=…'` (mobile POST đúng 3 điều này — contract chi
+  tiết `api-contract.md` §19.3). Desktop đọc + nhập 1 vé về local thành
+  `pending` rồi duyệt/hoàn tiền theo luồng cũ. KHÔNG sync 2 chiều (P2),
+  KHÔNG migration (không cột mới), KHÔNG đụng renderer/mobile.
+- `src/main/remote-passes.ts` (mới): `mapRemotePass` null-safe (record thiếu
+  field → `importable=false` + `import_block_reason` Việt, dòng rác → null
+  để caller skip, không crash) · `parsePendingNote` best-effort từng key ·
+  `mapRemoteVehicleType` (chỉ car/motorbike — local CHECK) ·
+  `mapRemotePaymentMethod` (vietqr/bank_transfer→transfer, momo→e_wallet —
+  cùng pattern `localPaymentMethodToPb`) · `buildPendingRemoteFilter` (+lot
+  khi đã cấu hình, escape quote) · `withPbTimeout` 8s ·
+  `pbReadErrorMessage` (401/403/404/timeout → Việt, không lộ raw SDK) ·
+  registry memory serverId→localId (chặn nhập trùng cùng phiên; restart mất
+  nhưng clash plate local vẫn chặn).
+- `src/main/remote-passes.spec.ts` (mới): 20 test (parse đủ/thiếu/marker lạ,
+  map đủ + UPPERCASE biển, input rác null/string/array, thiếu biển/note/
+  status/active/price/ngày ngược, fallback pass_type, expand object, enum,
+  filter/lot/escape, message lỗi, registry trùng).
+- `src/shared/types.ts`: mới `RemotePendingPass`,
+  `PassesPendingRemoteOutput {rows, lot_filter_applied}`,
+  `PassesImportRemoteInput {server_id}` + 2 `ApiMap` (`passes:pending-remote`
+  `{limit?}`, `passes:import-remote` → `MonthlyPass`).
+- `src/main/ipc-handlers.ts` (+imports `getPbClient/PB_COLLECTIONS`,
+  `getPbParkingLot`): `passes:pending-remote` (guard staff + `pass_sale`;
+  filter server 3 điều kiện; gắn `already_imported` = memory hit HOẶC clash
+  plate local pending/active giao nhau) · `passes:import-remote`
+  (server_id rỗng → từ chối; memory hit → trả vé cũ; `getOne` + re-validate
+  marker/suspended+unpaid; lot khác → chặn; clash H6 → chặn; vehicle_type lạ
+  → chặn; upsert vehicle tối thiểu + INSERT `pending` zone NULL giữ giá/kỳ
+  mobile + `runWithCodeRetry`; `markRemoteImported`).
+- `api-contract.md` §19 (mới): IPC + `RemotePendingPass` + 6 bước luật import
+  + **CONTRACT cho mobile** (bảng field ĐÚNG schema server: `parking_lot*`,
+  `customer*`, bỏ `vehicle`, `license_plate*`, `vehicle_type*` car/motorbike,
+  `price*/start/end*`, `status='suspended'`, `payment_status='unpaid'`,
+  `payment_method`, `pass_type`, `note` prefix bắt buộc + VD, giới hạn: xe
+  chưa có trên server, vé giới hạn khu → mọi khu, note parse best-effort,
+  1 chiều không viết ngược).
+- ### Verification (BE-040): `npx tsc --noEmit` → **pass**; `npx vitest run
+  src/main/remote-passes.spec.ts` → **20/20 pass**; logic import (trùng
+  memory/clash/H6, lot lạ, vé sai trạng thái) review code + test map —
+  **chưa chạy runtime** (cần server PB thật + 2 máy); QA tay: mobile POST
+  đúng contract → quầy `pending-remote` thấy dòng → `import-remote` → vé
+  `pending` local → `passes:confirm` duyệt thu tiền; nhập lại cùng vé →
+  message đã nhập; restart app nhập lại → clash plate chặn.
+  **Status: partially_verified**.
