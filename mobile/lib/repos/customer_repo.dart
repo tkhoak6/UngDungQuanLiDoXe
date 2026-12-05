@@ -171,7 +171,7 @@ WHERE p.customer_phone = ? ORDER BY p.end_date DESC
           (existing.first['owner_phone'] as String?) != customerPhone &&
           ((existing.first['owner_phone'] as String?) ?? '').isNotEmpty) {
         throw const RepoException('PLATE_OWNED',
-            'Biển số này đã thuộc SĐT khác — liên hệ quầy.');
+            'Biển số này đang thuộc SĐT khác. Mang xe và giấy tờ ra quầy để chuyển chủ xe rồi đăng ký lại.');
       }
       int? zoneCodePrice;
       String zoneLabel = 'Mọi khu';

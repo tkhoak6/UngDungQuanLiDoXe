@@ -1399,3 +1399,39 @@ DB packaged app nằm ở `<userData>/parking.db`.
   `pending` local → `passes:confirm` duyệt thu tiền; nhập lại cùng vé →
   message đã nhập; restart app nhập lại → clash plate chặn.
   **Status: partially_verified**.
+
+## BE-041 — Chuyển chủ xe tại quầy (nối PLATE_OWNED mobile)
+
+- IPC mới `vehicles:transfer-owner {plate, new_phone, new_name?, reason?}` →
+  `{vehicle}` sau update. Chỉ `UPDATE vehicles.owner_phone (+ owner_name khi
+  có tên mới)` — vé tháng / lượt gửi hiện có giữ nguyên, KHÔNG đụng luồng
+  pending/sync, KHÔNG đổi luật check-in M2.
+- Guard: `register 'staff'` + `requireRole('staff')` + `requirePerm(d,
+  'pass_sale')` — chọn `pass_sale` cho đồng bộ vé (bán/gia hạn vé cũng đổi
+  chủ xe gián tiếp qua `sellPass`). Guest → "Chưa đăng nhập"; customer →
+  "Không có quyền…"; staff mất flag → `NO_PERMISSION:pass_sale`.
+- Validate (message Việt): plate trim/UPPERCASE/strip-space như check-in,
+  không tồn tại → từ chối; `new_phone` SĐT VN 10 số (`/^0\d{9}$/`, cùng regex
+  `VN_PHONE_RE` hồ sơ S1); trùng phone hiện tại → từ chối; `reason` bắt buộc
+  ≥5 ký tự để đối soát. `reason` KHÔNG persist — `vehicles` không có cột phù
+  hợp, scope cấm thêm cột/migration (ghi rõ trong `api-contract.md` §6.1).
+- `src/shared/types.ts`: mới `VehicleTransferOwnerInput` + `ApiMap`
+  `'vehicles:transfer-owner'` (preload generic — không cần sửa).
+- `src/main/vehicle-transfer.ts` (mới, pure để test được):
+  `validateTransferOwnerInput` + `transferVehicleOwner(db, input)` +
+  `TransferOwnerValidationError` (có `errors` field như `ValidationError`).
+- `src/main/vehicle-transfer.spec.ts` (mới): 9 test fake-DB (better-sqlite3
+  native binding build cho Electron nên vitest system Node không load được —
+  dùng fake `prepare/get/run`).
+- `src/main/ipc-handlers.ts`: import + `register(... 'staff' ...)` sau
+  `vehicles:find` (explicit route, guard trước handler) + catch
+  `TransferOwnerValidationError` → `fail(message, errors)`.
+- `api-contract.md` §6.1 (mới) + 1 dòng ma trận quyền §11.
+- ### Verification (BE-041): `npx tsc --noEmit` → **pass**; `npx vitest run
+  src/main/vehicle-transfer.spec.ts` → **9/9 pass** (chuyển OK có/không tên
+  mới, plate lạ bị từ chối, SĐT sai định dạng ×4 bị từ chối, trùng phone bị
+  từ chối, reason thiếu/ngắn ×3 bị từ chối, không SQL nào chạm
+  pass/session); suites cũ (`discount-reason` 6 + `fee-calculator` 12 +
+  `qr-ticket` 6) vẫn pass. Guard guest/customer/staff-mất-flag verify bằng
+  review code (chung pattern `passes:*` — chưa chạy runtime Electron).
+  **Status: partially_verified**.

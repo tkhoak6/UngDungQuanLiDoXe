@@ -195,6 +195,35 @@ export interface Vehicle {
 - Quan hệ: `vehicles 1—N parking_sessions`, `vehicles 1—N monthly_passes`
   (RESTRICT: còn vé/pass thì không xóa xe — dùng lịch sử).
 
+### 6.1. `vehicles:transfer-owner` — chuyển chủ xe tại quầy (BE-041, nối PLATE_OWNED mobile)
+
+```ts
+'vehicles:transfer-owner': {
+  input: {
+    plate: string;       // biển số — chuẩn hóa như check-in (trim + UPPERCASE + strip space)
+    new_phone: string;   // SĐT VN 10 số, bắt đầu bằng 0
+    new_name?: string;   // optional — bỏ trống/thiếu = giữ tên cũ
+    reason?: string;     // BẮT BUỘC ≥5 ký tự (đối soát ca sau) — KHÔNG persist (không cột phù hợp, không migration)
+  };
+  output: IpcResult<Vehicle>; // vehicle sau update
+}
+```
+
+- Guard: `staff` (admin qua được) + flag **`pass_sale`** (đồng bộ vé — bán/gia
+  hạn vé tháng cũng đổi chủ xe gián tiếp qua `sellPass` nên cùng quyền).
+  Guest (chưa login) → "Chưa đăng nhập"; customer → "Không có quyền thực hiện
+  thao tác này"; staff bị thu `pass_sale` → `FORBIDDEN (NO_PERMISSION:pass_sale)`.
+- Validate (message Việt, field lỗi qua `IpcResult.errors` khi sai định dạng):
+  plate không tồn tại → "Không tìm thấy xe với biển số …"; `new_phone` sai
+  định dạng → "SĐT mới không đúng định dạng (10 số, bắt đầu bằng 0).";
+  trùng SĐT hiện tại → "SĐT mới trùng với SĐT hiện tại của xe — không cần chuyển";
+  `reason` <5 ký tự → "Lý do chuyển chủ xe tối thiểu 5 ký tự (để đối soát ca sau).".
+- Chỉ `UPDATE vehicles.owner_phone (+ owner_name khi có tên mới)` — vé tháng /
+  lượt gửi hiện có (`monthly_passes`, `parking_sessions`) giữ nguyên, KHÔNG
+  đụng luồng pending/sync, KHÔNG đổi luật check-in M2.
+- Lưu ý đối soát: `reason` chỉ validate ở IPC, không lưu DB — quầy ghi sổ tay /
+  FE log riêng nếu cần tra cứu sau.
+
 ---
 
 ## 7. `monthly_passes` — vé tháng
@@ -443,6 +472,7 @@ export interface SpotMapCell {
 | Quản lý users | ✅ | ❌ | ❌ | ❌ |
 | Check-in / check-out / thu phí | ✅ | ✅ | ❌ | ❌ |
 | Bán vé tháng | ✅ | ✅ | ❌ | ❌ (chỉ xem vé của mình — mở rộng sau) |
+| Chuyển chủ xe tại quầy (§6.1) | ✅ | ✅ (cần flag `pass_sale`) | ❌ | ❌ |
 | Báo cáo doanh thu | ✅ | ❌ (chỉ xem ca mình*) | ❌ | ❌ |
 | Xem chỗ trống | ✅ | ✅ | ✅ (read-only) | ✅ (read-only) |
 | Tự đăng ký / đăng nhập bằng SĐT | — | — | — | ✅ (mới, §12) |

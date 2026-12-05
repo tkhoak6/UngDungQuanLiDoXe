@@ -57,9 +57,11 @@ import type {
   StaffPermissionsInput,
   StaffProfileUpdateInput,
   StaffSelfProfile,
+  TransferVehicleOwnerInput,
   TxListInput,
   TxListOutput,
   UserDTO,
+  Vehicle,
 } from '../types';
 import { STAFF_DEFAULTS } from '../types';
 import { friendlyPermError } from './perms';
@@ -201,6 +203,10 @@ export interface RendererApi {
   // FE-035 (nối BE-028): staff hủy giữ chỗ hôm nay qua kênh staff (guard staff
   // + flag `reservation`). KHÁC `cancelReservation` (customer mine-only).
   cancelTodayReservation(code: string): Promise<ApiResult<Reservation>>;
+  // FE-048 (nối BE-041 `vehicles:transfer-owner`, song song): sang tên chủ xe
+  // tại quầy. Guard staff ở backend; shared ApiMap do BE-041 sở hữu nên gọi
+  // qua bridge mở rộng, backend cũ thiếu kênh → throw → lỗi Việt thân thiện.
+  transferVehicleOwner(input: TransferVehicleOwnerInput): Promise<ApiResult<Vehicle>>;
   // FE-038 NEW-QA-D1 (nối BE-030): QR vé nhận đúng field backend —
   // `{ticket_code}` cho vé lượt (Lịch sử), `{pass_code}` cho vé tháng
   // (Vé của tôi). Trước đây Vé của tôi nhét pass_code vào ticket_code nên
@@ -744,6 +750,26 @@ const backendApi: RendererApi = {
       return toResult(res);
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Không hủy được giữ chỗ — vui lòng thử lại' };
+    }
+  },
+
+  // FE-048 (nối BE-041 `vehicles:transfer-owner`, song song): sang tên chủ xe
+  // tại quầy — guard staff ở backend, fail trả message Việt hiển thị thẳng.
+  async transferVehicleOwner(input: TransferVehicleOwnerInput): Promise<ApiResult<Vehicle>> {
+    try {
+      const bridge = getBridge() as unknown as {
+        invoke(channel: string, input: unknown): Promise<{ success: boolean; data?: Vehicle; message?: string }>;
+      };
+      const res = await bridge.invoke('vehicles:transfer-owner', {
+        plate: input.plate.trim().toUpperCase(),
+        new_phone: input.new_phone.trim(),
+        ...(input.new_name?.trim() ? { new_name: input.new_name.trim() } : {}),
+        reason: input.reason.trim(),
+      });
+      if (!res.success || !res.data) return { ok: false, error: res.message ?? 'Chuyển chủ xe thất bại' };
+      return { ok: true, data: res.data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Chuyển chủ xe thất bại — vui lòng thử lại' };
     }
   },
 

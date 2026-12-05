@@ -127,6 +127,8 @@ import {
   type ZoneVehicleAllowed,
 } from '../shared/types';
 import { DiscountReasonError, normalizeDiscountReason } from '../shared/discount-reason';
+// BE-041 chuyển chủ xe tại quầy (logic thuần ở module riêng để test được).
+import { TransferOwnerValidationError, transferVehicleOwner } from './vehicle-transfer';
 
 type Handler<K extends IpcChannel> = (
   db: AppDb,
@@ -417,6 +419,7 @@ function register<K extends IpcChannel>(
       return await fn(db, input);
     } catch (e) {
       if (e instanceof ValidationError) return fail(e.message, e.errors);
+      if (e instanceof TransferOwnerValidationError) return fail(e.message, e.errors);
       if (e instanceof AppError) return fail(e.message);
       if (e instanceof PbNoFallbackError) return fail(e.message);
       return fail('Đã xảy ra lỗi — vui lòng thử lại');
@@ -1052,6 +1055,16 @@ export function registerIpcHandlers(db: AppDb): void {
     requirePerm(d, 'checkin');
     const plate = normalizePlate(input.license_plate);
     return ok((d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined) ?? null);
+  });
+
+  // ---- vehicles:transfer-owner (BE-041 nối PLATE_OWNED mobile) ----
+  // Chuyển chủ xe tại quầy: chỉ đổi vehicles.owner_* (pass/session hiện có
+  // giữ nguyên). Guard staff + `pass_sale` (đồng bộ vé — bán/gia hạn vé tháng
+  // cũng đổi chủ xe gián tiếp qua sellPass nên cùng quyền).
+  register(db, 'vehicles:transfer-owner', 'staff', (d, input) => {
+    requireRole('staff');
+    requirePerm(d, 'pass_sale');
+    return ok(transferVehicleOwner(d, input));
   });
 
   // ---- monthly passes ----

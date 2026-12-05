@@ -1398,3 +1398,79 @@ của BE giữ nguyên), không restart app. Rebuild renderer.
 - Chưa chạy: click-through Electron (dòng thiếu danh tính → badge + dialog
   confirm → nhập → 2 toast; nút "Đã nhập" không bấm được; clash plate thật
   từ server → badge "Trùng vé local") — chờ designer QA tay (Phase 3).
+
+---
+
+## FE-048 — Nút "Chuyển chủ xe" cho quầy (nối BE-041 song song)
+
+Chỉ `src/renderer/*` (+ append file này). Đọc `src/shared/types.ts` (ApiMap —
+BE-041 song song, working tree chưa có entry `vehicles:transfer-owner`),
+`src/renderer/pages/PassesPage.tsx` + `SessionsPage.tsx` TRỰC TIẾP. Không đụng
+main/DB/mobile/shared, không restart app. Rebuild renderer. Không đổi luật
+check-in/duyệt vé.
+
+### QUYẾT ĐỊNH điểm đặt (ghi rõ): SessionsPage tab Check-out
+
+- `SessionsPage` tab Check-out là điểm staff xử lý xe hàng ngày: có lookup
+  biển số + list xe đang đỗ (prefill biển số vào dialog), reload `load()`
+  sau khi chuyển.
+- `PassesPage` KHÔNG đặt: mỗi row chỉ giữ snapshot `customer_name` /
+  `customer_phone` trên vé (copy lúc bán), không phải hồ sơ `vehicles` —
+  đổi ở đó gây nhầm "đổi chủ vé" vs "đổi chủ xe".
+
+### Contract (tin tưởng BE-041)
+
+- `vehicles:transfer-owner {plate, new_phone, new_name?, reason?}` — guard
+  staff ở backend; fail trả message Việt → UI hiện thẳng.
+- Shared ApiMap do BE-041 sở hữu (song song) nên FE gọi qua bridge mở rộng
+  (cast `invoke(channel: string, input: unknown)`), backend cũ thiếu kênh →
+  throw → lỗi Việt thân thiện (cùng pattern FE-035 `cancelTodayReservation`).
+
+### Types mirror (`renderer/types.ts`)
+
+- Mới `TransferVehicleOwnerInput {plate, new_phone, new_name?, reason}` —
+  `new_phone` SĐT VN 10 số đầu 0; `reason` bắt buộc ≥5 ký tự (đối soát ca).
+
+### Adapter + mock (`lib/api.ts`, `lib/mockApi.ts`)
+
+- `RendererApi.transferVehicleOwner(input)` → `vehicles:transfer-owner`
+  (normalize plate UPPERCASE/strip space, trim phone/reason, bỏ `new_name`
+  rỗng) → trả `Vehicle`; fail → `res.message` Việt.
+- Mock mirror contract: guard `checkin` (cùng quyền xử lý xe ở quầy);
+  validate biển ≥4 / SĐT regex / lý do 5–200 (field errors inline);
+  miss → "Không tìm thấy xe biển số …"; OK → đổi owner trên seed đã biết
+  (`customerVehicleSeeds` theo biển số) + trả `Vehicle`.
+
+### UI (`pages/SessionsPage.tsx`, tab Check-out)
+
+- Nút ghost "Chuyển chủ xe" dưới ô tra cứu (prefill biển số xe đang chọn,
+  fallback text đang tra; rỗng/`—` → để trống cho staff gõ tay).
+- Dialog "Chuyển chủ xe": Biển số * (mono, auto-uppercase) · SĐT chủ mới *
+  (10 số đầu 0) · Tên chủ mới (tùy chọn, trống = giữ tên cũ) · Lý do *
+  (≥5 ký tự, hint đối soát). Validate client trước gọi IPC; lỗi BE/guard
+  hiện inline `Alert` danger trong dialog (không đóng dialog).
+- Thành công → đóng dialog + toast success "Đã chuyển chủ xe {plate} sang
+  SĐT {phone}." + `void load()` reload danh sách liên quan.
+- States: error inline trong dialog (guard staff/biển lạ/BE fail);
+  empty = prefill rỗng + hint "Xe đã có hồ sơ trong bãi."; busy
+  `aria-busy` + "Đang chuyển…"; a11y qua `Dialog`/`Field` có sẵn.
+
+### Files
+
+- `src/renderer/types.ts` (mới `TransferVehicleOwnerInput`).
+- `src/renderer/lib/api.ts` (interface + impl bridge mở rộng).
+- `src/renderer/lib/mockApi.ts` (mock guard + validate + đổi seed).
+- `src/renderer/pages/SessionsPage.tsx` (nút + dialog + handler).
+
+### Verification (FE-048)
+
+- `npx tsc --noEmit` → 2 lỗi duy nhất ở `src/main/vehicle-transfer.spec.ts`
+  (file của BE-041 song song, ngoài scope renderer — FE không đụng);
+  **0 lỗi trong mọi file FE-048 chạm** (`types.ts`, `lib/api.ts`,
+  `lib/mockApi.ts`, `pages/SessionsPage.tsx`).
+- Không `console.log` (`src/renderer`: 0 match).
+- `npm run build:renderer` (vite) → **built in 7.66s** (chunk >500kB warning
+  có sẵn từ trước), không restart app.
+- Chưa chạy: click-through Electron với backend BE-041 thật (guard staff,
+  biển lạ, SĐT/lý do invalid từ server, đổi owner rồi check-in lại thấy tên
+  mới) — chờ designer QA tay (Phase 3).

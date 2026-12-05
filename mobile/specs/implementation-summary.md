@@ -665,3 +665,49 @@
 - Chưa cover trên VM (ghi rõ cho QA): snackbar/badge thật khi offline→online,
   selector xe máy → server nhận đúng `motorbike`, timeout TOTAL 25s khi mạng
   treo, badge pending mất sau retry mở app thành công.
+
+---
+
+# MO-025 — Nhắn rõ khi biển thuộc SĐT khác (nối BE-041)
+
+## Phạm vi (theo contract MO-025)
+
+- Chỉ `mobile/*`. Đọc `lib/repos/customer_repo.dart:150-175` (PLATE_OWNED) +
+  màn hình đăng ký vé (`customer_more.dart` quanh form) TRỰC TIẾP.
+- KHÔNG đụng desktop, KHÔNG chạy app, KHÔNG gọi IPC mới.
+- Security: không chạm auth/PII/payment — chỉ đổi copy message lỗi.
+- KHÔNG nới luật chặn: nguyên tắc 1 biển = 1 SĐT giữ nguyên (vẫn throw,
+  vẫn chặn đăng ký).
+
+## Quyết định
+
+- `CustomerRepo.requestPass` giữ mã lỗi `PLATE_OWNED` (code cũ không đổi —
+  caller bắt theo code vẫn chạy), chỉ đổi message:
+  cũ "Biển số này đã thuộc SĐT khác — liên hệ quầy." →
+  mới "Biển số này đang thuộc SĐT khác. Mang xe và giấy tờ ra quầy để
+  chuyển chủ xe rồi đăng ký lại." — chỉ đúng đường ra quầy
+  "Chuyển chủ xe" (BE-041 + FE-048 song song), không còn "liên hệ quầy"
+  chung chung.
+- `ParkingRepo.checkIn` (staff check-in, `parking_repo.dart:189`) GIỮ
+  NGUYÊN message "kiểm tra lại SĐT chủ xe" — đó là ngữ cảnh quầy (staff
+  đã đứng ở quầy), bảo "ra quầy" sẽ vô nghĩa. Ngoài scope form khách.
+- Form đăng ký vé (`customer_more.dart`): error `Text` thêm
+  `softWrap: true` tường minh — message dài wrap đủ dòng trên màn hẹp,
+  không cắt chữ (ListView vốn đã cho wrap, đây là chốt tường minh).
+
+## File đã tạo/sửa (chỉ `mobile/`)
+
+| File | Thay đổi |
+|---|---|
+| `lib/repos/customer_repo.dart` | `PLATE_OWNED` message → copy mới chỉ đường ra quầy chuyển chủ xe (giữ code) |
+| `lib/screens/customer_more.dart` | error `Text` + `softWrap: true` (MO-025, không cắt chữ) |
+
+## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (173 tests, không thêm test mới — chỉ đổi copy + softWrap)**
+- grep `print(|debugPrint(` trong 2 file đổi → 0 match
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+- Chưa cover trên VM (ghi rõ cho QA): nhập biển của SĐT khác trên máy thật →
+  báo đúng message mới + wrap đủ dòng màn hẹp; sau BE-041/FE-048 xong, quầy
+  chuyển chủ xe rồi đăng ký lại thành công.

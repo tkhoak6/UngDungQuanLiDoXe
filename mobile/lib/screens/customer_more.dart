@@ -374,9 +374,14 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
                 ),
               ),
               if (_err != null)
-                Text(_err!,
-                    style: AppText.helper.copyWith(
-                        color: AppColors.danger)),
+                // MO-025: message PLATE_OWNED dài (chỉ đường ra quầy chuyển
+                // chủ xe) — cho wrap đủ dòng, không cắt chữ màn hẹp.
+                Text(
+                  _err!,
+                  softWrap: true,
+                  style: AppText.helper.copyWith(
+                      color: AppColors.danger),
+                ),
               const SizedBox(height: AppGaps.s12),
               PrimaryButton(
                 label: _saving ? 'Đang gửi…' : 'Gửi đăng ký',

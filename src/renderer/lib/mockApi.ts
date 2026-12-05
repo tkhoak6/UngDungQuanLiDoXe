@@ -37,7 +37,9 @@ import type {
   StaffProfileUpdateInput,
   StaffSelfProfile,
   ShiftRevenueOutput,
+  TransferVehicleOwnerInput,
   UserDTO,
+  Vehicle,
   ZoneAvailability,
   ActivityListInput,
   ActivityRow,
@@ -2106,5 +2108,51 @@ export const mockApi: RendererApi = {
       return { ok: true, data: { quiet: false, fired: fired.filter((f) => f.event === sample), deferred: [] } };
     }
     return { ok: true, data: { quiet: false, fired, deferred: [] } };
+  },
+
+  // FE-048 mock `vehicles:transfer-owner` (mirror contract BE-041): guard staff
+  // (`checkin` — cùng quyền xử lý xe ở quầy như check-in/out); validate biển /
+  // SĐT / lý do như backend; đổi owner trên seed đã biết rồi trả Vehicle.
+  async transferVehicleOwner(input: TransferVehicleOwnerInput): Promise<ApiResult<Vehicle>> {
+    await delay(400);
+    const deniedTransfer = mockRequirePerm(currentStaffId, 'checkin');
+    if (deniedTransfer) return { ok: false, error: deniedTransfer };
+    const plate = (input.plate ?? '').trim().toUpperCase().replace(/\s+/g, '');
+    if (plate.length < 4) {
+      return { ok: false, error: 'Biển số tối thiểu 4 ký tự.', fields: { plate: 'Biển số tối thiểu 4 ký tự.' } as Record<string, string> };
+    }
+    const phone = (input.new_phone ?? '').trim();
+    if (!/^0\d{9}$/.test(phone)) {
+      return { ok: false, error: 'SĐT mới chưa đúng — VD 0901234567 (10 số, bắt đầu bằng 0).', fields: { new_phone: 'SĐT mới chưa đúng — 10 số, bắt đầu bằng 0.' } as Record<string, string> };
+    }
+    const reason = (input.reason ?? '').trim();
+    if (reason.length < 5) {
+      return { ok: false, error: 'Lý do tối thiểu 5 ký tự — ghi rõ để ca sau đối soát.', fields: { reason: 'Lý do tối thiểu 5 ký tự.' } as Record<string, string> };
+    }
+    if (reason.length > 200) {
+      return { ok: false, error: 'Lý do tối đa 200 ký tự.' };
+    }
+    const seed = customerVehicleSeeds.find((v) => v.license_plate.toUpperCase() === plate);
+    const sessEntry = Object.entries(plates).find(([, p]) => p.toUpperCase() === plate);
+    const passEntry = Object.entries(passPlates).find(([, p]) => p.toUpperCase() === plate);
+    if (!seed && !sessEntry && !passEntry) {
+      return { ok: false, error: `Không tìm thấy xe biển số ${plate} — kiểm tra lại.` };
+    }
+    const name = (input.new_name ?? '').trim() || seed?.owner_name || 'Khách vãng lai';
+    if (seed) {
+      seed.owner_phone = phone;
+      seed.owner_name = name;
+    }
+    const now = mockNowStamp();
+    const vehicle: Vehicle = {
+      id: seed?.id ?? Number(sessEntry?.[0] ?? Date.now() % 100000),
+      license_plate: plate,
+      vehicle_type: seed?.vehicle_type ?? 'motorbike',
+      owner_name: name,
+      owner_phone: phone,
+      created_at: seed?.created_at ?? now,
+      updated_at: now,
+    };
+    return { ok: true, data: vehicle };
   },
 };

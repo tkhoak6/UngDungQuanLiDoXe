@@ -699,6 +699,17 @@ export interface RestoreFromFileOutput {
 
 export interface CustomerReserveCancelInput {
   code: string; // mã R-… của chính mình, chỉ khi 'pending'
+};
+
+// FE-048 (nối BE-041 `vehicles:transfer-owner`, guard staff): sang tên chủ xe
+// tại quầy. `plate` là biển số nhập tay (UPPERCASE, strip space); backend
+// lookup vehicle + đổi owner. Shared ApiMap do BE-041 sở hữu (song song) nên
+// FE gọi qua bridge mở rộng, không đụng `src/shared/types.ts`.
+export interface TransferVehicleOwnerInput {
+  plate: string;
+  new_phone: string; // SĐT VN 10 số bắt đầu bằng 0
+  new_name?: string; // tên chủ mới (optional, trim, rỗng = giữ tên cũ)
+  reason: string; // lý do bắt buộc ≥5 ký tự (đối soát ca sau)
 }
 
 // ---- Thông báo desktop V1 (spec ./specs/notifications.md, nối BE-021) ----

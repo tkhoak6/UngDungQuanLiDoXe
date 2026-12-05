@@ -126,6 +126,17 @@ export interface Vehicle {
   updated_at: string;
 }
 
+// BE-041 chuyển chủ xe tại quầy: `plate` chuẩn hóa như check-in
+// (trim + UPPERCASE + strip space); `new_phone` SĐT VN 10 số;
+// `new_name` optional (bỏ trống/gửi thiếu = giữ tên cũ);
+// `reason` bắt buộc ≥5 ký tự (đối soát, không persist — xem ApiMap).
+export interface VehicleTransferOwnerInput {
+  plate: string;
+  new_phone: string;
+  new_name?: string;
+  reason?: string;
+}
+
 export interface MonthlyPass {
   id: number;
   pass_code: string;
@@ -922,6 +933,11 @@ export interface ApiMap {
     output: IpcResult<{ rows: ParkingSession[]; total: number }>;
   };
   'vehicles:find': { input: { license_plate: string }; output: IpcResult<Vehicle | null> };
+  // BE-041 chuyển chủ xe tại quầy (nối PLATE_OWNED mobile): chỉ đổi chủ xe
+  // (vehicles.owner_name/owner_phone), KHÔNG đụng pass/session hiện có.
+  // `reason` bắt buộc ≥5 ký tự để đối soát ca sau — KHÔNG persist (vehicles
+  // không có cột phù hợp, không migration theo scope BE-041).
+  'vehicles:transfer-owner': { input: VehicleTransferOwnerInput; output: IpcResult<Vehicle> };
   'passes:list': {
     input: { status?: PassStatus; search?: string; expiring_within_days?: number };
     output: IpcResult<MonthlyPass[]>;

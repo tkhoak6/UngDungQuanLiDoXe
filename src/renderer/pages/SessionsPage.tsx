@@ -49,6 +49,69 @@ export function SessionsPage(): JSX.Element {
   const [resBusy, setResBusy] = useState(false);
   const [confirmCancelRes, setConfirmCancelRes] = useState<string | null>(null);
 
+  // FE-048 (nối BE-041 `vehicles:transfer-owner`): sang tên chủ xe tại quầy.
+  // Đặt ở tab Check-out — điểm staff xử lý xe (có lookup biển số + xe đang
+  // đỗ sẵn; PassesPage chỉ giữ snapshot tên/SĐT trên vé, không phải hồ sơ
+  // `vehicles` nên không đặt ở đó).
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [tPlate, setTPlate] = useState('');
+  const [tPhone, setTPhone] = useState('');
+  const [tName, setTName] = useState('');
+  const [tReason, setTReason] = useState('');
+  const [tError, setTError] = useState<string | null>(null);
+  const [tBusy, setTBusy] = useState(false);
+
+  function openTransfer(): void {
+    const preset = selected ? plateOf(selected.vehicle_id) : lookup.trim().toUpperCase();
+    setTPlate(preset === '—' ? '' : preset);
+    setTPhone('');
+    setTName('');
+    setTReason('');
+    setTError(null);
+    setTransferOpen(true);
+  }
+
+  async function handleTransfer(): Promise<void> {
+    setTError(null);
+    const plate = tPlate.trim().toUpperCase().replace(/\s+/g, '');
+    if (plate.length < 4) {
+      setTError('Biển số tối thiểu 4 ký tự. VD 51H-12345');
+      return;
+    }
+    if (!/^0\d{9}$/.test(tPhone.trim())) {
+      setTError('SĐT mới chưa đúng — VD 0901234567 (10 số, bắt đầu bằng 0).');
+      return;
+    }
+    if (tReason.trim().length < 5) {
+      setTError('Lý do tối thiểu 5 ký tự — ghi rõ để ca sau đối soát.');
+      return;
+    }
+    if (tReason.trim().length > 200) {
+      setTError('Lý do tối đa 200 ký tự.');
+      return;
+    }
+    setTBusy(true);
+    const payload = {
+      plate,
+      new_phone: tPhone.trim(),
+      ...(tName.trim() ? { new_name: tName.trim() } : {}),
+      reason: tReason.trim(),
+    };
+    const res = await callApi(
+      (a) => a.transferVehicleOwner(payload),
+      () => mockApi.transferVehicleOwner(payload),
+    );
+    setTBusy(false);
+    if (!res.ok) {
+      // Guard staff / biển lạ / validate BE → hiện thẳng message Việt.
+      setTError(res.error ?? 'Chuyển chủ xe thất bại');
+      return;
+    }
+    setTransferOpen(false);
+    pushToast('success', `Đã chuyển chủ xe ${plate} sang SĐT ${tPhone.trim()}.`);
+    void load();
+  }
+
   const loadTodayRes = useCallback(async (query?: string) => {
     if (!canUseReservation) return;
     setResStatus('loading');
@@ -560,6 +623,12 @@ export function SessionsPage(): JSX.Element {
                 <Button variant="neutral" onClick={() => void handleLookup()}>Tìm</Button>
               </div>
             </div>
+            {/* FE-048: sang tên chủ xe — prefill biển số xe đang chọn/đang tra. */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', margin: '0 0 12px' }}>
+              <button className="btn btn-ghost btn-sm" onClick={openTransfer} aria-label="Chuyển chủ xe (sang tên chủ xe)">
+                Chuyển chủ xe
+              </button>
+            </div>
             {found.length > 0 && !selected && (
               <ul style={{ listStyle: 'none', margin: '0 0 12px', padding: 0 }}>
                 {found.map((s) => (
@@ -734,6 +803,27 @@ export function SessionsPage(): JSX.Element {
           <div className="dialog-foot no-print">
             <button className="btn btn-neutral" onClick={() => setReceipt(null)}>Đóng</button>
             <Button onClick={() => window.print()}>In vé</Button>
+          </div>
+        </Dialog>
+      )}
+
+      {/* FE-048 (nối BE-041): dialog sang tên chủ xe — đủ 4 states qua
+          inline Alert (error) + empty hint khi chưa có xe nào (prefill rỗng). */}
+      {transferOpen && (
+        <Dialog title="Chuyển chủ xe" onClose={() => setTransferOpen(false)} label="Chuyển chủ xe sang tên chủ mới">
+          <p style={{ fontSize: 14, margin: '0 0 12px', color: 'var(--color-text-60)' }}>
+            Đổi SĐT/tên chủ sở hữu của xe (áp dụng cho lần gửi sau). Không đổi luật check-in/duyệt vé.
+          </p>
+          {tError && <div style={{ marginBottom: 12 }}><Alert tone="danger">{tError}</Alert></div>}
+          <Field label="Biển số *" mono value={tPlate} onChange={(e) => setTPlate(e.target.value.toUpperCase())} placeholder="VD 51H-12345" autoComplete="off" hint="Xe đã có hồ sơ trong bãi." />
+          <Field label="SĐT chủ mới *" inputMode="tel" value={tPhone} onChange={(e) => setTPhone(e.target.value)} placeholder="0901234567" hint="10 số, bắt đầu bằng 0." autoComplete="off" />
+          <Field label="Tên chủ mới (tùy chọn)" value={tName} onChange={(e) => setTName(e.target.value)} placeholder="Nguyễn Văn An" hint="Để trống = giữ tên cũ." autoComplete="off" />
+          <Field label="Lý do *" value={tReason} onChange={(e) => setTReason(e.target.value)} placeholder="VD: Xe đã bán cho chủ mới" hint="Tối thiểu 5 ký tự — lưu để ca sau đối soát." />
+          <div className="dialog-foot">
+            <button className="btn btn-neutral" onClick={() => setTransferOpen(false)}>Hủy</button>
+            <Button onClick={() => void handleTransfer()} disabled={tBusy} aria-busy={tBusy}>
+              {tBusy ? 'Đang chuyển…' : 'Xác nhận chuyển'}
+            </Button>
           </div>
         </Dialog>
       )}
