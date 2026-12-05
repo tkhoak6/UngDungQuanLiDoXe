@@ -19,6 +19,13 @@ String friendlyAuthMessage(AuthException e) {
           'Khách đăng ký bằng SĐT, nhân viên liên hệ quản trị viên.';
     case 'LOCKED':
       return 'Tài khoản đã bị khóa — liên hệ quản trị viên.';
+    case 'REGISTER_REJECTED':
+      // MO-029: server 400 validation khi tạo tài khoản (thiếu email/sai
+      // schema…) — message đã rõ từ _mapClientError, giữ nguyên thay vì
+      // gộp thành WRONG_PASSWORD gây hiểu nhầm.
+      return e.message.contains('Máy chủ từ chối tạo tài khoản')
+          ? e.message
+          : 'Máy chủ từ chối tạo tài khoản. Kiểm tra lại thông tin rồi thử lại.';
     default:
       return e.message;
   }

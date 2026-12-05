@@ -1,3 +1,47 @@
+# MO-029 — Sửa payload đăng ký khớp schema server (nối syncAccountNow fail)
+
+## Bối cảnh (verify LIST thật 2026-12-06, server https://mqaue7.bot-keep.xyz)
+
+- Collection `users` server: `email` required type=email; `role` required
+  (system_admin/parking_manager/staff/customer); `phone` NOT required;
+  field tên là `name` (KHÔNG `full_name`); trạng thái là `status` select
+  [active/inactive] (KHÔNG `is_active`).
+- User mẫu: `admin@quanlydoxe.local` → pattern email `<username>@quanlydoxe.local`.
+- Payload cũ SAI 3 chỗ → server 400: thiếu `email`, gửi `full_name`
+  (server không có), gửi `is_active` (server không có). User nhập đúng MK
+  vẫn "Chưa đồng bộ" + message gây hiểu nhầm "Sai tài khoản hoặc mật khẩu".
+- SĐT test `0357310419` chưa tồn tại trên server (TOTAL=0) nên không phải trùng.
+
+## Thay đổi
+
+| File | Sửa |
+| ---- | --- |
+| `lib/data/pb_auth_remote.dart` | `registerCustomerBody()` pure mới: `email: <SĐT>@quanlydoxe.local` (`serverEmailDomain` + `customerServerEmail()`), `name` (= fullName), giữ kèm `full_name` (= name, xem quyết định), `status: 'active'` THAY `is_active`, giữ `username/phone/role=password/passwordConfirm`; `pbRegisterCustomer` dùng builder; `_mapClientError(e, {isRegister})` — register 400 non-unique → `REGISTER_REJECTED` "Máy chủ từ chối tạo tài khoản (…)" (chi tiết field đầu từ `_firstValidationDetail`), login 400 giữ `WRONG_PASSWORD` MO-006; `fromRecord` đọc `name`→fallback `full_name`, `status`→fallback `is_active`, map role server `system_admin→admin`/`parking_manager→staff`; header comment cập nhật schema verify |
+| `lib/core/auth_messages.dart` | case `REGISTER_REJECTED`: giữ message rõ, KHÔNG gộp WRONG_PASSWORD |
+| `test/auth_register_payload_mo029_test.dart` (mới, 12 tests) | payload đủ email/name/status/role + không có `is_active` + giữ `full_name` + trim; validator pass tên "khoa"/SĐT `0357310419`; `fromRecord` schema mới/cũ/map role; `friendlyAuthMessage` REGISTER_REJECTED |
+
+## Quyết định (ghi rõ theo contract)
+
+- **Giữ `full_name` kèm `name`**: PB bỏ qua field lạ khi create → payload
+  tương thích cả schema cũ (`full_name`) lẫn mới (`name`), không lỗi.
+  `is_active` thì BỎ hẳn (thay bằng `status`) vì server không có field này
+  và schema cũ cũng không cần khi đã có `status` (fallback đọc vẫn giữ).
+- **401/403 giữ `WRONG_PASSWORD`** (login sai MK thật); chỉ 400 ở luồng
+  register mới tách thành `REGISTER_REJECTED`. Login 400 giữ nguyên MO-006
+  (PB gộp auth fail thành 400).
+- KHÔNG đổi flow login/sync, KHÔNG đụng desktop, KHÔNG chạy app.
+
+## Verification (06/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (213 tests: 201 cũ + 12 mới MO-029)**
+- grep `print(|debugPrint(` trong 2 file sửa → 0 match
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+- Chưa cover trên thiết bị thật (ghi rõ cho QA): `syncAccountNow` với SĐT
+  `0357310419` + MK đúng lên server thật, nút "Đồng bộ" tắt cờ pending.
+
+---
+
 # MO-014 — ANPR quét biển số V1b (nối DS spec qr-anpr + MO-009)
 
 ## Quyết định (đọc `./specs/qr-anpr.md` §2 trước khi code)
@@ -714,12 +758,12 @@
 
 ---
 
-# MO-026 MOB-1 � Lop dong bo mobile (pull + outbox)
+# MO-026 MOB-1 � Lop dong bo mobile (pull + outbox)
 
-## Quyet dinh (doc `specs/pb-sync-plan.md` �1��3 truoc khi code)
-- Mirror desktop BE-043/044/045 (D1�D3) + BE-046 (pull reservations): outbox DDL
+## Quyet dinh (doc `specs/pb-sync-plan.md` �1��3 truoc khi code)
+- Mirror desktop BE-043/044/045 (D1�D3) + BE-046 (pull reservations): outbox DDL
   y het `sync_outbox` + `sync_state` + `sync_idmap` (+ `sync_kv` giu device_id,
-  mobile khong co bang `app_config` nhu desktop); LWW �2.3 (60s server-thang,
+  mobile khong co bang `app_config` nhu desktop); LWW �2.3 (60s server-thang,
   device_id pha hoa); coalesce UNIQUE partial `(entity, entity_id) WHERE
   synced_at IS NULL`; idempotency qua idmap + tag `[PAY:<dev|local>:<id>]`;
   403 ? `[PERMANENT]` khong retry vo han; money-safety lite (3 loi payment
@@ -735,31 +779,31 @@
 ## File da tao/sua (chi `mobile/`)
 | File | Thay doi |
 |---|---|
-| `lib/data/sync_engine.dart` (moi, pure) | LWW `resolveLww`/`parseSyncTime` (60s + tie-break device), echo-skip `[DEV:]`, map enum �1.1 (zone/spot/reservation pull + push, payment method), `mobilePushOrder` (�2.4: vehicles?passes?reservations?sessions?payments), `isPermanentError` (403) |
-| `lib/db/app_db.dart` | version 7?8; `_create` giu nguyen (fresh install chua co sync tables � chay `_seed` binh thuong, migration v8 chay ngay sau); `_upgrade`: `migrateSyncTables` (static, idempotent: 4 bang + `idx_outbox_coalesce` partial UNIQUE + backfill pre-outbox flags ? outbox) |
-| `lib/repos/sync_repo.dart` (moi) | `SyncRepo.enqueue` (static, coalesce, khong bao gio throw � dung trong transaction nghiep vu); `deviceId` (sync_kv, sinh 1 lan); `syncNow({user})` (refresh session ? push ? pull, best-effort, offline ? `SyncResult.offline`); push vehicles/passes/reservations/sessions/payments (dependency check �2.4: thieu cha ? deferred; 404 PATCH ? POST lai; 400 fatal + tat co local); pull zones/spots (LWW + echo-skip + spot derived) + mine-only vehicles/passes/reservations (chong trung plate+khung chong lan, user_id = me.id)/sessions/payments (append-only match session+amount+paid_at) |
+| `lib/data/sync_engine.dart` (moi, pure) | LWW `resolveLww`/`parseSyncTime` (60s + tie-break device), echo-skip `[DEV:]`, map enum �1.1 (zone/spot/reservation pull + push, payment method), `mobilePushOrder` (�2.4: vehicles?passes?reservations?sessions?payments), `isPermanentError` (403) |
+| `lib/db/app_db.dart` | version 7?8; `_create` giu nguyen (fresh install chua co sync tables � chay `_seed` binh thuong, migration v8 chay ngay sau); `_upgrade`: `migrateSyncTables` (static, idempotent: 4 bang + `idx_outbox_coalesce` partial UNIQUE + backfill pre-outbox flags ? outbox) |
+| `lib/repos/sync_repo.dart` (moi) | `SyncRepo.enqueue` (static, coalesce, khong bao gio throw � dung trong transaction nghiep vu); `deviceId` (sync_kv, sinh 1 lan); `syncNow({user})` (refresh session ? push ? pull, best-effort, offline ? `SyncResult.offline`); push vehicles/passes/reservations/sessions/payments (dependency check �2.4: thieu cha ? deferred; 404 PATCH ? POST lai; 400 fatal + tat co local); pull zones/spots (LWW + echo-skip + spot derived) + mine-only vehicles/passes/reservations (chong trung plate+khung chong lan, user_id = me.id)/sessions/payments (append-only match session+amount+paid_at) |
 | `lib/repos/customer_repo.dart` | `requestPass`/`cancelPass`/`createReservation`/`cancelReservation`/`sweepExpired` enqueue outbox trong CUNG transaction (sweep: expired?no_show mirror BE-045) |
 | `lib/repos/parking_repo.dart` | `checkIn` enqueue vehicles+sessions (+reservations khi consume ma giu cho ? active); `checkOut` enqueue sessions+payments (query id payment vua insert) |
-| `lib/state/providers.dart` | `syncRepoProvider` + `syncStatusProvider`/`SyncStatus` (at/offline � hien thi 1 dong xam) |
+| `lib/state/providers.dart` | `syncRepoProvider` + `syncStatusProvider`/`SyncStatus` (at/offline � hien thi 1 dong xam) |
 | `lib/app.dart` | `_maybeLaunchSweep`: sau `retryPending` legacy ? 1 vong `syncRepo.syncNow(user)` best-effort nen, ket qua ? `syncStatusProvider` |
-| `lib/widgets/sync_status.dart` (moi) | `SyncStatusLine`: "Da dong bo HH:MM" / "Ngoai tuyen � se dong bo khi co mang." + nut refresh chay `syncNow` (khong chan UI) |
+| `lib/widgets/sync_status.dart` (moi) | `SyncStatusLine`: "Da dong bo HH:MM" / "Ngoai tuyen � se dong bo khi co mang." + nut refresh chay `syncNow` (khong chan UI) |
 | `lib/screens/map_screen.dart` | Them `SyncStatusLine` tren list khu |
 | `lib/screens/customer_more.dart` | Them `SyncStatusLine` tren "Ve dang dung"; sau `pushed` ? 1 vong `syncNow` + refresh list (pull ve khop server) |
 | `test/sync_mo026_test.dart` (moi, 20 tests) | LWW 6 case, echo-skip 3, map enum 6, helpers pull 3, push-order + permanent 2 |
 
-## Gioi han con lai (ghi ro � khong phai bug sot)
-1. Pull single-page (200/page 1): bai >200 xe/ve/reservation thi thieu � can cursor pagination khi bai lon.
+## Gioi han con lai (ghi ro � khong phai bug sot)
+1. Pull single-page (200/page 1): bai >200 xe/ve/reservation thi thieu � can cursor pagination khi bai lon.
 2. `pricing_rules`/anh entry-exit/`contracts`/`access_card`: bo qua (local-only nhu desktop D2).
-3. Zone pull ve gia local = 0 (price local-only �1 #3 � khong tinh gia tu server).
-4. Pass pull ve `zone NULL` (= Moi khu) va `remote_push_pending = 0` � quet duyet tay nhu luong MO-023.
+3. Zone pull ve gia local = 0 (price local-only �1 #3 � khong tinh gia tu server).
+4. Pass pull ve `zone NULL` (= Moi khu) va `remote_push_pending = 0` � quet duyet tay nhu luong MO-023.
 5. Payment pull chi theo 20 sessions da map gan nhat (gioi han query PB).
-6. Money-safety gate lite (khoa nhom payments trong dot chay) � chua co man hinh doi soat nhu desktop BE-045.
+6. Money-safety gate lite (khoa nhom payments trong dot chay) � chua co man hinh doi soat nhu desktop BE-045.
 7. Test thiet bi that: PENDING user (sync that can mang + lot staging; VM chi cover pure engine).
 
 ## Verification (05/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
 - `flutter analyze` ? **No issues found!**
 - `flutter test` ? **All tests passed! (193 tests: 173 cu + 20 moi MO-026)**
-- grep `print(|debugPrint(` trong `lib/` ? 0 match that (3 match la `fingerprint` trong remember_session_store � khong phai print)
+- grep `print(|debugPrint(` trong `lib/` ? 0 match that (3 match la `fingerprint` trong remember_session_store � khong phai print)
 - KHONG chay app, KHONG dung desktop/Electron (theo contract).
 ---
 
@@ -839,3 +883,43 @@
 - Chua cover tren VM (ghi ro cho QA): gate persist qua restart (sync_kv tren DB
   that), pending count voi outbox that, pull loi tung collection voi PB staging
   (timeout/500), dong vang gate tren man hinh that, "Lien he quay" voi zone pull moi.
+
+---
+
+# MO-028 — Build APK release co dong bo (noi MO-026/027)
+
+## Xac nhan dau vao (doc TRUC TIEP, khong sua code nghiep vu)
+
+- `implementation-summary.md` §MO-026 (193 tests) + §MO-027 (201 tests) da
+  `verified`; HEAD `0080f1e` (chua MO-026 `1d8c603` + MO-027 `1f4bca9`
+  + docs QA2) — APK build tu HEAD nen CO code sync moi (pull + outbox +
+  gate trung thuc), du test 2 may that voi desktop BE-043→046.
+
+## Build config (giu nguyen, KHONG doi gradle)
+
+- `android/app/build.gradle.kts:56-57`: `isMinifyEnabled = false`,
+  `isShrinkResources = false` — R8/minify DISABLED (JDK 25 fail, da biet
+  tu truoc) → APK ~115MB, khong Firebase moi.
+- Moi truong build: `JAVA_HOME=C:\Program Files\Java\jdk-25.0.2`
+  (java 25.0.2 LTS), `ANDROID_HOME=D:\android-sdk`,
+  Flutter 3.47.9 (`D:\flutter\bin\flutter.bat`).
+
+## Ket qua
+
+- `flutter analyze` → **No issues found!**
+- `flutter build apk --release` → Built
+  `build\app\outputs\flutter-apk\app-release.apk` (**115.6MB**,
+  121.178.820 bytes, Gradle `assembleRelease` 170.2s).
+  Warning vo hai: KGP workmanager_android (Built-in Kotlin P2), tree-shake
+  MaterialIcons (99.6% reduction, binh thuong).
+- Version `1.0.0+1` (`pubspec.yaml`), commit build `0080f1e`.
+- Upload GoFile OK → **https://gofile.io/d/aO7ORN0O**
+  (fileId `2f3dc56f-f0c5-473d-a11b-f8a0156d6116`, md5
+  `2ebf2daefedcc3a3108762d3b807a369`).
+
+## Verification
+
+- `verified` (build scope): analyze sach + APK build xong + upload co link.
+  APK cai duoc nhung CHUA test tren may that (khong chay camera/ANPR theo
+  contract) — user cai tu link GoFile tren va test sync 2 may that voi
+  desktop BE-043→046.
