@@ -35,7 +35,17 @@ export interface SyncRunResult {
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string;
   pulled?: { zones: number; spots: number };
-  pushed?: { zones: number; spots: number; vehicles: number; passes: number; total: number };
+  pushed?: {
+    zones: number;
+    spots: number;
+    vehicles: number;
+    passes: number;
+    sessions: number;
+    payments: number;
+    reservations: number;
+    refunds: number;
+    total: number;
+  };
   pending?: number;
 }
 
@@ -95,7 +105,12 @@ async function makeDefaultPushDeps(db: AppDb): Promise<PushDeps> {
   const pb = getPbClient(db);
   if (!pb) throw new Error('PB_DISABLED');
   await pbEnsureAuth(db);
+  const authUserId =
+    typeof (pb.authStore.model as { id?: unknown } | null)?.id === 'string'
+      ? ((pb.authStore.model as { id: string }).id)
+      : null;
   return {
+    authUserId,
     create: async (entity, body) => {
       const rec = (await withTimeout(
         (signal) => pb.collection(PB_COLLECTIONS[entity]).create(body, { signal }),
@@ -114,6 +129,22 @@ async function makeDefaultPushDeps(db: AppDb): Promise<PushDeps> {
         (signal) => pb.collection(PB_COLLECTIONS[entity]).delete(remoteId, { signal }),
         PB_PUSH_TIMEOUT_MS,
       );
+    },
+    // Dedup trước create: 404 = chưa có (null); lỗi khác (mạng/401) → throw để retry.
+    find: async (entity, filter) => {
+      try {
+        const rec = (await withTimeout(
+          (signal) => pb.collection(PB_COLLECTIONS[entity]).getFirstListItem(filter, { signal }),
+          PB_PUSH_TIMEOUT_MS,
+        )) as { id?: unknown; amount?: unknown };
+        const id = typeof rec?.id === 'string' ? rec.id : '';
+        if (!id) return null;
+        return typeof rec.amount === 'number' ? { id, amount: rec.amount } : { id };
+      } catch (e) {
+        const status = (e as { status?: unknown } | null | undefined)?.status;
+        if (status === 404) return null;
+        throw e;
+      }
     },
   };
 }
@@ -237,6 +268,10 @@ export async function runSyncOnce(db: AppDb, deps: SyncDeps = defaultDeps): Prom
           spots: report.byEntity.spots ?? 0,
           vehicles: report.byEntity.vehicles ?? 0,
           passes: report.byEntity.passes ?? 0,
+          sessions: report.byEntity.sessions ?? 0,
+          payments: report.byEntity.payments ?? 0,
+          reservations: report.byEntity.reservations ?? 0,
+          refunds: report.byEntity.pass_refunds ?? 0,
           total: report.pushed,
         };
       } catch (e) {

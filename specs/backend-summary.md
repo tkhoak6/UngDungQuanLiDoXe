@@ -1471,3 +1471,61 @@ DB packaged app nằm ở `<userData>/parking.db`.
   **145/145 pass** (13 files). Chưa chạy runtime với server PB thật (cần lot staging + 2 máy);
   QA tay: tạo zone → outbox row → `sync:now` → record server; sửa → PATCH không trùng; ngắt
   mạng → pending giữ, bật mạng retry. **Status: verified** (typecheck + suite xanh).
+
+## BE-045 — Push transaction data (Phase BE-D3, nối BE-044/D2)
+
+> Scope `src/main/*`, `src/shared/*`; không migration; KHÔNG đụng renderer/mobile/server;
+> KHÔNG đổi nghiệp vụ tiền/check-out. Out-of-scope shifts/attendance (D4).
+
+- `src/main/sync-outbox.ts`: thêm payload builder + enqueue cho transaction:
+  `buildSessionPayload`/`enqueueSessionUpsert` (map `parked→parking`, `payment_status`
+  unpaid/free/paid, gross = fee + discount, `[GIAM:<lý do>]`), `buildPaymentPayload`/
+  `enqueuePaymentUpsert` (map method transfer→bank_transfer, card→bank_transfer+`card`,
+  e_wallet→momo; merge `[ĐƯA/THỐI]` vào note; tag `[PAY:<dev8|local>:<id>]`),
+  `buildReservationPayload`/`enqueueReservationUpsert` (map status pending/confirmed/
+  checked_in/cancelled/no_show; `reserved_from/to` = date+time, qua đêm +1 ngày; tag
+  `[LOCAL:<code>]`), `buildRefundPayload`/`enqueueRefundUpsert` (append-only, tag `[REF:...]`).
+  **Coalescing** trong `enqueueOutbox`: row upsert CHƯA đẩy cùng `(entity,entity_id)` → UPDATE
+  payload (chống check-in→check-out tạo 2 row push lệch thứ tự).
+- `src/main/sync-push.ts`: `PUSH_ENTITY_ORDER` thêm `reservations→sessions→payments→pass_refunds`
+  (thứ tự dependency thật); `PushDeps` += `find` (dedup trước create) + `authUserId` (refund
+  `requested_by`); handlers `pushSession/pushPayment/pushReservation/pushRefund`:
+  - session: ensure vehicle, link zone/spot/pass/reservation đã map, dedup `ticket_code`.
+  - payment: **append-only** — có idmap → `noop`; chưa → `find` theo tag (mất response không
+    tạo trùng); lệch `amount` → khoá; cần session/pass đã map (thiếu → `deferred`).
+  - reservation: create/PATCH qua idmap, dedup tag note.
+  - refund: cần pass + payment gốc + auth → thiếu `deferred`; body `requested_by`/`approved_by`
+    = authUser.
+  - **Safety gate tiền**: `MAX_PAYMENT_FAILURE_STREAK=3`, lệch số tiền, hoặc 403 →
+    `blockPayments` (giữ row pending, KHÔNG xoá/undo local); `getPaymentBlockState()`;
+    `resetPushSessionState()` xoá streak + block.
+- `src/main/sync-worker.ts`: `makeDefaultPushDeps` trả `find` (PB `getFirstListItem`) +
+  `authUserId`; `SyncRunResult.pushed` thêm sessions/payments/reservations/refunds.
+- `src/main/ipc-handlers.ts`: hook enqueue TRONG transaction: check-in (device/lot, xe mới,
+  session, reservation expire+consume), check-out (session + payment), sellPass (payment),
+  passes confirm approve (payment), passes cancel (refund), customer:reserve +
+  reserve-cancel + reservations:cancel (reservation). `sync:status` trả `payment_blocked`/
+  `payment_block_reason`.
+- `src/main/db.ts`: `sweepExpiredReservations` enqueue `expired`→`no_show` (đọc lot/device
+  ngoài tx; enqueue bọc try/catch để không fail sweep khi `sync_outbox` chưa migrate).
+- `src/main/pb-client.ts`: `PB_COLLECTIONS.pass_refunds='refunds'` + `localRefundMethodToPb`.
+- `src/shared/types.ts`: `SyncStatusOutput` += `payment_blocked`/`payment_block_reason`;
+  `SyncNowOutput.pushed` mở rộng.
+- Quyết định: dùng thứ tự `reservations→sessions→payments→refunds` (không literal
+  sessions→payments→reservations) vì link correctness. Refund là `deferred` khi thiếu
+  dependency thay vì tạo refund trỏ sai.
+- Test mới: `src/main/sync-d3.spec.ts` (12) — 1 row/write + coalescing; session create→PATCH
+  không trùng; payment dedup `find` (mất response) + idmap noop + method/note map; gate
+  3 lỗi/lệch/403; reservation status + khung giờ qua đêm + thứ tự trước session; refund
+  defer→create + `requested_by`.
+- ### Verification (BE-045): `npx tsc --noEmit` → **pass**; `npm run test` full suite →
+  **157/157 pass** (14 files, gồm D2 25 + D3 12). Chưa chạy runtime 2 máy PB thật.
+  **Residual risk (2 máy):** (1) trùng payment chỉ chặn được khi `find` theo tag hoạt động
+  (note bị server cắt/normalize → có thể lọt dedup); (2) session `pushSession` link
+  reservation theo idmap — nếu reservation chưa push cùng batch thì session vẫn tạo nhưng
+  thiếu link (batch sau PATCH lại khi reservation map); (3) refund phụ thuộc payment mới nhất
+  của pass + user online — offline kéo dài → refund kẹt `deferred` tới khi online; (4) gate
+  tiền là in-memory theo phiên → restart app mở lại push payments (đúng chủ đích, cần QA
+  đối soát). QA tay: check-in→check-out→`sync:now` → 1 session + 1 payment; ngắt mạng giữa
+  create payment→bật mạng → không trùng; sửa số tiền server → đỏ gate. **Status: verified**
+  (typecheck + suite xanh).

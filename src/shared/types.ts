@@ -1109,6 +1109,9 @@ export interface SyncStatusOutput {
   pending: number; // số row outbox chưa đẩy (synced_at IS NULL)
   last_run_at: string | null; // ISO lần worker/sync:now chạy gần nhất
   last_error: string | null; // lỗi Việt gọn lần chạy gần nhất (không payload)
+  // BE-045 (D3): safety gate tiền — true = tạm dừng đẩy nhóm payments trong phiên.
+  payment_blocked: boolean;
+  payment_block_reason: string | null;
 }
 
 /** Kết quả 1 vòng sync tay cho IPC `sync:now`. */
@@ -1117,7 +1120,18 @@ export interface SyncNowOutput {
   reason: 'ok' | 'offline' | 'no-lot' | 'pull-error';
   message?: string; // câu tiếng Việt render trực tiếp
   pulled?: { zones: number; spots: number }; // số row đã insert/update local
-  pushed?: { zones: number; spots: number; vehicles: number; passes: number; total: number }; // D2 — reference data đã đẩy server
+  pushed?: {
+    // D2 reference data + D3 transaction data đã đẩy server
+    zones: number;
+    spots: number;
+    vehicles: number;
+    passes: number;
+    sessions: number;
+    payments: number;
+    reservations: number;
+    refunds: number;
+    total: number;
+  };
   pending?: number; // outbox còn lại sau vòng này
 }
 

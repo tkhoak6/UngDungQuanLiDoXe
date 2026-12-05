@@ -16,6 +16,7 @@ import type { Vehicle } from '../shared/types';
 import { saveIdmap } from './sync-engine';
 import { syncLogEvent } from './sync-logger';
 import {
+  escapePbFilterValue,
   findRemoteId,
   getPendingOutbox,
   isPermanentOutboxError,
@@ -24,32 +25,64 @@ import {
   removeIdmap,
   type OutboxRow,
   type PassPayload,
+  type PaymentPayload,
+  type RefundPayload,
+  type ReservationPayload,
+  type SessionPayload,
   type SpotPayload,
   type VehiclePayload,
   type ZonePayload,
 } from './sync-outbox';
 
-/** Entity outbox D2 push (khớp PB_COLLECTIONS key). */
-export type PushEntity = 'zones' | 'spots' | 'vehicles' | 'passes' | 'customers';
+/** Entity outbox D2/D3 push (khớp PB_COLLECTIONS key). */
+export type PushEntity =
+  | 'zones'
+  | 'spots'
+  | 'vehicles'
+  | 'passes'
+  | 'customers'
+  | 'sessions'
+  | 'payments'
+  | 'reservations'
+  | 'pass_refunds';
+
+/** Bản ghi tìm được trên server (dedup trước create). `amount` chỉ dùng cho payments. */
+export interface FoundRecord {
+  id: string;
+  amount?: number;
+}
 
 /** Client thao tác server — inject được để test (không cần PB thật). */
 export interface PushDeps {
   create: (entity: PushEntity, body: Record<string, unknown>) => Promise<{ id: string }>;
   update: (entity: PushEntity, remoteId: string, body: Record<string, unknown>) => Promise<void>;
   delete: (entity: PushEntity, remoteId: string) => Promise<void>;
+  /**
+   * Tìm 1 record server theo filter (tuỳ chọn). Dùng để dedup TRƯỚC create khi
+   * response của lần create trước bị mất (mạng rớt sau khi server đã commit) —
+   * đặc biệt quan trọng cho `payments`/`pass_refunds` (append-only, không PATCH
+   * được → retry mù sẽ tạo trùng thu phí). Không truyền → chỉ dựa idmap.
+   */
+  find?: (entity: PushEntity, filter: string) => Promise<FoundRecord | null>;
+  /** User server id đang auth (refunds.requested_by bắt buộc). null = chưa auth. */
+  authUserId?: string | null;
 }
 
-/** Thứ tự push §2.4 (reference trước). Delete dùng đảo thứ tự dependency. */
+/** Thứ tự push §2.4 (reference trước, transaction sau — dependency thật):
+ *  zones → spots → customers → vehicles → passes → reservations → sessions →
+ *  payments → pass_refunds. (`reservations` trước `sessions` để session link
+ *  được reservation đã map; `payments` trước `pass_refunds` để refund resolve
+ *  payment gốc. Delete dùng đảo thứ tự dependency.) */
 export const PUSH_ENTITY_ORDER: readonly string[] = [
   'zones',
   'spots',
   'customers',
   'vehicles',
   'passes',
-  'pass_refunds',
   'reservations',
   'sessions',
   'payments',
+  'pass_refunds',
   'shifts',
   'attendance',
 ];
@@ -72,9 +105,52 @@ export interface PushResult {
 const sessionFailures = new Map<number, number>();
 export const MAX_OUTBOX_ATTEMPTS_PER_SESSION = 5;
 
-/** Test/reset hook — xoá bộ đếm lỗi phiên. */
+// ---- Safety gate cho TIỀN (BE-045 D3) — dừng push nhóm payments khi bất thường ----
+/** Số lỗi payment LIÊN TIẾP trong phiên (reset khi 1 payment push thành công). */
+let paymentFailureStreak = 0;
+/** Số lỗi payment liên tiếp tối đa trước khi khoá push nhóm payments. */
+export const MAX_PAYMENT_FAILURE_STREAK = 3;
+let paymentBlock: { blocked: boolean; reason: string | null } = { blocked: false, reason: null };
+
+export interface PaymentBlockState {
+  blocked: boolean;
+  reason: string | null;
+}
+
+/** Trạng thái khoá push payments hiện tại (cho IPC `sync:status`). */
+export function getPaymentBlockState(): PaymentBlockState {
+  return { ...paymentBlock };
+}
+
+export function isPaymentBlocked(): boolean {
+  return paymentBlock.blocked;
+}
+
+/** Khoá push nhóm payments (không tự xoá/undo local; user vẫn thu tiền offline). */
+export function blockPayments(reason: string): void {
+  if (!paymentBlock.blocked) {
+    paymentBlock = { blocked: true, reason: reason.slice(0, 300) };
+  }
+}
+
+/** Ghi nhận 1 payment push lỗi liên tiếp → chạm ngưỡng thì khoá nhóm. */
+function recordPaymentFailure(): void {
+  paymentFailureStreak += 1;
+  if (paymentFailureStreak >= MAX_PAYMENT_FAILURE_STREAK) {
+    blockPayments('Đẩy thanh toán lỗi liên tiếp — tạm dừng để tránh trùng/lệch, kiểm tra online.');
+  }
+}
+
+/** 1 payment push thành công (hoặc đã có) → reset chuỗi lỗi liên tiếp. */
+function recordPaymentSuccess(): void {
+  paymentFailureStreak = 0;
+}
+
+/** Test/reset hook — xoá bộ đếm lỗi phiên + trạng thái khoá payments. */
 export function resetPushSessionState(): void {
   sessionFailures.clear();
+  paymentFailureStreak = 0;
+  paymentBlock = { blocked: false, reason: null };
 }
 
 function bumpSessionFailure(id: number): number {
@@ -195,6 +271,199 @@ function parsePayload<T>(row: OutboxRow): T {
   }
 }
 
+/** Filter PB an toàn: `parking_lot = "<lot>" && <field> ...`. */
+function lotScopedFilter(lot: string, extra: string): string {
+  return `parking_lot = "${escapePbFilterValue(lot)}" && ${extra}`;
+}
+
+/** Gán idmap nếu chưa có (idempotent khi worker tự tìm được record sẵn trên server). */
+function ensureIdmap(db: AppDb, entity: PushEntity, localId: number, remoteId: string): void {
+  if (!findRemoteId(db, entity, localId)) saveIdmap(db, entity, localId, remoteId);
+}
+
+/**
+ * Push 1 session. Resolve vehicle (bắt buộc — tạo inline nếu chưa push), zone/spot/
+ * pass/reservation là optional. Dedup theo `ticket_code` khi chưa có idmap (chống
+ * tạo trùng khi response create trước bị mất nhưng server đã commit).
+ */
+async function pushSession(db: AppDb, lot: string, deps: PushDeps, row: OutboxRow): Promise<Outcome> {
+  const p = parsePayload<SessionPayload>(row);
+  const vehicle = db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(p.vehicle_local_id) as
+    | Vehicle
+    | undefined;
+  if (!vehicle) return 'deferred';
+  const vehicleRemote = await ensureVehicleRemote(db, lot, vehicle, deps);
+  const zoneRemote = findRemoteId(db, 'zones', p.zone_local_id);
+  const spotRemote = p.spot_local_id !== null ? findRemoteId(db, 'spots', p.spot_local_id) : null;
+  const passRemote = p.pass_local_id !== null ? findRemoteId(db, 'passes', p.pass_local_id) : null;
+  const reservationRemote =
+    p.reservation_local_id !== null ? findRemoteId(db, 'reservations', p.reservation_local_id) : null;
+
+  const body: Record<string, unknown> = {
+    parking_lot: lot,
+    license_plate: p.license_plate || vehicle.license_plate,
+    vehicle_type: p.vehicle_type || vehicle.vehicle_type,
+    vehicle: vehicleRemote,
+    ticket_code: p.ticket_code,
+    check_in_at: p.check_in_at,
+    status: p.status,
+    fee_amount: p.fee_amount,
+    gross_fee: p.gross_fee,
+    discount_amount: p.discount_amount,
+    payment_status: p.payment_status,
+    fee_breakdown: p.fee_breakdown,
+    note: p.note,
+  };
+  if (p.check_out_at) body.check_out_at = p.check_out_at;
+  if (p.payment_method) body.payment_method = p.payment_method;
+  if (zoneRemote) body.zone = zoneRemote;
+  if (spotRemote) body.spot = spotRemote;
+  if (passRemote) body.monthly_pass = passRemote;
+  if (reservationRemote) body.reservation = reservationRemote;
+
+  if (!findRemoteId(db, 'sessions', row.entity_id) && deps.find) {
+    const found = await deps.find(
+      'sessions',
+      lotScopedFilter(lot, `ticket_code = "${escapePbFilterValue(p.ticket_code)}"`),
+    );
+    if (found) ensureIdmap(db, 'sessions', row.entity_id, found.id);
+  }
+  await upsertRecord(db, 'sessions', row.entity_id, body, deps);
+  return 'pushed';
+}
+
+/**
+ * Push 1 payment. **Append-only**: đã có idmap → `noop` (KHÔNG PATCH); chưa có →
+ * dedup theo tag trong note (chống trùng thu phí khi mất response) rồi create.
+ * Phát hiện lệch số tiền khi record server tìm được → khoá push payments.
+ */
+async function pushPayment(db: AppDb, lot: string, deps: PushDeps, row: OutboxRow): Promise<Outcome> {
+  const p = parsePayload<PaymentPayload>(row);
+  if (findRemoteId(db, 'payments', row.entity_id)) return 'noop'; // append-only, đã có
+
+  if (deps.find) {
+    const found = await deps.find(
+      'payments',
+      lotScopedFilter(lot, `note ~ "${escapePbFilterValue(p.tag)}"`),
+    );
+    if (found) {
+      if (typeof found.amount === 'number' && found.amount !== p.amount) {
+        blockPayments('Lệch số tiền thanh toán trên máy chủ — tạm dừng đẩy để đối soát.');
+        recordPaymentFailure();
+        return 'deferred';
+      }
+      ensureIdmap(db, 'payments', row.entity_id, found.id);
+      return 'pushed'; // coi như đã push — không tạo trùng
+    }
+  }
+
+  let sessionRemote: string | null = null;
+  if (p.session_local_id !== null) {
+    sessionRemote = findRemoteId(db, 'sessions', p.session_local_id);
+    if (!sessionRemote) return 'deferred'; // session chưa push
+  }
+  let passRemote: string | null = null;
+  if (p.pass_local_id !== null) {
+    passRemote = findRemoteId(db, 'passes', p.pass_local_id);
+    if (!passRemote) return 'deferred'; // vé chưa push
+  }
+
+  const body: Record<string, unknown> = {
+    parking_lot: lot,
+    amount: p.amount,
+    method: p.method,
+    status: p.status,
+    paid_at: p.paid_at,
+    note: p.note,
+    gross_amount: p.gross_amount,
+    discount_amount: p.discount_amount,
+  };
+  if (sessionRemote) body.session = sessionRemote;
+  if (passRemote) body.monthly_pass = passRemote;
+
+  const rec = await deps.create('payments', body);
+  ensureIdmap(db, 'payments', row.entity_id, rec.id);
+  return 'pushed';
+}
+
+/** Push 1 reservation (create/update qua idmap; dedup theo tag note khi chưa map). */
+async function pushReservation(db: AppDb, lot: string, deps: PushDeps, row: OutboxRow): Promise<Outcome> {
+  const p = parsePayload<ReservationPayload>(row);
+  const zoneRemote = findRemoteId(db, 'zones', p.zone_local_id);
+  const spotRemote = p.spot_local_id !== null ? findRemoteId(db, 'spots', p.spot_local_id) : null;
+
+  const body: Record<string, unknown> = {
+    parking_lot: lot,
+    reserved_from: p.reserved_from,
+    reserved_to: p.reserved_to,
+    status: p.status,
+    vehicle_type: p.vehicle_type,
+    license_plate: p.license_plate,
+    note: p.note,
+  };
+  if (p.customer_phone) body.guest_phone = p.customer_phone;
+  if (zoneRemote) body.zone = zoneRemote;
+  if (spotRemote) body.spot = spotRemote;
+
+  if (!findRemoteId(db, 'reservations', row.entity_id) && deps.find) {
+    const found = await deps.find(
+      'reservations',
+      lotScopedFilter(lot, `note ~ "${escapePbFilterValue(p.tag)}"`),
+    );
+    if (found) ensureIdmap(db, 'reservations', row.entity_id, found.id);
+  }
+  await upsertRecord(db, 'reservations', row.entity_id, body, deps);
+  return 'pushed';
+}
+
+/**
+ * Push 1 refund (`pass_refunds` → server `refunds`). Cần: pass đã map + payment gốc
+ * (payment mới nhất của pass) đã map + auth user (requested_by bắt buộc). Thiếu →
+ * `deferred`. Append-only-ish: đã có idmap → `noop`; dedup theo tag note trước create.
+ */
+async function pushRefund(db: AppDb, lot: string, deps: PushDeps, row: OutboxRow): Promise<Outcome> {
+  const p = parsePayload<RefundPayload>(row);
+  if (findRemoteId(db, 'pass_refunds', row.entity_id)) return 'noop';
+  const authUserId = deps.authUserId ?? null;
+  if (!authUserId) return 'deferred'; // chưa đăng nhập online → chờ
+  const passRemote = findRemoteId(db, 'passes', p.pass_local_id);
+  if (!passRemote) return 'deferred'; // vé chưa push
+  // Payment gốc = payment mới nhất của vé (local) đã có remote.
+  const payLocal = db
+    .prepare(`SELECT id FROM payments WHERE monthly_pass_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(p.pass_local_id) as { id: number } | undefined;
+  const payRemote = payLocal ? findRemoteId(db, 'payments', payLocal.id) : null;
+  if (!payRemote) return 'deferred'; // payment gốc chưa push
+
+  if (deps.find) {
+    const found = await deps.find(
+      'pass_refunds',
+      lotScopedFilter(lot, `note ~ "${escapePbFilterValue(p.tag)}"`),
+    );
+    if (found) {
+      ensureIdmap(db, 'pass_refunds', row.entity_id, found.id);
+      return 'pushed';
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    parking_lot: lot,
+    payment: payRemote,
+    monthly_pass: passRemote,
+    amount: p.amount,
+    method: p.method,
+    reason: p.reason,
+    refunded_at: p.refunded_at,
+    status: p.status,
+    requested_by: authUserId,
+    approved_by: authUserId,
+    note: p.note,
+  };
+  const rec = await deps.create('pass_refunds', body);
+  ensureIdmap(db, 'pass_refunds', row.entity_id, rec.id);
+  return 'pushed';
+}
+
 type Outcome = 'pushed' | 'deferred' | 'noop';
 
 async function processUpsert(
@@ -305,8 +574,16 @@ async function processUpsert(
       );
       return 'pushed';
     }
+    case 'sessions':
+      return pushSession(db, lot, deps, row);
+    case 'payments':
+      return pushPayment(db, lot, deps, row);
+    case 'reservations':
+      return pushReservation(db, lot, deps, row);
+    case 'pass_refunds':
+      return pushRefund(db, lot, deps, row);
     default:
-      // Entity khác (D3/D4) — D2 không push; để nguyên cho phase sau.
+      // Entity D4 (shifts/attendance) — phase sau; để nguyên pending.
       return 'deferred';
   }
 }
@@ -333,6 +610,11 @@ export async function pushOutboxOnce(
   const rows = sortedRows(getPendingOutbox(db, limit).filter((r) => !isPermanentOutboxError(r.last_error)));
 
   for (const row of rows) {
+    // Safety gate tiền: khoá nhóm payments trong phiên → giữ row pending, không push.
+    if (row.entity === 'payments' && paymentBlock.blocked) {
+      result.skipped += 1;
+      continue;
+    }
     if ((sessionFailures.get(row.id) ?? 0) >= MAX_OUTBOX_ATTEMPTS_PER_SESSION) {
       result.skipped += 1;
       continue;
@@ -344,9 +626,11 @@ export async function pushOutboxOnce(
         result.pushed += 1;
         const e = row.entity as PushEntity;
         result.byEntity[e] = (result.byEntity[e] ?? 0) + 1;
+        if (row.entity === 'payments') recordPaymentSuccess();
         syncLogEvent(db, row.entity, String(row.entity_id), 'pushed');
       } else if (outcome === 'noop') {
         markOutboxSynced(db, row.id);
+        if (row.entity === 'payments') recordPaymentSuccess();
         syncLogEvent(db, row.entity, String(row.entity_id), 'pushed-noop');
       } else {
         result.skipped += 1; // deferred — giữ pending, retry batch sau
@@ -356,12 +640,16 @@ export async function pushOutboxOnce(
       if (status === 403) {
         markOutboxError(db, row.id, 'HTTP 403', true);
         result.permanent += 1;
+        if (row.entity === 'payments') {
+          blockPayments('Máy chủ từ chối ghi thanh toán (403) — kiểm tra phân quyền online.');
+        }
         syncLogEvent(db, row.entity, String(row.entity_id), 'permanent-403');
         continue;
       }
       markOutboxError(db, row.id, sanitizePushError(e), false);
       const n = bumpSessionFailure(row.id);
       result.failed += 1;
+      if (row.entity === 'payments') recordPaymentFailure();
       syncLogEvent(db, row.entity, String(row.entity_id), n >= MAX_OUTBOX_ATTEMPTS_PER_SESSION ? 'retry-limit' : 'push-error');
     }
   }

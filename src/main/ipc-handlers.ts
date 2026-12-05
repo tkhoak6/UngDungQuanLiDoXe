@@ -35,6 +35,10 @@ import { getOrCreateDeviceId } from './sync-device';
 import { getLastPull, getPendingCount } from './sync-engine';
 import {
   enqueuePassUpsert,
+  enqueuePaymentUpsert,
+  enqueueRefundUpsert,
+  enqueueReservationUpsert,
+  enqueueSessionUpsert,
   enqueueSpotDelete,
   enqueueSpotUpsert,
   enqueueVehicleIfNeeded,
@@ -42,6 +46,7 @@ import {
   enqueueZoneDelete,
   enqueueZoneUpsert,
 } from './sync-outbox';
+import { getPaymentBlockState } from './sync-push';
 import { getWorkerInfo, runSyncOnce } from './sync-worker';
 import { calculateFee, calculatePassPrice } from './fee-calculator';
 // BE-038 (payment-upgrade.md §1 + §3 BE-6 option B): BE build payload EMVCo
@@ -553,6 +558,7 @@ export function registerIpcHandlers(db: AppDb): void {
     } catch {
       pending = 0;
     }
+    const payBlock = getPaymentBlockState();
     return ok({
       online: s.online,
       parking_lot: s.parking_lot,
@@ -561,6 +567,8 @@ export function registerIpcHandlers(db: AppDb): void {
       pending,
       last_run_at: info.lastRunAt,
       last_error: info.lastError,
+      payment_blocked: payBlock.blocked,
+      payment_block_reason: payBlock.reason,
     } satisfies SyncStatusOutput);
   });
   register(db, 'sync:now', 'staff', async (d) => {
@@ -695,6 +703,9 @@ export function registerIpcHandlers(db: AppDb): void {
   register(db, 'sessions:check-in', 'staff', (d, input: CheckInInput) => {
     const me = requireRole('staff');
     requirePerm(d, 'checkin');
+    // BE-045 (D3): config sync cho hook outbox (đọc ngoài transaction, best-effort).
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     // Sweep P4 trước mọi check-in (idempotent, cùng transaction trả spot).
     sweepExpiredReservations(d);
     const plate = normalizePlate(input.license_plate);
@@ -753,6 +764,8 @@ export function registerIpcHandlers(db: AppDb): void {
         if (r.spot_id !== null) {
           d.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`).run(r.spot_id);
         }
+        // BE-045 (D3): đồng bộ trạng thái expired (server no_show) — cùng thao tác.
+        enqueueReservationUpsert(d, d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation, lot, deviceId);
         throw new AppError(`Mã ${r.code} đã hết hiệu lực (quá khung giờ giữ)`);
       }
       if (r.zone_id !== zone.id) {
@@ -807,7 +820,16 @@ export function registerIpcHandlers(db: AppDb): void {
       if (held) {
         d.prepare(`UPDATE reservations SET status = 'completed', vehicle_id = ? WHERE id = ?`).run(vehicle.id, (held as Reservation).id);
       }
-      return d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(r.lastInsertRowid) as ParkingSession;
+      const sessionRow = d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(r.lastInsertRowid) as ParkingSession;
+      // BE-045 (D3): enqueue TRONG cùng transaction — xe (nếu mới/chưa sync), session,
+      // và reservation đã consume (nếu check-in bằng mã).
+      enqueueVehicleIfNeeded(d, vehicle, lot, deviceId);
+      enqueueSessionUpsert(d, sessionRow, lot, deviceId, { reservationLocalId: held ? (held as Reservation).id : null });
+      if (held) {
+        const heldRow = d.prepare(`SELECT * FROM reservations WHERE id = ?`).get((held as Reservation).id) as Reservation;
+        enqueueReservationUpsert(d, heldRow, lot, deviceId);
+      }
+      return sessionRow;
     });
     // H5 (BE-027): retry khi dính UNIQUE(ticket_code) giờ cao điểm 2 quầy
     // bấm cùng lúc (mã sinh bằng COUNT trong transaction nên thử lại đọc số mới).
@@ -906,6 +928,8 @@ export function registerIpcHandlers(db: AppDb): void {
   register(db, 'sessions:check-out', 'staff', (d, input) => {
     const me = requireRole('staff');
     requirePerm(d, 'checkin');
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     // RV-001 note 3: whitelist enum TRƯỚC khi chạm DB để lỗi thân thiện tiếng Việt
     // (thay vì rớt xuống DB CHECK → generic error).
     const allowedMethods: PaymentMethod[] = ['cash', 'transfer', 'card', 'e_wallet'];
@@ -997,6 +1021,9 @@ export function registerIpcHandlers(db: AppDb): void {
         .run(s.id, null, fee.total_fee, input.payment_method, fee.check_out_at, me.id, fee.uses_monthly_pass ? `Ve thang ${fee.pass_code}` : '', tendered, change);
       const session = d.prepare(`SELECT * FROM parking_sessions WHERE id = ?`).get(s.id) as ParkingSession;
       const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(payRow.lastInsertRowid) as Payment;
+      // BE-045 (D3): đồng bộ session (đã đóng + phí) và payment TRONG cùng transaction.
+      enqueueSessionUpsert(d, session, lot, deviceId, { paymentMethod: payment.payment_method });
+      enqueuePaymentUpsert(d, payment, lot, deviceId);
       return { session, payment, repeated: false as const };
     });
     const out = pay();
@@ -1255,6 +1282,7 @@ export function registerIpcHandlers(db: AppDb): void {
       const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(pr.lastInsertRowid) as Payment;
       enqueueVehicleIfNeeded(d, vehicle, lot, deviceId);
       enqueuePassUpsert(d, pass, lot, deviceId);
+      enqueuePaymentUpsert(d, payment, lot, deviceId);
       return { pass, payment };
     });
     // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
@@ -1408,6 +1436,9 @@ export function registerIpcHandlers(db: AppDb): void {
           )
           .run(p.id, amount, method, reason, nowStr, me.id);
         refund = d.prepare(`SELECT * FROM pass_refunds WHERE id = ?`).get(rr.lastInsertRowid) as PassRefund;
+        // BE-045 (D3): enqueue refund (→ server `refunds`) trong cùng transaction.
+        // Worker cần pass + payment gốc đã map trước (thứ tự §2.4) → có thể defer.
+        enqueueRefundUpsert(d, refund, lot, deviceId);
       }
       d.prepare(`UPDATE monthly_passes SET status = 'cancelled', cancel_reason = ? WHERE id = ?`).run(reason, p.id);
       const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
@@ -1483,6 +1514,7 @@ export function registerIpcHandlers(db: AppDb): void {
         const pass = d.prepare(`SELECT * FROM monthly_passes WHERE id = ?`).get(p.id) as MonthlyPass;
         const payment = d.prepare(`SELECT * FROM payments WHERE id = ?`).get(pr.lastInsertRowid) as Payment;
         enqueuePassUpsert(d, pass, lot, deviceId);
+        enqueuePaymentUpsert(d, payment, lot, deviceId);
         return { out: { pass, payment } satisfies PassConfirmOutput, reason: '' };
       }
       const reason = input.reason?.trim() ?? '';
@@ -2183,6 +2215,9 @@ export function registerIpcHandlers(db: AppDb): void {
   // bằng mã ở sessions:check-in.
   register(db, 'customer:reserve', 'none', (d, input: CustomerReserveInput) => {
     const me = requireCustomer(d);
+    // BE-045 (D3): config sync cho hook outbox.
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     const mePhone = (me.phone ?? '').trim().replace(/[\s.\-()]/g, '');
     if (!mePhone) throw new AppError('Tài khoản chưa liên kết số điện thoại — vui lòng ra quầy');
     const zone = d.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(input.zone_id) as ParkingZone | undefined;
@@ -2242,7 +2277,10 @@ export function registerIpcHandlers(db: AppDb): void {
         )
         .run(code, me.id, existing?.id ?? null, plate, me.phone ?? '', zone.id, spot.id, today, start, end, expiresAt);
       d.prepare(`UPDATE parking_spots SET status = 'reserved' WHERE id = ?`).run(spot.id);
-      return d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.lastInsertRowid) as Reservation;
+      const reservationRow = d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.lastInsertRowid) as Reservation;
+      // BE-045 (D3): enqueue reservation mới trong cùng transaction.
+      enqueueReservationUpsert(d, reservationRow, lot, deviceId);
+      return reservationRow;
     });
     // H5 (BE-027): retry khi dính UNIQUE(code) giờ cao điểm.
     const row = runWithCodeRetry(() => tx(), 'Trùng mã giữ chỗ — vui lòng thử lại');
@@ -2291,6 +2329,8 @@ export function registerIpcHandlers(db: AppDb): void {
 
   register(db, 'customer:reserve-cancel', 'none', (d, input: CustomerReserveCancelInput) => {
     const me = requireCustomer(d);
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     const code = (input.code ?? '').trim().toUpperCase();
     if (!code) throw new AppError('Mã đặt chỗ là bắt buộc');
     const tx = d.transaction(() => {
@@ -2303,7 +2343,10 @@ export function registerIpcHandlers(db: AppDb): void {
       if (r.spot_id !== null) {
         d.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`).run(r.spot_id);
       }
-      return d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation;
+      const updated = d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation;
+      // BE-045 (D3): đồng bộ trạng thái cancelled trong cùng transaction.
+      enqueueReservationUpsert(d, updated, lot, deviceId);
+      return updated;
     });
     const out = tx();
     // BE-021 (E2): hủy lịch nhắc của mã vừa hủy (không bắn cho reservation đã cancelled).
@@ -2477,6 +2520,8 @@ export function registerIpcHandlers(db: AppDb): void {
   register(db, 'reservations:cancel', 'staff', (d, input: ReservationsCancelInput) => {
     requireRole('staff');
     requirePerm(d, 'reservation');
+    const deviceId = getOrCreateDeviceId(d);
+    const lot = getPbParkingLot(d);
     sweepExpiredReservations(d);
     const code = (input.code ?? '').trim().toUpperCase();
     if (!code) throw new AppError('Mã đặt chỗ là bắt buộc');
@@ -2492,7 +2537,10 @@ export function registerIpcHandlers(db: AppDb): void {
       if (r.spot_id !== null) {
         d.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`).run(r.spot_id);
       }
-      return d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation;
+      const updated = d.prepare(`SELECT * FROM reservations WHERE id = ?`).get(r.id) as Reservation;
+      // BE-045 (D3): đồng bộ trạng thái cancelled trong cùng transaction.
+      enqueueReservationUpsert(d, updated, lot, deviceId);
+      return updated;
     });
     const out = tx();
     // BE-021 (E2): hủy lịch nhắc của mã vừa hủy (như customer:reserve-cancel).

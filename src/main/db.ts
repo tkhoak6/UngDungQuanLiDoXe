@@ -5,6 +5,10 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
 import { localNowStr } from './localtime';
+import { getPbParkingLot } from './app-config';
+import { getOrCreateDeviceId } from './sync-device';
+import { enqueueReservationUpsert } from './sync-outbox';
+import type { Reservation } from '../shared/types';
 
 export type AppDb = Database.Database;
 
@@ -773,16 +777,34 @@ function sweepExpiredPasses(db: AppDb): void {
  */
 export function sweepExpiredReservations(db: AppDb, nowLocal?: string): number {
   const cmp = nowLocal ?? localNowStr();
+  // BE-045 D3: đọc lot + device NGOÀI transaction (getOrCreateDeviceId có thể ghi
+  // settings; lot chỉ đọc). Guard: bảng sync_outbox có thể chưa tồn tại (DB cũ /
+  // test cũ) → enqueue bọc try/catch để sweep không bao giờ fail vì sync.
+  const lot = getPbParkingLot(db);
+  let deviceId = '';
+  try {
+    deviceId = getOrCreateDeviceId(db);
+  } catch {
+    deviceId = '';
+  }
   const tx = db.transaction(() => {
     const stale = db
-      .prepare(`SELECT id, spot_id FROM reservations WHERE status = 'pending' AND expires_at < ?`)
-      .all(cmp) as Array<{ id: number; spot_id: number | null }>;
+      .prepare(`SELECT * FROM reservations WHERE status = 'pending' AND expires_at < ?`)
+      .all(cmp) as Reservation[];
     if (stale.length === 0) return 0;
     const mark = db.prepare(`UPDATE reservations SET status = 'expired' WHERE id = ?`);
     const free = db.prepare(`UPDATE parking_spots SET status = 'available' WHERE id = ? AND status = 'reserved'`);
     for (const r of stale) {
       mark.run(r.id);
       if (r.spot_id !== null) free.run(r.spot_id);
+      // BE-045 D3: đẩy trạng thái `expired` lên PB (cùng transaction, idempotent).
+      if (deviceId) {
+        try {
+          enqueueReservationUpsert(db, { ...r, status: 'expired' }, lot, deviceId);
+        } catch {
+          // sync_outbox chưa migrate / lỗi enqueue → bỏ qua, sweep vẫn thành công.
+        }
+      }
     }
     return stale.length;
   });

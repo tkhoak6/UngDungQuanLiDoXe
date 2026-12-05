@@ -13,8 +13,24 @@
 //     vẫn enqueue `passes` upsert (status/cancel_reason) nên vẫn đồng bộ vé.
 // - KHÔNG log/không trả payload ra ngoài IPC; file này thuần + test được.
 import type { AppDb } from './db';
-import type { MonthlyPass, ParkingSpot, ParkingZone, Vehicle, ZoneVehicleAllowed } from '../shared/types';
-import { localSpotStatusToPb } from './pb-client';
+import type {
+  MonthlyPass,
+  ParkingSession,
+  ParkingSpot,
+  ParkingZone,
+  PassRefund,
+  Payment,
+  Reservation,
+  Vehicle,
+  ZoneVehicleAllowed,
+} from '../shared/types';
+import {
+  localPaymentMethodToPb,
+  localRefundMethodToPb,
+  localReservationStatusToPb,
+  localSessionStatusToPb,
+  localSpotStatusToPb,
+} from './pb-client';
 import { deviceShortId } from './sync-device';
 
 /** Entity hợp lệ theo CHECK của `sync_outbox` (migration-015). */
@@ -219,12 +235,34 @@ export interface EnqueueInput {
   deviceId: string;
 }
 
-/** INSERT 1 row outbox — PHẢI gọi trong transaction của write local. */
+/** INSERT 1 row outbox — PHẢI gọi trong transaction của write local.
+ *  Coalescing (D3): nếu đã có row upsert CHƯA đẩy cho cùng (entity, entity_id) →
+ *  cập nhật payload row đó thay vì thêm row mới. Tránh 2 sự kiện cùng row (VD
+ *  check-in `parked` rồi check-out `completed` trước khi worker chạy) tạo 2 row
+ *  có thể push lệch thứ tự khi retry → server nhận trạng thái cũ. `delete` không coalesce. */
 export function enqueueOutbox(db: AppDb, input: EnqueueInput): void {
+  const payload = JSON.stringify(input.payload ?? {});
+  if (input.op === 'upsert') {
+    const pending = db
+      .prepare(
+        `SELECT id FROM sync_outbox
+         WHERE entity = ? AND entity_id = ? AND op = 'upsert' AND synced_at IS NULL
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(input.entity, input.entityId) as { id: number } | undefined;
+    if (pending) {
+      db.prepare(`UPDATE sync_outbox SET payload = ?, device_id = ? WHERE id = ?`).run(
+        payload,
+        input.deviceId ?? '',
+        pending.id,
+      );
+      return;
+    }
+  }
   db.prepare(
     `INSERT INTO sync_outbox (entity, entity_id, op, payload, device_id)
      VALUES (?, ?, ?, ?, ?)`,
-  ).run(input.entity, input.entityId, input.op, JSON.stringify(input.payload ?? {}), input.deviceId ?? '');
+  ).run(input.entity, input.entityId, input.op, payload, input.deviceId ?? '');
 }
 
 function shortOf(deviceId: string): string | null {
@@ -319,6 +357,327 @@ export function enqueuePassUpsert(
     entityId: pass.id,
     op: 'upsert',
     payload: buildPassPayload(pass, vehicle, lot, shortOf(deviceId)),
+    deviceId,
+  });
+}
+
+// ------------------------------------------------- D3: transaction payloads ---
+// sessions / payments / reservations / refunds (BE-045 Phase BE-D3).
+// Payload giữ **id local** của cha (vehicle/zone/spot/pass/session/reservation);
+// worker push resolve `remote_id` qua `sync_idmap` (thứ tự §2.4). Lưu snapshot
+// đã map shape server để worker không phải đọc lại bảng nghiệp vụ.
+
+/** Escape giá trị cho filter PocketBase (chỉ trong dấu nháy kép). */
+export function escapePbFilterValue(v: string): string {
+  return (v ?? '').replace(/"/g, '\\"');
+}
+
+/** Tag idempotency cho payments (dedup trước create — chống trùng khi mất response). */
+export function paymentTag(deviceShort: string | null, localId: number): string {
+  return `[PAY:${deviceShort ?? 'local'}:${localId}]`;
+}
+
+/** Tag idempotency cho refunds (cùng mục đích). */
+export function refundTag(deviceShort: string | null, localId: number): string {
+  return `[REF:${deviceShort ?? 'local'}:${localId}]`;
+}
+
+/** Tag đối soát reservation (`code` local — server không có cột code, §2.5#3). */
+export function reservationTag(code: string): string {
+  return `[LOCAL:${code}]`;
+}
+
+/** Ngày `YYYY-MM-DD` + n ngày (UTC — thuần số học lịch, không đụng ĐHT). */
+export function addDaysToDate(date: string, n: number): string {
+  const [y, m, d] = date.split('-').map(Number);
+  if (![y, m, d].every((x) => Number.isFinite(x))) return date;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Khung datetime reservation (§2.5#4): `reserved_from = date + start_time`,
+ * `reserved_to = date + end_time` (+1 ngày khi `end <= start` — qua đêm).
+ * Server dùng datetime đầy đủ; local giữ wall-clock rời (không đổi nghiệp vụ).
+ */
+export function reservationWindow(date: string, start: string, end: string): { from: string; to: string } {
+  const from = `${date} ${start}:00`;
+  const endDate = end > start ? date : addDaysToDate(date, 1);
+  const to = `${endDate} ${end}:00`;
+  return { from, to };
+}
+
+export interface SessionPayload {
+  parking_lot: string | null;
+  vehicle_local_id: number;
+  zone_local_id: number;
+  spot_local_id: number | null;
+  pass_local_id: number | null;
+  reservation_local_id: number | null;
+  ticket_code: string;
+  check_in_at: string;
+  check_out_at: string | null;
+  status: string; // mapped server ('parking'/'completed'/'cancelled')
+  fee_amount: number;
+  gross_fee: number;
+  discount_amount: number;
+  payment_method: string | null; // mapped PB method hoặc null
+  payment_status: 'unpaid' | 'paid' | 'free';
+  license_plate: string;
+  vehicle_type: Vehicle['vehicle_type'];
+  fee_breakdown: string; // JSON snapshot giá áp dụng
+  note: string;
+}
+
+export function buildSessionPayload(
+  session: ParkingSession,
+  vehicle: Vehicle | undefined,
+  lot: string | null,
+  deviceShort: string | null,
+  paymentMethod: string | null,
+): SessionPayload {
+  const fee = session.total_fee ?? 0;
+  // Đang đỗ → chưa thu; đã đóng: miễn phí khi total_fee = 0 (vé tháng), ngược lại đã thu.
+  const paymentStatus: SessionPayload['payment_status'] =
+    session.status === 'parked' ? 'unpaid' : fee === 0 ? 'free' : 'paid';
+  const noteParts: string[] = [];
+  const reason = (session.discount_reason ?? '').trim();
+  if (reason) noteParts.push(`[GIAM:${reason}]`);
+  if (deviceShort) noteParts.push(`[DEV:${deviceShort}]`);
+  return {
+    parking_lot: lot,
+    vehicle_local_id: session.vehicle_id,
+    zone_local_id: session.zone_id,
+    spot_local_id: session.spot_id,
+    pass_local_id: session.monthly_pass_id,
+    reservation_local_id: null,
+    ticket_code: session.ticket_code,
+    check_in_at: session.check_in_at,
+    check_out_at: session.check_out_at,
+    status: localSessionStatusToPb(session.status),
+    fee_amount: fee,
+    gross_fee: fee + session.discount_amount,
+    discount_amount: session.discount_amount,
+    payment_method: paymentMethod,
+    payment_status: paymentStatus,
+    license_plate: vehicle?.license_plate ?? '',
+    vehicle_type: vehicle?.vehicle_type ?? 'motorbike',
+    fee_breakdown: JSON.stringify({
+      hourly_rate_applied: session.hourly_rate_applied,
+      daily_rate_applied: session.daily_rate_applied,
+    }),
+    note: noteParts.join(' '),
+  };
+}
+
+/**
+ * Enqueue session upsert trong cùng transaction. `paymentMethod` lấy từ payment
+ * (khi check-out) để điền `payment_method` server; check-in truyền null.
+ * `reservationLocalId` (khi check-in bằng mã) để worker link `reservation` server.
+ */
+export function enqueueSessionUpsert(
+  db: AppDb,
+  session: ParkingSession,
+  lot: string | null,
+  deviceId: string,
+  opts: { paymentMethod?: string | null; reservationLocalId?: number | null } = {},
+): void {
+  const vehicle = db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(session.vehicle_id) as
+    | Vehicle
+    | undefined;
+  const method = opts.paymentMethod ? localPaymentMethodToPb(opts.paymentMethod).method : null;
+  const payload = buildSessionPayload(session, vehicle, lot, shortOf(deviceId), method);
+  payload.reservation_local_id = opts.reservationLocalId ?? null;
+  enqueueOutbox(db, {
+    entity: 'sessions',
+    entityId: session.id,
+    op: 'upsert',
+    payload,
+    deviceId,
+  });
+}
+
+export interface PaymentPayload {
+  parking_lot: string | null;
+  session_local_id: number | null;
+  pass_local_id: number | null;
+  amount: number;
+  method: string; // mapped PB method ('cash'/'bank_transfer'/'momo'...)
+  status: 'paid';
+  paid_at: string;
+  note: string; // kèm [ĐƯA/THỐI], suffix 'card', và tag [PAY:...]
+  gross_amount: number;
+  discount_amount: number;
+  tag: string; // dedup trước create
+}
+
+export function buildPaymentPayload(
+  payment: Payment,
+  lot: string | null,
+  deviceShort: string | null,
+  totals: { gross: number; discount: number },
+): PaymentPayload {
+  const map = localPaymentMethodToPb(payment.payment_method);
+  const tag = paymentTag(deviceShort, payment.id);
+  const parts: string[] = [];
+  const base = (payment.note ?? '').trim();
+  if (base) parts.push(base);
+  if (payment.tendered_amount !== null && payment.change_amount !== null) {
+    parts.push(`[ĐƯA:${payment.tendered_amount} THỐI:${payment.change_amount}]`);
+  }
+  if (map.noteSuffix) parts.push(map.noteSuffix);
+  parts.push(tag);
+  return {
+    parking_lot: lot,
+    session_local_id: payment.session_id,
+    pass_local_id: payment.monthly_pass_id,
+    amount: payment.amount,
+    method: map.method,
+    status: 'paid',
+    paid_at: payment.paid_at,
+    note: parts.join(' '),
+    gross_amount: totals.gross,
+    discount_amount: totals.discount,
+    tag,
+  };
+}
+
+/** Enqueue payment upsert trong cùng transaction. Payment local append-only →
+ *  worker chỉ tạo 1 lần (không PATCH). Gross/discount suy từ session khi có. */
+export function enqueuePaymentUpsert(db: AppDb, payment: Payment, lot: string | null, deviceId: string): void {
+  let gross = payment.amount;
+  let discount = 0;
+  if (payment.session_id !== null) {
+    const session = db
+      .prepare(`SELECT total_fee, discount_amount FROM parking_sessions WHERE id = ?`)
+      .get(payment.session_id) as { total_fee: number | null; discount_amount: number } | undefined;
+    if (session) {
+      gross = (session.total_fee ?? payment.amount) + session.discount_amount;
+      discount = session.discount_amount;
+    }
+  }
+  enqueueOutbox(db, {
+    entity: 'payments',
+    entityId: payment.id,
+    op: 'upsert',
+    payload: buildPaymentPayload(payment, lot, shortOf(deviceId), { gross, discount }),
+    deviceId,
+  });
+}
+
+export interface ReservationPayload {
+  parking_lot: string | null;
+  user_local_id: number;
+  vehicle_local_id: number | null;
+  license_plate: string;
+  customer_phone: string;
+  zone_local_id: number;
+  spot_local_id: number | null;
+  vehicle_type: Vehicle['vehicle_type'];
+  reserved_from: string;
+  reserved_to: string;
+  status: string; // mapped PB status
+  note: string; // kèm tag [LOCAL:<code>] + [DEV]
+  tag: string; // dedup trước create
+}
+
+export function buildReservationPayload(
+  reservation: Reservation,
+  zone: ParkingZone | undefined,
+  vehicle: Vehicle | undefined,
+  lot: string | null,
+  deviceShort: string | null,
+): ReservationPayload {
+  const vtype: Vehicle['vehicle_type'] =
+    vehicle?.vehicle_type ??
+    (zone?.vehicle_type_allowed === 'car'
+      ? 'car'
+      : zone?.vehicle_type_allowed === 'motorbike'
+        ? 'motorbike'
+        : 'motorbike');
+  const { from, to } = reservationWindow(reservation.date, reservation.start_time, reservation.end_time);
+  const tag = reservationTag(reservation.code);
+  const noteParts = [tag];
+  if (deviceShort) noteParts.push(`[DEV:${deviceShort}]`);
+  return {
+    parking_lot: lot,
+    user_local_id: reservation.user_id,
+    vehicle_local_id: reservation.vehicle_id,
+    license_plate: reservation.license_plate,
+    customer_phone: reservation.customer_phone,
+    zone_local_id: reservation.zone_id,
+    spot_local_id: reservation.spot_id,
+    vehicle_type: vtype,
+    reserved_from: from,
+    reserved_to: to,
+    status: localReservationStatusToPb(reservation.status),
+    note: noteParts.join(' '),
+    tag,
+  };
+}
+
+export function enqueueReservationUpsert(
+  db: AppDb,
+  reservation: Reservation,
+  lot: string | null,
+  deviceId: string,
+): void {
+  const zone = db.prepare(`SELECT * FROM parking_zones WHERE id = ?`).get(reservation.zone_id) as
+    | ParkingZone
+    | undefined;
+  const vehicle =
+    reservation.vehicle_id !== null
+      ? (db.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(reservation.vehicle_id) as Vehicle | undefined)
+      : undefined;
+  enqueueOutbox(db, {
+    entity: 'reservations',
+    entityId: reservation.id,
+    op: 'upsert',
+    payload: buildReservationPayload(reservation, zone, vehicle, lot, shortOf(deviceId)),
+    deviceId,
+  });
+}
+
+export interface RefundPayload {
+  parking_lot: string | null;
+  pass_local_id: number;
+  amount: number;
+  method: 'cash' | 'bank_transfer' | 'original_method';
+  reason: string;
+  refunded_at: string;
+  status: 'completed';
+  note: string; // kèm tag [REF:...] + [DEV]
+  tag: string;
+}
+
+export function buildRefundPayload(
+  refund: PassRefund,
+  lot: string | null,
+  deviceShort: string | null,
+): RefundPayload {
+  const tag = refundTag(deviceShort, refund.id);
+  const noteParts = [tag];
+  if (deviceShort) noteParts.push(`[DEV:${deviceShort}]`);
+  return {
+    parking_lot: lot,
+    pass_local_id: refund.monthly_pass_id,
+    amount: refund.amount,
+    method: localRefundMethodToPb(refund.payment_method),
+    reason: refund.reason ?? '',
+    refunded_at: refund.refunded_at,
+    status: 'completed',
+    note: noteParts.join(' '),
+    tag,
+  };
+}
+
+export function enqueueRefundUpsert(db: AppDb, refund: PassRefund, lot: string | null, deviceId: string): void {
+  enqueueOutbox(db, {
+    entity: 'pass_refunds',
+    entityId: refund.id,
+    op: 'upsert',
+    payload: buildRefundPayload(refund, lot, shortOf(deviceId)),
     deviceId,
   });
 }

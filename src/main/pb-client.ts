@@ -153,6 +153,25 @@ export function localPaymentMethodToPb(m: string): { method: string; noteSuffix:
   }
 }
 
+/**
+ * refunds.method: local (cash/transfer/card/e_wallet) → server
+ * `cash`/`bank_transfer`/`original_method` (pb-sync-plan.md §1 #12).
+ * transfer→bank_transfer; card/e_wallet→original_method (hoàn về hình thức gốc).
+ */
+export function localRefundMethodToPb(m: string): 'cash' | 'bank_transfer' | 'original_method' {
+  switch (m) {
+    case 'cash':
+      return 'cash';
+    case 'transfer':
+      return 'bank_transfer';
+    case 'card':
+    case 'e_wallet':
+      return 'original_method';
+    default:
+      return 'original_method';
+  }
+}
+
 /** Tên collection server (merge-plan §5.1: spots→parking_spots, sessions→parking_sessions, passes→monthly_passes). */
 export const PB_COLLECTIONS = {
   users: 'users',
@@ -164,6 +183,8 @@ export const PB_COLLECTIONS = {
   passes: 'monthly_passes',
   payments: 'payments',
   reservations: 'reservations',
+  // D3: local `pass_refunds` → server collection `refunds` (pb-sync-plan.md §1 #12).
+  pass_refunds: 'refunds',
   shifts: 'shifts',
   attendance: 'attendance',
 } as const;

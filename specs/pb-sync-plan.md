@@ -209,6 +209,23 @@ PULL (ngược nhẹ để FK local đủ trước khi upsert con):
   (mất mạng giữa chừng retry không tạo trùng — tra idmap trước khi POST).
 - Rủi ro: cao — trùng thu phí / mất thanh toán. Mitigate: payments append-only + đối soát
   `expected_cash` cuối ca; worker dừng push payments khi phát hiện lệch và báo đỏ.
+- **Kết quả triển khai BE-045 (D3):**
+  - **Coalescing outbox**: 2 lần ghi cùng `(entity, entity_id)` khi row trước CHƯA đẩy
+    (VD check-in `parked` → check-out `completed` trước khi worker chạy) → UPDATE payload
+    row cũ thay vì thêm row mới (tránh retry đẩy lệch thứ tự làm server nhận trạng thái cũ).
+  - **Payment append-only dedup**: không PATCH; trước create tra `sync_idmap`, nếu chưa có
+    thì `find` theo tag note `[PAY:<dev8|local>:<localId>]` (mất response vẫn không thu trùng);
+    lệch `amount` server → khoá ngay.
+  - **Refund (`pass_refunds`→`refunds`)**: cần pass đã map + payment gốc (payment mới nhất
+    của pass) đã map + user online (`requested_by`/`approved_by` bắt buộc server) → thiếu thì
+    `deferred` (giữ pending, retry batch sau). Dedup tag `[REF:<dev8|local>:<localId>]`.
+  - **Safety gate tiền**: 3 lỗi payment liên tiếp, lệch số tiền, hoặc 403 → khoá push nhóm
+    `payments` (giữ row pending, KHÔNG xoá/undo local); `sync:status` trả
+    `payment_blocked`/`payment_block_reason`.
+  - **Thứ tự push**: `reservations` TRƯỚC `sessions` (session link được reservation đã map),
+    `payments` TRƯỚC `pass_refunds` (refund resolve payment gốc) — sửa lại thứ tự literal.
+  - **Sweep reservation** (`sweepExpiredReservations`) cũng enqueue `expired`→`no_show`
+    (bọc try/catch, không làm fail sweep khi bảng sync chưa migrate).
 
 ### Phase BE-D4 — Shifts/attendance + conflict UI
 
