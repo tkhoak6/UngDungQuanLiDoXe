@@ -81,55 +81,61 @@ void main() {
     });
   });
 
-  group('buildMonthlyPassBody — tên field ĐÚNG schema server', () {
+  group('buildMonthlyPassBody — schema THẬT (MO-031 REAL-CONTRACT v2)', () {
     Map<String, dynamic> body() => buildMonthlyPassBody(
           parkingLotId: 'lot123',
-          customerId: 'userABC',
+          customerId: 'custABC',
+          vehicleId: 'vehXYZ',
           licensePlate: '51h-12345',
           vehicleType: 'car',
           price: 450000,
           startDate: '2026-12-05',
           endDate: '2027-01-05',
           note: '[PENDING_REVIEW] code=MT-1; name=A; phone=09; months=1',
-          passType: 'monthly',
         );
 
-    test('đủ field bắt buộc + cặp suspended/unpaid', () {
+    test('đủ 9 field bắt buộc + status pending + note prefix', () {
       final b = body();
       expect(b['parking_lot'], 'lot123');
-      expect(b['customer'], 'userABC');
+      expect(b['customer'], 'custABC');
+      expect(b['vehicle'], 'vehXYZ');
       expect(b['license_plate'], '51H-12345'); // UPPERCASE
       expect(b['vehicle_type'], 'car');
       expect(b['price'], 450000);
       expect(b['start_date'], '2026-12-05');
       expect(b['end_date'], '2027-01-05');
-      expect(b['status'], 'suspended'); // KHÔNG pending — enum không có
-      expect(b['payment_status'], 'unpaid');
-      expect(b['pass_type'], 'monthly');
+      // MO-031: customer chỉ được create status='pending' (active bị chặn).
+      expect(b['status'], 'pending');
       expect(b['note'], startsWith('[PENDING_REVIEW]'));
+      expect(b.keys.toSet(),
+          {'parking_lot', 'customer', 'vehicle', 'license_plate',
+           'vehicle_type', 'price', 'start_date', 'end_date',
+           'status', 'note'});
     });
 
-    test('KHÔNG có vehicle khi null + KHÔNG có created_by', () {
+    test('KHÔNG có created_by / payment_status / pass_type cũ', () {
       final b = body();
-      expect(b.containsKey('vehicle'), isFalse);
       expect(b.containsKey('created_by'), isFalse);
+      expect(b.containsKey('payment_status'), isFalse);
+      expect(b.containsKey('payment_method'), isFalse);
+      expect(b.containsKey('pass_type'), isFalse);
     });
 
-    test('có vehicle id khi tạo xe thành công + bỏ pass_type khi null', () {
+    test('vehicle BẮT BUỘC (server vehicle* required) + biển normalize', () {
       final b = buildMonthlyPassBody(
         parkingLotId: 'lot123',
-        customerId: 'userABC',
-        licensePlate: '51H-1',
+        customerId: 'custABC',
+        vehicleId: 'vehXYZ',
+        licensePlate: '51h 12345',
         vehicleType: 'motorbike',
         price: 100,
         startDate: '2026-12-05',
         endDate: '2027-06-05',
         note: '[PENDING_REVIEW] code=MT-1; name=A; phone=09; months=6',
-        passType: null, // gói 6 tháng không có enum
-        vehicleId: 'vehXYZ',
       );
       expect(b['vehicle'], 'vehXYZ');
-      expect(b.containsKey('pass_type'), isFalse);
+      expect(b['license_plate'], '51H12345');
+      expect(b['status'], 'pending');
     });
 
     test('biển số strip space + uppercase', () {

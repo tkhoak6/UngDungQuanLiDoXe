@@ -414,19 +414,25 @@ export interface PassConfirmOutput {
   payment: Payment | null; // approve → payment thu tại quầy; reject → null
 }
 
-// ---- Cầu vé mobile 1 chiều (BE-040, demo nối RV04) ----
-// Server `monthly_passes` KHÔNG có status 'pending' (enum: active/expired/
-// suspended/cancelled) và KHÔNG có cột pass_code/customer_name/customer_phone/
-// zone — mobile POST suspended+unpaid+note marker, desktop map về shape dưới
-// (field server thiếu → null). Import về local thành `pending` rồi duyệt theo
-// luồng cũ (`passes:confirm`). Chi tiết field: api-contract.md §19.
+// ---- Cầu vé mobile 1 chiều (BE-040 demo + BE-047 REAL-CONTRACT v2, nối RV04/MO-031) ----
+// Server `monthly_passes.status` CÓ `pending` (LIST thật 2026-12-05 — xem
+// pb-sync-plan.md §1 #6); `customer*` + `vehicle*` BẮT BUỘC; `license_plate*`/
+// `vehicle_type*`/`price*`/`start_date*`/`end_date*` bắt buộc. Mobile POST
+// `status='pending'` + customer/vehicle id thật (+ expand lấy full_name/phone),
+// giữ prefix `[PENDING_REVIEW]` trong note (compat). Desktop pull
+// `status='pending'` + lot (+ expand `customer,vehicle`) → map field THẬT.
+// Parse note GIỮ làm fallback cho row legacy demo (suspended+unpaid+marker).
+// Import về local thành `pending` rồi duyệt theo luồng cũ (`passes:confirm`).
+// Chi tiết field: api-contract.md §19.
 export interface RemotePendingPass {
   server_id: string; // id record trên PocketBase (dùng cho import-remote)
+  server_customer_id: string | null; // id relation customer* server (đối soát)
+  server_vehicle_id: string | null; // id relation vehicle* server (đối soát)
   license_plate: string | null; // UPPERCASE, strip space (null = thiếu)
-  vehicle_type_raw: string | null; // enum server gốc
+  vehicle_type_raw: string | null; // enum server gốc (top-level hoặc vehicle expand)
   vehicle_type: VehicleType | null; // map local (null = desktop chưa hỗ trợ)
-  customer_name: string | null; // parse từ note (server không có cột)
-  customer_phone: string | null; // parse từ note (server không có cột)
+  customer_name: string | null; // expand customer.full_name (fallback parse note legacy)
+  customer_phone: string | null; // expand customer.phone (fallback parse note legacy)
   mobile_code: string | null; // code= trong note (mã mobile-local, chỉ hiển thị)
   package_months: 1 | 3 | 6 | 12 | null; // months= trong note (fallback pass_type)
   zone_id: null; // server passes không có field zone → luôn null (= mọi khu)
@@ -1008,7 +1014,8 @@ export interface ApiMap {
   'customer:pass-request': { input: CustomerPassRequestInput; output: IpcResult<MonthlyPass> };
   'customer:passes': { input: CustomerPassesInput; output: IpcResult<CustomerPassesOutput> };
   'passes:confirm': { input: PassConfirmInput; output: IpcResult<PassConfirmOutput> };
-  // BE-040 cầu vé mobile 1 chiều (demo): guard staff + pass_sale trong handler.
+  // BE-040 cầu vé mobile 1 chiều (demo) + BE-047 REAL-CONTRACT v2 (pending thật,
+  // expand customer/vehicle): guard staff + pass_sale trong handler.
   'passes:pending-remote': {
     input: { limit?: number }; // default 50, max 100
     output: IpcResult<PassesPendingRemoteOutput>;

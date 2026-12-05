@@ -1587,3 +1587,48 @@ DB packaged app nằm ở `<userData>/parking.db`.
   → pull không tạo bản sao (log `skipped-duplicate`); mobile hủy → `sync:now` → local
   `cancelled` + ô trả về `available`. **Status: verified** (typecheck + suite xanh;
   chỉ chưa test 2 máy + GUI click-through).
+
+## BE-047 — Quầy đọc vé pending field thật (nối BE-040, REAL-CONTRACT v2 + MO-031)
+
+- REAL-CONTRACT v2 (LIVE verify 2026-12-05, song song MO-031): `monthly_passes.status`
+  CÓ `pending`; `customer*` + `vehicle*` BẮT BUỘC (id thật); `license_plate*/vehicle_type*/
+  price*/start*/end*` bắt buộc. Mobile POST `status='pending'` + customer/vehicle id thật,
+  giữ prefix `[PENDING_REVIEW]` trong note (compat), profile có `user` link + `phone=auth.phone`.
+  Desktop đọc với auth staff có lot (listRule staff ✓).
+- `src/main/remote-passes.ts`: `REMOTE_PENDING_EXPAND='customer,vehicle'` mới;
+  `PbPassCollection.getList/getOne` nhận `expand?`; `buildPendingRemoteFilter`
+  phủ cả 2 nhánh `(status="pending" || (suspended+unpaid+marker)) && lot` (fallback
+  legacy BE-040 giữ nguyên); `RemotePendingPass` thêm `server_customer_id` /
+  `server_vehicle_id`; `mapRemotePass` đọc id thật + expand (`expand.customer/
+  vehicle` hoặc object nhúng trực tiếp — `full_name` ưu tiên `name`, `phone`,
+  plate/type fallback top-level) → tên/SĐT/biển field THẬT, ưu tiên hơn note;
+  parse note GIỮ cho mobile_code + fallback legacy; block mới "không ở trạng thái
+  chờ duyệt (chỉ nhập vé pending)" (thay 2 block marker/suspended cũ); null-safe
+  như cũ (thiếu/khuyết → block + null, dòng rác → null, không crash).
+- `src/main/ipc-handlers.ts`: `passes:pending-remote` + `passes:import-remote`
+  truyền `expand: REMOTE_PENDING_EXPAND`; `import-remote` giữ nguyên luật
+  (re-validate marker/suspended+unpaid cho legacy qua `mapRemotePass`, lot khác →
+  chặn, clash H6 → chặn, upsert vehicle tối thiểu) + đối soát chủ mới: xe local
+  đã có mà SĐT khác SĐT mobile → GIỮ xe local, message gợi ý đối soát giấy tờ +
+  dùng `vehicles:transfer-owner` (BE-041) khi xác minh đúng chủ (vé vẫn nhập để duyệt).
+- `src/shared/types.ts`: `RemotePendingPass` + 2 id + comment REAL-CONTRACT;
+  `ApiMap` comment `pending-remote`/`import-remote` đồng bộ.
+- `api-contract.md` §19: viết lại §19.1 (status CÓ pending + filter OR + expand),
+  `RemotePendingPass` (+2 id), luật import (bước 2/6: expand + đối soát chủ),
+  §19.3 CONTRACT mobile (customer*/vehicle* bắt buộc, status pending, note chỉ
+  còn mã mobile, listRule staff).
+- `specs/pb-sync-plan.md`: không đổi kiến trúc (§1 #6 đã ghi pending tồn tại —
+  BE-040 closed); BE-047 là bản hiện thực đúng plan.
+- Test `src/main/remote-passes.spec.ts`: 20 cũ giữ (2 case cập nhật theo filter/
+  message mới) + 9 mới (pending thật đủ field, expand ưu tiên note, object nhúng
+  trực tiếp, thiếu expand vẫn qua, expand khuyết không crash, pending không cần
+  marker, pending thiếu biển chặn, legacy fallback, registry trùng).
+- ### Verification (BE-047): `npx tsc --noEmit` → **pass**; `npm run test` →
+  `remote-passes` **29/29 pass** (20 cũ + 9 mới), full suite **189/190**
+  (1 fail `qr-ticket.spec.ts` "sửa 1 ký tự chữ ký" — file ngoài scope, không đụng
+  ở bản này; xem ghi chú). Chưa chạy runtime 2 máy PB thật (cần lot staging +
+  mobile MO-031 POST pending thật). QA tay: mobile đăng ký → quầy `pending-remote`
+  thấy dòng tên/SĐT thật → `import-remote` → vé `pending` local → `passes:confirm`
+  duyệt thu tiền; nhập lại → message đã nhập; restart app nhập lại → clash plate
+  chặn; xe local khác SĐT → message gợi ý chuyển chủ. **Status: partially_verified**
+  (logic + types + unit pass; IPC runtime + 2 máy chờ QA tay).

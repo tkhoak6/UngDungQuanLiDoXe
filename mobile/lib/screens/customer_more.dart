@@ -129,6 +129,8 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
       // MO-024 (QA-3): chờ kết quả đẩy THẬT rồi mới báo — success chỉ khi
       // `pushed`; còn pending (offline/chưa cấu hình) → note trung thực,
       // KHÔNG banner đỏ (pushOne best-effort, không bao giờ throw).
+      // MO-031 REAL-CONTRACT v2: cần `me` để ensure profile cha
+      // (profile → xe → vé; thiếu cha → deferred, giữ pending retry sau).
       // Timeout TOTAL 25s thắng mọi timeout nội bộ (8s loader + 15s/rpc)
       // để spinner không kẹt khi mạng treo.
       final pushResult = await ref
@@ -146,6 +148,7 @@ class _PassesScreenState extends ConsumerState<PassesScreen> {
               customerPhone: me.phone ?? me.username,
               months: _months,
             ),
+            user: me,
           )
           .timeout(
         const Duration(seconds: 25),

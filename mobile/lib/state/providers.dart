@@ -15,6 +15,7 @@ import '../repos/parking_repo.dart';
 import '../repos/pass_push_repo.dart';
 import '../repos/qr_repo.dart';
 import '../repos/staff_repo.dart';
+import '../repos/server_profile_repo.dart';
 import '../repos/sync_repo.dart';
 
 /// Session: null = guest. Riverpod StateProvider để GoRouter redirect.
@@ -78,11 +79,17 @@ final customerRepoProvider =
     Provider<CustomerRepo>((ref) => CustomerRepo(ref.watch(dbProvider)));
 
 /// MO-023 — cầu vé pending local → server (best-effort, nối BE-040).
+/// MO-031 REAL-CONTRACT v2: profile → xe → vé (cần AppDb cho idmap).
 /// Loader PB tái dùng `_loadPb` (null khi chưa init → push coi như offline).
 final passPushRepoProvider = Provider<PassPushRepo>((ref) => PassPushRepo(
       ref.watch(customerRepoProvider),
+      ref.watch(dbProvider),
       () => _loadPb(ref),
     ));
+
+/// MO-031 — profile + xe server thật (ensure sau login/register).
+final serverProfileRepoProvider = Provider<ServerProfileRepo>(
+    (ref) => ServerProfileRepo(ref.watch(dbProvider), () => _loadPb(ref)));
 final qrKeyStoreProvider = Provider<QrKeyStore>((ref) => QrKeyStore());
 final qrRepoProvider = Provider<QrTicketRepo>(
     (ref) => QrTicketRepo(ref.watch(dbProvider), ref.watch(qrKeyStoreProvider)));

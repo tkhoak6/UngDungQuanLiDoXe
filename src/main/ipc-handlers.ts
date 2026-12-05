@@ -28,6 +28,7 @@ import {
   mapRemotePass,
   markRemoteImported,
   pbReadErrorMessage,
+  REMOTE_PENDING_EXPAND,
   withPbTimeout,
 } from './remote-passes';
 import { getPbClient, pbGetStatus, PB_COLLECTIONS, PbNoFallbackError, pbTestConnection } from './pb-client';
@@ -1532,15 +1533,15 @@ export function registerIpcHandlers(db: AppDb): void {
     return ok(out, reason ? `Đã từ chối vé ${out.pass.pass_code} (lý do: ${reason})` : `Đã từ chối vé ${out.pass.pass_code}`);
   });
 
-  // ---- cầu vé mobile 1 chiều (BE-040, demo nối RV04) ----
-  // Server `monthly_passes` KHÔNG có status 'pending' (enum server:
-  // active/expired/suspended/cancelled — specs/pb-server-map.json) nên quy ước
-  // demo: hàng chờ = suspended + payment_status unpaid + note mở đầu
-  // '[PENDING_REVIEW]'. `pending-remote` đọc server → map MonthlyPass-like
-  // (field thiếu → null, dòng rác → bỏ qua, không crash). `import-remote`
-  // nhập 1 vé về local thành `pending` (validate trùng plate/giao nhau như H6,
-  // upsert vehicle tối thiểu) → duyệt/hoàn tiền theo luồng cũ
-  // (passes:confirm/cancel). KHÔNG migration (không cột mới; link
+  // ---- cầu vé mobile 1 chiều (BE-040 demo + BE-047 REAL-CONTRACT v2, nối RV04/MO-031) ----
+  // Server `monthly_passes.status` CÓ 'pending' (LIVE verify); mobile POST
+  // pending + customer/vehicle id thật, giữ marker trong note (compat).
+  // `pending-remote` đọc status pending (+ fallback legacy suspended+unpaid+
+  // marker) + expand customer,vehicle → map field THẬT (parse note chỉ còn
+  // fallback legacy). `import-remote` dùng id/name/phone thật để đối soát,
+  // trùng plate → chặn như H6 (quầy duyệt vé local / dùng transfer-owner
+  // BE-041 khi khác chủ) → nhập 1 vé local `pending` → duyệt/hoàn tiền theo
+  // luồng cũ (passes:confirm/cancel). KHÔNG migration (không cột mới; link
   // serverId↔localId giữ memory — restart mất nhưng clash plate local vẫn
   // chặn nhập trùng lần 2).
   register(db, 'passes:pending-remote', 'staff', async (d, input) => {
@@ -1556,6 +1557,7 @@ export function registerIpcHandlers(db: AppDb): void {
         pb.collection(PB_COLLECTIONS.passes).getList(1, limit, {
           filter: buildPendingRemoteFilter(lot),
           sort: '-created',
+          expand: REMOTE_PENDING_EXPAND,
           signal,
         }),
       );
@@ -1603,7 +1605,9 @@ export function registerIpcHandlers(db: AppDb): void {
     if (!pb) throw new AppError('Chưa cấu hình máy chủ online — vào Cấu hình để nhập địa chỉ.');
     let rec: unknown;
     try {
-      rec = await withPbTimeout((signal) => pb.collection(PB_COLLECTIONS.passes).getOne(serverId, { signal }));
+      rec = await withPbTimeout((signal) =>
+        pb.collection(PB_COLLECTIONS.passes).getOne(serverId, { expand: REMOTE_PENDING_EXPAND, signal }),
+      );
     } catch (e) {
       if (e instanceof PbNoFallbackError) throw e;
       throw new AppError(pbReadErrorMessage(e));
@@ -1651,6 +1655,10 @@ export function registerIpcHandlers(db: AppDb): void {
     const custName = (m.customer_name ?? '').trim() || 'Khách mobile';
     const custPhone = m.customer_phone ?? '';
     const deviceId = getOrCreateDeviceId(d);
+    // Đối soát chủ xe (REAL-CONTRACT v2): xe local đã có mà SĐT khác SĐT mobile
+    // → GIỮ xe local (không đè), gợi ý quầy dùng `vehicles:transfer-owner`
+    // (BE-041) khi xác minh đúng chủ mới. Không block import (vé vẫn cần duyệt).
+    let ownerMismatchHint = '';
     const tx = d.transaction(() => {
       let vehicle = d.prepare(`SELECT * FROM vehicles WHERE license_plate = ?`).get(plate) as Vehicle | undefined;
       if (!vehicle) {
@@ -1658,6 +1666,9 @@ export function registerIpcHandlers(db: AppDb): void {
           .prepare(`INSERT INTO vehicles (license_plate, vehicle_type, owner_name, owner_phone) VALUES (?, ?, ?, ?)`)
           .run(plate, vehicleType, custName, custPhone);
         vehicle = d.prepare(`SELECT * FROM vehicles WHERE id = ?`).get(r.lastInsertRowid) as Vehicle;
+      } else if (custPhone && (vehicle.owner_phone ?? '').trim() !== custPhone.trim()) {
+        ownerMismatchHint =
+          ' SĐT chủ xe tại quầy khác SĐT khách mobile — đối soát giấy tờ trước khi duyệt (cần thì dùng Chuyển chủ xe).';
       }
       // Giữ nguyên giá + kỳ hạn mobile (không tính lại giá quầy — cầu demo 1 chiều).
       const code = passCode(d, new Date());
@@ -1676,7 +1687,7 @@ export function registerIpcHandlers(db: AppDb): void {
     // H5 (BE-027): retry khi dính UNIQUE(pass_code) giờ cao điểm.
     const pass = runWithCodeRetry(() => tx(), 'Trùng mã vé — vui lòng thử lại');
     markRemoteImported(serverId, pass.id);
-    return ok(pass, `Đã nhập vé ${m.mobile_code ?? serverId} về quầy (${pass.pass_code}) — duyệt ở Duyệt vé như bình thường.`);
+    return ok(pass, `Đã nhập vé ${m.mobile_code ?? serverId} về quầy (${pass.pass_code}) — duyệt ở Duyệt vé như bình thường.${ownerMismatchHint}`);
   });
 
   // ---- reports (admin only; staff shift view via payments:list mine_only) ----

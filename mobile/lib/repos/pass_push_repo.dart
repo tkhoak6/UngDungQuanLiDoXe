@@ -3,14 +3,17 @@ import 'dart:developer' as dev;
 import 'dart:io';
 
 import 'package:pocketbase/pocketbase.dart';
+import 'package:sqflite/sqflite.dart';
 
 import '../data/pb_client.dart';
 import '../data/remote_pass_push.dart';
+import '../db/app_db.dart';
 import '../models/entities.dart';
 import 'customer_repo.dart';
+import 'server_profile_repo.dart';
 
 /// Kết quả 1 lần đẩy vé (không bao giờ throw ra UI — caller giữ im lặng,
-/// KHÔNG báo đỏ; thiếu mạng thì giữ cờ để lần mở app sau thử lại).
+/// KHÔNG báo đỏ; thiếu mạng chỉ giữ cờ để lần mở app sau thử lại).
 enum PassPushResult {
   /// Đã POST lên server, đã lưu `remote_server_id`.
   pushed,
@@ -37,32 +40,37 @@ enum PassPushResult {
   serverError,
 }
 
-/// Đẩy vé pending local lên PocketBase `monthly_passes` đúng contract
-/// `api-contract.md` §19.3 (nối BE-040). Best-effort tuyệt đối:
+/// Đẩy vé pending local lên PocketBase `monthly_passes` theo schema THẬT
+/// (MO-031 REAL-CONTRACT v2, verify LIVE — nối MO-029).
+///
+/// Thứ tự bắt buộc: profile (`customers`) → xe (`vehicles`) → vé
+/// (`monthly_passes` đủ 9 field + `status='pending'` + note giữ prefix
+/// `[PENDING_REVIEW]`). Thiếu cha (chưa login/thiếu lot/offline) → deferred
+/// (giữ pending, retry lần mở app sau — KHÔNG báo đỏ).
+///
 /// - KHÔNG chặn flow local (vé local tạo xong trước, đẩy chạy nền sau).
 /// - KHÔNG báo đỏ (mọi lỗi → [PassPushResult], chỉ `dev.log`).
 /// - 1 chiều: duyệt/từ chối chỉ đổi DB local quầy, KHÔNG viết ngược.
 ///
-/// 4 GIỚI HẠN demo (đã chốt BE-040, ghi rõ — không phải bug còn sót):
-/// 1. Xe chưa có trên server: tạo best-effort trước (`vehicles`:
-///    license_plate* + parking_lot* + vehicle_type*), gắn id vào vé nếu
-///    được; thất bại → POST vé KHÔNG kèm `vehicle` (contract cho phép bỏ).
-///    Nếu server bắt `vehicle*` mà tạo xe cũng fail → 400 → fatal.
-/// 2. Vé giới hạn khu → nhập về luôn `zone NULL` (= mọi khu, server passes
+/// GIỚI HẠN (ghi rõ — không phải bug còn sót):
+/// 1. `users.customer` link: server không cho tự link → app KHÔNG đọc/ghi
+///    link này; identity đi qua `customers.user = auth.id` + idmap cache.
+/// 2. Vé giới hạn khu → nhập về luôn `zone NULL` (= mọi khu, passes server
 ///    KHÔNG có field zone); quầy đối soát phạm vi bằng miệng.
-/// 3. Tên/SĐT/pass_code chỉ sống trong `note` (parse best-effort; thiếu key
-///    nào desktop hiện null, vẫn nhập được nếu đủ biển/ngày/giá).
+/// 3. Tên/SĐT/pass_code chỉ sống trong `note` (parse best-effort).
 /// 4. 1 chiều: không sync trạng thái duyệt + thanh toán ngược (P2).
 class PassPushRepo {
-  PassPushRepo(this._customer, this._pbLoader);
+  PassPushRepo(this._customer, this._db, this._pbLoader);
 
   final CustomerRepo _customer;
-
-  /// Loader do providers.dart cung cấp (trả null khi chưa khởi tạo client).
+  final AppDb _db;
   final Future<PbClient?> Function() _pbLoader;
 
-  /// Đẩy 1 vé — KHÔNG throw.
-  Future<PassPushResult> pushOne(PendingPassPush p) async {
+  ServerProfileRepo get _profiles => ServerProfileRepo(_db, _pbLoader);
+
+  /// Đẩy 1 vé — KHÔNG throw. Cần [user] để ensure profile cha
+  /// (null = chưa login → deferred `skippedNoSession`, giữ pending).
+  Future<PassPushResult> pushOne(PendingPassPush p, {AppUser? user}) async {
     if (!isPushableVehicleType(p.vehicleType)) {
       await _safeClear(p.localId);
       dev.log('pass-push: skip vehicle_type=${p.vehicleType} (${p.passCode})',
@@ -82,29 +90,48 @@ class PassPushRepo {
       return PassPushResult.offline;
     }
     if (pb == null || !pb.hasSession) return PassPushResult.offline;
-    final customerId = pb.client.authStore.record?.id;
-    if (customerId == null || customerId.isEmpty) {
+    if (user == null) return PassPushResult.skippedNoSession;
+    final authId = pb.client.authStore.record?.id;
+    if (authId == null || authId.isEmpty) {
       return PassPushResult.skippedNoSession;
     }
     final lot = pb.parkingLotId;
     if (lot == null || lot.isEmpty) return PassPushResult.skippedNoLot;
 
     try {
-      // Giới hạn 1: tạo xe best-effort trước (trùng biển → 400 → tìm id cũ
-      // để tái dùng; mọi lỗi khác → bỏ vehicle, POST vé không kèm).
-      final vehicleId = await _ensureVehicleId(
-        pb,
-        plate: p.licensePlate,
-        lot: lot,
-        vehicleType: p.vehicleType,
-        customerId: customerId,
-      );
+      // MO-031 (thứ tự bắt buộc): profile → xe → vé. Thiếu cha → giữ
+      // pending, retry lần mở app sau (KHÔNG báo đỏ, KHÔNG POST thiếu cha).
+      final serverCustomerId =
+          await _profiles.ensureServerCustomer(user: user, authUserId: authId);
+      if (serverCustomerId == null || serverCustomerId.isEmpty) {
+        // Không phân biệt được thiếu lot/offline/lỗi — giữ pending để
+        // retry; message UI dùng chung nhánh "quầy chưa thấy…" (trung thực,
+        // không báo đỏ). Thiếu lot thật cũng chỉ retry sau khi cấu hình.
+        dev.log('pass-push: deferred thiếu profile (${p.passCode})',
+            name: 'PassPushRepo');
+        return PassPushResult.skippedNoLot;
+      }
+      final vehicleLocalId = await _localVehicleId(p);
+      final vehicleRemote = vehicleLocalId == null
+          ? null
+          : await _profiles.ensureServerVehicle(
+              localVehicleId: vehicleLocalId,
+              plate: p.licensePlate,
+              vehicleType: p.vehicleType,
+              serverCustomerId: serverCustomerId,
+            );
+      if (vehicleRemote == null || vehicleRemote.isEmpty) {
+        dev.log('pass-push: deferred thiếu xe (${p.passCode})',
+            name: 'PassPushRepo');
+        return PassPushResult.serverError;
+      }
       final rec = await pb.client
           .collection('monthly_passes')
           .create(
             body: buildMonthlyPassBody(
               parkingLotId: lot,
-              customerId: customerId,
+              customerId: serverCustomerId,
+              vehicleId: vehicleRemote,
               licensePlate: p.licensePlate,
               vehicleType: p.vehicleType,
               price: p.price,
@@ -116,8 +143,6 @@ class PassPushRepo {
                 customerPhone: p.customerPhone,
                 months: p.months,
               ),
-              passType: passTypeForMonths(p.months),
-              vehicleId: vehicleId,
             ),
           )
           .timeout(PbClient.rpcTimeout);
@@ -133,6 +158,14 @@ class PassPushRepo {
           // bằng luật clash plate local).
         }
       }
+      // Cache idmap passes để retry thành PATCH thay vì POST trùng.
+      try {
+        final d = await _db.db;
+        await d.insert(
+            'sync_idmap',
+            {'entity': 'passes', 'local_id': p.localId, 'remote_id': rec.id},
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      } catch (_) {}
       dev.log('pass-push: ok ${p.passCode} → ${rec.id}',
           name: 'PassPushRepo');
       return PassPushResult.pushed;
@@ -158,12 +191,12 @@ class PassPushRepo {
   /// Thử lại toàn bộ vé còn cờ (gọi 1 lần lúc mở app sau login — best-effort).
   /// Gặp offline/hết phiên/thiếu bãi → dừng sớm (lần sau thử tiếp).
   /// Trả về số vé đẩy thành công.
-  Future<int> retryPending() async {
+  Future<int> retryPending({AppUser? user}) async {
     try {
       final items = await _customer.pendingRemotePushes();
       var ok = 0;
       for (final p in items) {
-        final r = await pushOne(p);
+        final r = await pushOne(p, user: user);
         if (r == PassPushResult.pushed) ok++;
         if (r == PassPushResult.offline ||
             r == PassPushResult.skippedNoSession ||
@@ -177,54 +210,16 @@ class PassPushRepo {
     }
   }
 
-  /// Tạo (hoặc tái dùng) vehicle server — mọi lỗi → null (caller POST vé
-  /// không kèm `vehicle`, đúng contract cho phép bỏ).
-  Future<String?> _ensureVehicleId(
-    PbClient pb, {
-    required String plate,
-    required String lot,
-    required String vehicleType,
-    required String customerId,
-  }) async {
+  /// Id vehicle local của vé (để ensure xe server + cache idmap).
+  Future<int?> _localVehicleId(PendingPassPush p) async {
     try {
-      final v = await pb.client
-          .collection('vehicles')
-          .create(
-            body: buildVehicleBody(
-              licensePlate: plate,
-              parkingLotId: lot,
-              vehicleType: vehicleType,
-              customerId: customerId,
-            ),
-          )
-          .timeout(PbClient.rpcTimeout);
-      return v.id;
-    } on ClientException {
-      // Trùng biển (400 unique) hoặc thiếu quyền — thử tìm xe cũ tái dùng.
-      return _findVehicleId(pb, plate: plate, lot: lot);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<String?> _findVehicleId(
-    PbClient pb, {
-    required String plate,
-    required String lot,
-  }) async {
-    try {
-      final res = await pb.client
-          .collection('vehicles')
-          .getList(
-            page: 1,
-            perPage: 1,
-            filter:
-                'license_plate = "${escapePbFilterValue(normalizePlateForPush(plate))}"'
-                ' && parking_lot = "${escapePbFilterValue(lot)}"',
-          )
-          .timeout(PbClient.rpcTimeout);
-      if (res.items.isEmpty) return null;
-      return res.items.first.id;
+      final d = await _db.db;
+      final rows = await d.query('vehicles',
+          where: 'license_plate = ?',
+          whereArgs: [normalizePlateForPush(p.licensePlate)],
+          limit: 1);
+      if (rows.isEmpty) return null;
+      return rows.first['id'] as int?;
     } catch (_) {
       return null;
     }

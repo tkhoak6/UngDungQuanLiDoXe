@@ -1,14 +1,21 @@
 // BE-040 cầu vé mobile 1 chiều (demo, nối RV04).
-// Server `monthly_passes` KHÔNG có status 'pending' (enum server:
-// active/expired/suspended/cancelled — specs/pb-server-map.json) nên quy ước
-// demo: mobile POST status='suspended' + payment_status='unpaid' + `note` mở
-// đầu bằng `[PENDING_REVIEW] ...` = hàng chờ quầy duyệt. File này KHÔNG đụng
-// DB/PB thật (fetch ở ipc-handlers) — chỉ map + parse + registry memory để
-// unit-test không cần mạng. KHÔNG migration (dùng cột local có sẵn).
+// BE-047 REAL-CONTRACT v2 (nối BE-040 + MO-031, LIVE verify 2026-12-05):
+// server `monthly_passes.status` CÓ `pending`; `customer*` + `vehicle*` BẮT
+// BUỘC (relation id thật); `license_plate*/vehicle_type*/price*/start*/end*`
+// bắt buộc. Mobile POST `status='pending'` + customer/vehicle id thật, giữ
+// prefix `[PENDING_REVIEW]` trong note (compat) + profile `user` link.
+// Desktop pull `status='pending'` + lot (+ expand `customer,vehicle` lấy
+// full_name/phone + plate) → map field THẬT, không parse note nữa.
+// Parse note GIỮ làm fallback cho row legacy demo (suspended+unpaid+marker).
+// File này KHÔNG đụng DB/PB thật (fetch ở ipc-handlers) — chỉ map + parse +
+// registry memory để unit-test không cần mạng. KHÔNG migration (dùng cột local có sẵn).
 import type { PaymentMethod, VehicleType } from '../shared/types';
 
-/** Marker bắt buộc ở đầu `note` server — desktop chỉ nhận vé có marker này. */
+/** Marker bắt buộc ở đầu `note` server — desktop chỉ nhận vé vé legacy có marker này. */
 export const REMOTE_PENDING_NOTE_PREFIX = '[PENDING_REVIEW]';
+
+/** Expand PB cho hàng chờ thật (customer full_name/phone + vehicle plate). */
+export const REMOTE_PENDING_EXPAND = 'customer,vehicle';
 
 export const REMOTE_FETCH_TIMEOUT_MS = 8000;
 
@@ -17,9 +24,9 @@ export interface PbPassCollection {
   getList(
     page: number,
     perPage: number,
-    opts?: { filter?: string; sort?: string; signal?: AbortSignal },
+    opts?: { filter?: string; sort?: string; expand?: string; signal?: AbortSignal },
   ): Promise<{ items: unknown[] }>;
-  getOne(id: string, opts?: { signal?: AbortSignal }): Promise<unknown>;
+  getOne(id: string, opts?: { expand?: string; signal?: AbortSignal }): Promise<unknown>;
 }
 export interface PbPassClient {
   collection(name: string): PbPassCollection;
@@ -28,11 +35,13 @@ export interface PbPassClient {
 /** Vé chờ duyệt từ server, map về shape MonthlyPass-like (field server thiếu → null). */
 export interface RemotePendingPass {
   server_id: string;
+  server_customer_id: string | null; // id relation customer* server (đối soát; null = legacy/khuyết)
+  server_vehicle_id: string | null; // id relation vehicle* server (đối soát; null = legacy/khuyết)
   license_plate: string | null;
-  vehicle_type_raw: string | null; // enum server gốc (motorbike/car/bicycle/...)
+  vehicle_type_raw: string | null; // enum server gốc (top-level hoặc vehicle expand)
   vehicle_type: VehicleType | null; // map local (null = desktop chưa hỗ trợ)
-  customer_name: string | null; // parse từ note (server không có cột tên)
-  customer_phone: string | null; // parse từ note (server không có cột SĐT)
+  customer_name: string | null; // expand customer.full_name (fallback parse note legacy)
+  customer_phone: string | null; // expand customer.phone (fallback parse note legacy)
   mobile_code: string | null; // code= trong note (mã mobile-local, chỉ hiển thị)
   package_months: 1 | 3 | 6 | 12 | null; // months= trong note, fallback pass_type
   zone_id: null; // server passes không có field zone → luôn null (= mọi khu)
@@ -55,11 +64,15 @@ export function escapePbFilter(s: string): string {
 }
 
 /**
- * Filter SDK cho hàng chờ demo. Lot = relation id — so sánh trực tiếp.
+ * Filter SDK cho hàng chờ (REAL-CONTRACT v2 + fallback legacy BE-040).
+ * Mới: `status = "pending"` (customer/vehicle id thật, expand ở caller).
+ * Cũ: `suspended + unpaid + note ~ marker` (row demo trước MO-031).
+ * Lot = relation id — so sánh trực tiếp.
  * lot null (desktop chưa cấu hình bãi) → KHÔNG lọc lot (caller báo cờ).
  */
 export function buildPendingRemoteFilter(lot: string | null): string {
-  const base = `status = "suspended" && payment_status = "unpaid" && note ~ "${REMOTE_PENDING_NOTE_PREFIX}"`;
+  const legacy = `(status = "suspended" && payment_status = "unpaid" && note ~ "${REMOTE_PENDING_NOTE_PREFIX}")`;
+  const base = `(status = "pending" || ${legacy})`;
   if (!lot) return base;
   return `${base} && parking_lot = "${escapePbFilter(lot)}"`;
 }
@@ -185,9 +198,58 @@ function monthsFromPassType(passType: string | null): 1 | 3 | 6 | 12 | null {
 }
 
 /**
+ * Đọc object expand PB: SDK trả `expand: {customer: {...}, vehicle: {...}}`,
+ * nhưng record cũ/demo có thể nhúng trực tiếp `customer: {...}`.
+ * Trả null khi thiếu/không phải object (không throw).
+ */
+function expandOf(rec: Record<string, unknown>, key: string): Record<string, unknown> | null {
+  const direct = rec[key];
+  if (direct !== null && typeof direct === 'object' && !Array.isArray(direct)) {
+    const d = direct as Record<string, unknown>;
+    // Relation dạng object nhúng (có field tên/phone/plate) → dùng luôn.
+    if (typeof d.full_name === 'string' || typeof d.name === 'string' || typeof d.phone === 'string' || typeof d.license_plate === 'string' || typeof d.vehicle_type === 'string') {
+      return d;
+    }
+  }
+  const exp = rec.expand;
+  if (exp !== null && typeof exp === 'object' && !Array.isArray(exp)) {
+    const inner = (exp as Record<string, unknown>)[key];
+    if (inner !== null && typeof inner === 'object' && !Array.isArray(inner)) {
+      return inner as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
+/** Tên khách từ expand customer (`full_name` ưu tiên, fallback `name`). */
+function customerNameOf(obj: Record<string, unknown> | null): string | null {
+  if (!obj) return null;
+  const full = obj.full_name;
+  if (typeof full === 'string' && full.trim()) return full.trim().slice(0, 100);
+  const name = obj.name;
+  if (typeof name === 'string' && name.trim()) return name.trim().slice(0, 100);
+  return null;
+}
+
+/** SĐT khách từ expand customer (`phone`). */
+function customerPhoneOf(obj: Record<string, unknown> | null): string | null {
+  if (!obj) return null;
+  const phone = obj.phone;
+  if (typeof phone === 'string' && phone.trim()) {
+    const digits = phone.replace(/[^\d+]/g, '').slice(0, 15);
+    return digits || null;
+  }
+  return null;
+}
+
+/**
  * Map 1 record server → RemotePendingPass. KHÔNG throw với record thiếu field
  * (null-safe) — thiếu gì ghi `import_block_reason`, quầy vẫn thấy dòng.
  * Trả null chỉ khi input không phải object (skip dòng rác, không crash list).
+ *
+ * REAL-CONTRACT v2 (BE-047): `status='pending'` + relation id thật + expand
+ * `customer,vehicle` → field thật (tên/SĐT/biển từ expand, ưu tiên hơn note).
+ * Fallback legacy BE-040: `suspended + unpaid + marker` → parse note như cũ.
  */
 export function mapRemotePass(input: unknown, serverIdFallback = ''): RemotePendingPass | null {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return null;
@@ -196,10 +258,39 @@ export function mapRemotePass(input: unknown, serverIdFallback = ''): RemotePend
   const server_id = idRaw ?? serverIdFallback;
   const note = strOf(rec, 'note');
   const parsed = parsePendingNote(note);
-  const plateRaw = strOf(rec, 'license_plate');
+  const status = strOf(rec, 'status');
+  const paymentStatus = strOf(rec, 'payment_status');
+  const isNewPending = status === 'pending';
+  const isLegacyPending =
+    !!note &&
+    note.startsWith(REMOTE_PENDING_NOTE_PREFIX) &&
+    status === 'suspended' &&
+    paymentStatus === 'unpaid';
+
+  // Relation id thật (string hoặc {id}); legacy row có thể thiếu → null.
+  const server_customer_id = relIdOf(rec, 'customer');
+  const server_vehicle_id = relIdOf(rec, 'vehicle');
+
+  // Expand (SDK `expand.customer/vehicle` hoặc object nhúng trực tiếp).
+  const customerObj = expandOf(rec, 'customer');
+  const vehicleObj = expandOf(rec, 'vehicle');
+
+  // Biển số: top-level trước (server bắt buộc), fallback vehicle expand.
+  const plateTop = strOf(rec, 'license_plate');
+  const plateExp = customerObj === vehicleObj ? null : strOf(vehicleObj ?? {}, 'license_plate');
+  const plateRaw = plateTop ?? plateExp;
   const license_plate = plateRaw ? plateRaw.toUpperCase().replace(/\s+/g, '') : null;
-  const vehicle_type_raw = strOf(rec, 'vehicle_type');
+
+  // Loại xe: top-level trước, fallback vehicle expand.
+  const typeTop = strOf(rec, 'vehicle_type');
+  const typeExp = strOf(vehicleObj ?? {}, 'vehicle_type');
+  const vehicle_type_raw = typeTop ?? typeExp;
   const vehicle_type = mapRemoteVehicleType(vehicle_type_raw);
+
+  // Tên/SĐT: expand trước (field thật), fallback parse note legacy.
+  const customer_name = customerNameOf(customerObj) ?? parsed.name;
+  const customer_phone = customerPhoneOf(customerObj) ?? parsed.phone;
+
   const start_date = strOf(rec, 'start_date');
   const end_date = strOf(rec, 'end_date');
   const priceRaw = numOf(rec, 'price');
@@ -209,10 +300,8 @@ export function mapRemotePass(input: unknown, serverIdFallback = ''): RemotePend
 
   // Lý do chặn đầu tiên (tiếng Việt) — import handler dùng lại để từ chối.
   let block: string | null = null;
-  if (!note || !note.startsWith(REMOTE_PENDING_NOTE_PREFIX)) {
-    block = 'Vé này không phải đăng ký chờ duyệt (thiếu marker PENDING_REVIEW)';
-  } else if (strOf(rec, 'status') !== 'suspended' || strOf(rec, 'payment_status') !== 'unpaid') {
-    block = 'Vé này không ở trạng thái chờ duyệt (chỉ nhập vé suspended + unpaid)';
+  if (!isNewPending && !isLegacyPending) {
+    block = 'Vé này không ở trạng thái chờ duyệt (chỉ nhập vé pending)';
   } else if (!license_plate || license_plate.length < 2) {
     block = 'Thiếu biển số trên máy chủ — không nhập được';
   } else if (!vehicle_type) {
@@ -225,11 +314,13 @@ export function mapRemotePass(input: unknown, serverIdFallback = ''): RemotePend
 
   return {
     server_id,
+    server_customer_id,
+    server_vehicle_id,
     license_plate,
     vehicle_type_raw,
     vehicle_type,
-    customer_name: parsed.name,
-    customer_phone: parsed.phone,
+    customer_name,
+    customer_phone,
     mobile_code: parsed.code,
     package_months: parsed.months ?? monthsFromPassType(pass_type),
     zone_id: null,

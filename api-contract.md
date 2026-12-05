@@ -907,28 +907,38 @@ export interface NotifyTestOutput { quiet: boolean; fired: NotifyFireItem[]; def
 
 ---
 
-## 19. Cầu vé mobile 1 chiều (BE-040, demo nối RV04)
+## 19. Cầu vé mobile 1 chiều (BE-040 demo + BE-047 REAL-CONTRACT v2, nối RV04/MO-031)
 
 Khách đăng ký vé trên mobile (DB local trên điện thoại) → quầy desktop không
-thấy vì khác DB. Server PocketBase ĐÃ có collection `monthly_passes`. Cầu demo:
-mobile POST vé chờ lên server, desktop đọc + nhập 1 vé về local rồi duyệt theo
-luồng cũ. KHÔNG sync 2 chiều full (để P2).
+thấy vì khác DB. Server PocketBase ĐÃ có collection `monthly_passes` — **LIST
+thật 2026-12-05 xác nhận `status` CÓ `pending`** (xem `pb-sync-plan.md` §1 #6).
+Cầu: mobile POST vé pending lên server, desktop đọc + nhập 1 vé về local rồi
+duyệt theo luồng cũ. KHÔNG sync 2 chiều full (để P2).
 
-### 19.1. Vì sao không dùng `status='pending'` trên server
+### 19.1. Trạng thái chờ duyệt (REAL-CONTRACT v2)
 
-Enum server thật (`specs/pb-server-map.json`, collection `monthly_passes`):
-
-```text
-status: active / expired / suspended / cancelled   (KHÔNG có 'pending')
-```
-
-Quy ước demo cho "vé chờ quầy duyệt":
+Enum server thật (`specs/pb-server-map.json` + LIST live):
 
 ```text
-status = 'suspended' + payment_status = 'unpaid' + note mở đầu '[PENDING_REVIEW] ...'
+status: active / expired / suspended / cancelled / pending   ← CÓ 'pending'
 ```
 
-Desktop lọc đúng 3 điều kiện này (+ `parking_lot` khi đã cấu hình bãi).
+Quy ước hàng chờ (BE-047):
+
+```text
+MỚI: status = "pending" (+ parking_lot) — customer/vehicle là id thật,
+     desktop expand `customer,vehicle` lấy full_name/phone + plate.
+CŨ (fallback legacy BE-040): status = "suspended" + payment_status = "unpaid"
+     + note mở đầu '[PENDING_REVIEW] ...' — parse tên/SĐT từ note như trước.
+```
+
+Desktop lọc cả 2 nhánh (OR) + `parking_lot` khi đã cấu hình bãi:
+
+```text
+(status = "pending" || (status = "suspended" && payment_status = "unpaid"
+  && note ~ "[PENDING_REVIEW]")) && parking_lot = "<id>"
+```
+
 Vé `active`/`paid` ngoài luồng (VD duyệt tay trên server) KHÔNG hiện ở hàng chờ.
 
 ### 19.2. IPC desktop mới (guard staff + `pass_sale`, như `passes:list/confirm`)
@@ -955,11 +965,13 @@ Vé `active`/`paid` ngoài luồng (VD duyệt tay trên server) KHÔNG hiện �
 ```ts
 export interface RemotePendingPass {
   server_id: string;
+  server_customer_id: string | null; // BE-047: id relation customer* (đối soát; null = legacy)
+  server_vehicle_id: string | null;  // BE-047: id relation vehicle* (đối soát; null = legacy)
   license_plate: string | null;      // UPPERCASE, strip space
-  vehicle_type_raw: string | null;   // enum server gốc
+  vehicle_type_raw: string | null;   // enum server gốc (top-level hoặc vehicle expand)
   vehicle_type: VehicleType | null;  // null = desktop chưa hỗ trợ (chỉ car/motorbike)
-  customer_name: string | null;      // parse từ note (server KHÔNG có cột)
-  customer_phone: string | null;     // parse từ note (server KHÔNG có cột)
+  customer_name: string | null;      // BE-047: expand customer.full_name (fallback parse note legacy)
+  customer_phone: string | null;     // BE-047: expand customer.phone (fallback parse note legacy)
   mobile_code: string | null;        // code= trong note (mã mobile-local, chỉ hiển thị)
   package_months: 1 | 3 | 6 | 12 | null; // months= trong note (fallback pass_type)
   zone_id: null;                     // server passes KHÔNG có field zone → luôn null
@@ -980,21 +992,24 @@ Luật `import-remote` (trong transaction + `runWithCodeRetry` như H5):
 
 1. `server_id` rỗng → từ chối. Đã nhập cùng phiên app (registry memory) → trả
    vé local cũ + message, không đẻ vé thứ hai.
-2. Fetch `getOne(server_id)` (timeout 8s): 401 → "Phiên online hết hạn — đăng
+2. Fetch `getOne(server_id, {expand: 'customer,vehicle'})` (timeout 8s): 401 → "Phiên online hết hạn — đăng
    nhập lại"; 403 → nhờ system_admin mở rule list; 404 → bảng chưa có; rớt
-   mạng/timeout → message mạng. Vé không còn suspended+unpaid+marker → từ chối
-   ("không ở trạng thái chờ duyệt").
+   mạng/timeout → message mạng. Vé không còn ở trạng thái chờ duyệt (pending
+   mới / legacy suspended+unpaid+marker) → từ chối ("không ở trạng thái chờ duyệt").
 3. Desktop đã cấu hình `parking_lot` mà `record.parking_lot` khác → chặn
    (tránh nhập nhầm bãi). Chưa cấu hình → bỏ qua (demo).
 4. Trùng local: biển số + kỳ hạn giao nhau với vé `pending`/`active` → chặn
    (cùng luật chống chồng H6) — quầy duyệt vé local có sẵn.
 5. `vehicle_type` ngoài car/motorbike (VD bicycle/e_bike/truck) → chặn (local
    `vehicles` CHECK chỉ nhận 2 loại). Ngày/giá server sai → chặn.
-6. Upsert vehicle tối thiểu (giữ xe local đã có; mới → owner_name/phone từ
-   note, rỗng → "Khách mobile"/""). INSERT vé `pending`, `zone_id = NULL`,
-   `price` = giá mobile, `created_by` = staff nhập. Link serverId↔localId giữ
-   **memory** (KHÔNG cột DB mới — restart mất nhưng luật trùng plate ở bước 4
-   vẫn chặn nhập trùng lần 2).
+6. Upsert vehicle tối thiểu + đối soát chủ (BE-047): tên/SĐT từ expand (field
+   thật, parse note chỉ còn fallback legacy). Xe local đã có → GIỮ (không đè);
+   SĐT quầy khác SĐT mobile → message gợi ý đối soát giấy tờ + dùng
+   `vehicles:transfer-owner` (BE-041) khi xác minh đúng chủ mới (vé vẫn nhập
+   để duyệt). Xe mới → tạo `owner_name/phone` từ mobile (rỗng → "Khách mobile"/"").
+   INSERT vé `pending`, `zone_id = NULL`, `price` = giá mobile, `created_by` =
+   staff nhập. Link serverId↔localId giữ **memory** (KHÔNG cột DB mới —
+   restart mất nhưng luật trùng plate ở bước 4 vẫn chặn nhập trùng lần 2).
 
 ### 19.3. CONTRACT cho mobile (flutter làm sau — tên field ĐÚNG schema server)
 
@@ -1003,29 +1018,28 @@ Mobile khi khách đăng ký pending PHẢI POST lên `monthly_passes` đủ fie
 
 | Field server | Giá trị mobile gửi | Ghi chú |
 |---|---|---|
-| `parking_lot*` | id bãi do system_admin cấp | desktop lọc theo đúng id này |
-| `customer*` | id user customer đã login online | demo yêu cầu mobile đã đăng nhập online |
-| `vehicle` | BỎ QUA (không gửi) | xe chưa có trên server là bình thường — desktop tạo vehicle local lúc import (giới hạn: xe server-side không dùng tới) |
+| `parking_lot*` | id bãi do system_admin cấp | desktop lọc theo đúng id này (+ expand khi đọc) |
+| `customer*` | id customer đã login online | BẮT BUỘC (REAL-CONTRACT v2); profile có `user` link + `phone=auth.phone` |
+| `vehicle*` | id vehicle đã tạo trước | BẮT BUỘC (REAL-CONTRACT v2) — tạo `vehicles` trước: `license_plate*` + `parking_lot*` + `vehicle_type*` rồi gắn id |
 | `license_plate*` | biển số UPPERCASE, strip space | desktop `normalizePlate` lại |
 | `vehicle_type*` | `motorbike` hoặc `car` | KHÔNG gửi bicycle/e_bike/truck (desktop chặn import — local CHECK chỉ 2 loại) |
 | `price*` | VND integer ≥ 0 (công thức như quầy) | desktop giữ nguyên, không tính lại |
 | `start_date*` / `end_date*` | `YYYY-MM-DD`, `end > start` | nên cùng quy tắc desktop: `[today, today+60]` |
-| `status` | **`'suspended'`** | KHÔNG gửi `'pending'` — enum server không có, sẽ 400 |
-| `payment_status` | **`'unpaid'`** | cặp với suspended = "chờ duyệt" |
+| `status` | **`'pending'`** | REAL-CONTRACT v2 (server đã có pending — LIST live 2026-12-05) |
+| `payment_status` | **`'unpaid'`** | cặp với pending = "chờ duyệt" |
 | `payment_method` | `cash` / `vietqr` / `bank_transfer` / `momo` | ý định thanh toán (tham khảo) |
 | `pass_type` | `monthly` / `quarterly` / `yearly` | tương ứng gói 1/3/12 tháng |
-| `note` | **`'[PENDING_REVIEW] code=<mã mobile>; name=<họ tên>; phone=<SĐT>; months=<1\|3\|6\|12>; <tự do>'`** | BẮT BUỘC prefix (desktop lọc + parse từ đây vì server thiếu cột tên/SĐT/pass_code/zone). VD: `[PENDING_REVIEW] code=MT-9-0007; name=Nguyen Van A; phone=0901234567; months=3` |
+| `note` | **`'[PENDING_REVIEW] code=<mã mobile>; <tự do>'`** (+ giữ `months=` khi có) | Giữ prefix để tương thích desktop cũ + đối chiếu mã mobile; tên/SĐT LẤY TỪ customer expand (không còn parse note) |
 | `created_by` | không gửi (server tự gán theo auth) | — |
 
-Giới hạn demo (đã chốt, không sửa BE-040):
+Giới hạn demo (đã chốt, cập nhật BE-047):
 
-- Xe chưa có trên server: KHÔNG sao (`vehicle` không gửi — nếu server bắt
-  `vehicle*` mà mobile chưa tạo kịp → POST 400, quầy không thấy; mobile nên
-  tạo `vehicles` trước: `license_plate*` + `parking_lot*` + `vehicle_type*`
-  rồi gắn id vào — desktop vẫn bỏ qua id này).
+- Xe chưa có trên server: mobile tạo `vehicles` trước rồi gắn `vehicle*`
+  (quy ước BE-040 "bỏ qua" đã lỗi thời — server bắt buộc).
 - Vé giới hạn khu trên mobile: server passes KHÔNG có field zone → nhập về
   luôn thành `zone NULL` (= mọi khu); quầy đối soát phạm vi bằng miệng.
-- Tên/SĐT/pass_code mobile: chỉ sống trong `note` (parse best-effort; thiếu
-  key nào → desktop hiện null, vẫn nhập được nếu đủ biển/ngày/giá).
+- Tên/SĐT/pass_code mobile: sống trong `customers` + expand (field thật);
+  `note` chỉ còn mã mobile + tự do (parse best-effort giữ cho legacy).
 - 1 chiều: duyệt/từ chối chỉ đổi DB local quầy, KHÔNG viết ngược lên server
   (P2 mới sync trạng thái + thanh toán online).
+- Đọc desktop yêu cầu auth staff có lot (listRule staff ✓).

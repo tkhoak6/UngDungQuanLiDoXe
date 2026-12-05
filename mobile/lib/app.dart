@@ -373,10 +373,19 @@ class _ParkingAppState extends ConsumerState<ParkingApp> {
     // MO-023 — thử lại vé pending chưa đẩy lên server (nối BE-040):
     // best-effort nền, KHÔNG báo gì ra UI (thiếu mạng/chưa cấu hình bãi
     // thì giữ cờ, lần mở app sau thử tiếp).
+    // MO-031: cần session để ensure profile cha (profile → xe → vé).
     try {
-      await ref.read(passPushRepoProvider).retryPending();
+      await ref.read(passPushRepoProvider).retryPending(user: session);
     } catch (_) {
       // Bỏ qua — cờ pending còn thì lần sau thử lại.
+    }
+    // MO-031 — ensure profile server sau login/register (best-effort nền:
+    // tìm/tạo customers profile, cache id vào idmap; thiếu lot → deferred,
+    // message cũ "quầy chưa thấy…" giữ nguyên, KHÔNG báo đỏ).
+    try {
+      await ref.read(syncRepoProvider).ensureServerProfile(session);
+    } catch (_) {
+      // Bỏ qua — push/pull bên dưới tự ensure lại từng row.
     }
     // MO-026 MOB-1 — 1 vòng push outbox + pull mine-only sau login:
     // best-effort nền, không chặn UI, không báo đỏ (kết quả → syncStatus).

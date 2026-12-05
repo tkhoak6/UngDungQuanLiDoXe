@@ -1,15 +1,23 @@
 /// MO-023 — Cầu vé mobile → server 1 chiều (nối BE-040).
+/// MO-031 REAL-CONTRACT v2 (verify LIVE 2026-12-06): body cũ SAI (status
+/// `suspended` + `customer` = id users + `vehicle` optional) — server thật
+/// bắt 9 field {parking_lot*, customer* (id customers), vehicle* (id
+/// vehicles), license_plate*, vehicle_type*, price*, start_date*, end_date*,
+/// status*}; customer chỉ được create `status='pending'`.
 ///
-/// Contract CHÍNH XÁC theo `api-contract.md` §19.3 (tên field ĐÚNG schema
-/// server `specs/pb-server-map.json`, collection `monthly_passes`):
-/// `status='suspended'` + `payment_status='unpaid'` + `note` mở đầu bằng
-/// `[PENDING_REVIEW] code=…; name=…; phone=…; months=…` (BẮT BUỘC prefix —
-/// server KHÔNG có cột pass_code/tên/SĐT/zone nên desktop parse từ note).
+/// - `status` LUÔN `pending` (active bị chặn — test đã chứng minh).
+/// - `customer` = id row `customers` (KHÔNG phải id auth users).
+/// - `vehicle` BẮT BUỘC (server `vehicle*` required) — thiếu → caller
+///   deferred retry, KHÔNG POST thiếu cha.
+/// - `note` giữ prefix `[PENDING_REVIEW] code=…; name=…; phone=…; months=…`
+///   (desktop BE-047 đọc cả status + prefix).
 ///
-/// File này PURE (không chạm PocketBase/sqflite) để unit-test không cần
-/// mạng. Tác vụ mạng thật nằm ở `repos/pass_push_repo.dart` (best-effort,
-/// KHÔNG bao giờ throw ra UI — thiếu mạng chỉ thử lại lần mở app sau).
+/// Tác vụ mạng thật nằm ở `repos/pass_push_repo.dart` + `repos/sync_repo.dart`
+/// (best-effort, KHÔNG bao giờ throw ra UI).
 library;
+
+import 'server_identity.dart'
+    show serverPassPendingStatus, escapeServerFilterValue;
 
 /// Marker bắt buộc ở đầu `note` — desktop chỉ nhận vé có marker này
 /// (mirror `REMOTE_PENDING_NOTE_PREFIX` trong `src/main/remote-passes.ts`).
@@ -64,39 +72,36 @@ String buildPendingNote({
 String normalizePlateForPush(String plate) =>
     plate.toUpperCase().replaceAll(RegExp(r'\s+'), '');
 
-/// Dựng body POST `monthly_passes` ĐÚNG tên field schema server
-/// (contract §19.3 — sai tên field → server 400, desktop không bao giờ thấy).
-/// - `vehicle`: BỎ QUA (không gửi) khi null — xe chưa có trên server là
-///   bình thường, desktop tạo vehicle local lúc import.
+/// Dựng body POST `monthly_passes` ĐÚNG schema server thật
+/// (MO-031 REAL-CONTRACT v2 — body cũ MO-023 SAI: `suspended` + customer là
+/// id users + vehicle optional → server từ chối/thiếu cha).
+/// - `customerId`: id row `customers` (profile của chính mình).
+/// - `vehicleId`: BẮT BUỘC (server `vehicle*` required).
+/// - `status`: LUÔN `pending` (server chặn create `active`).
+/// - `payment_status`/`payment_method`/`pass_type` cũ BỎ (server không dùng —
+///   PB bỏ qua field lạ nhưng không gửi để body đúng 9 bắt buộc + note).
 /// - `created_by`: không gửi (server tự gán theo auth).
-/// - `payment_method`: ý định thanh toán (tham khảo) — mobile trả tiền tại
-///   quầy nên luôn `cash`.
 Map<String, dynamic> buildMonthlyPassBody({
   required String parkingLotId,
   required String customerId,
+  required String vehicleId,
   required String licensePlate,
   required String vehicleType,
   required int price,
   required String startDate,
   required String endDate,
   required String note,
-  String? passType,
-  String? vehicleId,
-  String paymentMethod = 'cash',
 }) {
   return {
     'parking_lot': parkingLotId,
     'customer': customerId,
-    if (vehicleId != null) 'vehicle': vehicleId,
+    'vehicle': vehicleId,
     'license_plate': normalizePlateForPush(licensePlate),
     'vehicle_type': vehicleType,
     'price': price,
     'start_date': startDate,
     'end_date': endDate,
-    'status': 'suspended',
-    'payment_status': 'unpaid',
-    'payment_method': paymentMethod,
-    if (passType != null) 'pass_type': passType,
+    'status': serverPassPendingStatus,
     'note': note,
   };
 }
@@ -119,8 +124,9 @@ Map<String, dynamic> buildVehicleBody({
 
 /// Escape giá trị cho filter PocketBase (`"` + `\` — mirror desktop
 /// `escapePbFilter` trong `src/main/remote-passes.ts`).
-String escapePbFilterValue(String s) =>
-    s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+/// MO-031: alias cũ giữ tương thích — logic thật nằm ở
+/// `server_identity.escapeServerFilterValue`.
+String escapePbFilterValue(String s) => escapeServerFilterValue(s);
 
 /// Phân loại lỗi POST thành 3 nhóm (pure theo statusCode — caller map
 /// Timeout/Socket → null = offline):

@@ -1,3 +1,58 @@
+# MO-031 — Đẩy vé luồng thật (schema server thật, nối MO-029)
+
+## Bối cảnh (REAL-CONTRACT v2 — verify LIVE 06/12/2026, server https://mqaue7.bot-keep.xyz, test 2 tài khoản rác + dọn sạch)
+
+- `users.createRule` đã mở guest customer-only; payload MO-029 đúng (email/name/status).
+- `customers`: {parking_lot*, full_name*, phone, user (relation→users)} — customer được tạo profile của chính mình NẾU `phone = auth.phone`. List/view theo link cũ (auth.customer) nên app PHẢI cache server-id từ response create (idmap có sẵn), không list lại được.
+- `vehicles`: {parking_lot*, license_plate*, vehicle_type*, customer?} — customer được tạo.
+- `monthly_passes`: BẮT BUỘC 9 field {parking_lot*, customer* (id customers), vehicle* (id vehicles), license_plate*, vehicle_type*, price*, start_date*, end_date*, status*}; status CÓ `pending`; customer chỉ được create `status='pending'` (active bị chặn — test đã chứng minh).
+- Đọc: A thấy 1 vé mình, B thấy 0, B xem vé A bị chặn, guest thấy rỗng. List passes của mình qua link `customer.user = auth.id` (server đã mở) — KHÔNG cần `users.customer`.
+
+## Body cũ SAI chỗ nào (MO-023)
+
+- `status='suspended'` → server thật bắt `pending` (active bị chặn).
+- `customer` = id auth record (users) → phải là id row `customers`.
+- `vehicle` optional/bỏ qua → server `vehicle*` required (thiếu → 400).
+- Kèm `payment_status/payment_method/pass_type` server không dùng → bỏ (body giờ đúng 9 bắt buộc + note).
+
+## Thay đổi (chỉ `mobile/*`, KHÔNG đụng desktop/server, KHÔNG đổi UI luồng — giữ snackbar MO-024/027)
+
+| File | Sửa |
+| ---- | --- |
+| `lib/data/server_identity.dart` (mới, pure) | `buildCustomerBody` {lot, full_name, phone, user}; `customersMineFilter` (`user = auth.id`); `vehiclesMineFilter`/`passesMineFilter` (`lot + customer.user = auth.id`); `escapeServerFilterValue`; `serverPassPendingStatus='pending'` |
+| `lib/data/remote_pass_push.dart` | `buildMonthlyPassBody` THẬT: `vehicleId` required, `status` luôn `pending`, bỏ `payment_status/payment_method/pass_type`/`created_by`; header comment REAL-CONTRACT v2; `escapePbFilterValue` alias về identity (giữ tương thích) |
+| `lib/repos/server_profile_repo.dart` (mới) | `ensureServerCustomer` (idmap `customers`→local user trước → list `user=auth.id` best-effort → create → trùng unique thì tìm lại; thiếu lot/offline/lỗi → null deferred) + `ensureServerVehicle` (idmap → create → trùng biển tìm lại) + cache idmap; best-effort KHÔNG throw |
+| `lib/repos/pass_push_repo.dart` | `pushOne(p, {user})` + `retryPending({user})`: thứ tự profile → xe → vé; thiếu cha → deferred (giữ pending, retry sau; thiếu lot → `skippedNoLot`, thiếu xe → `serverError`, chưa login/user null → `skippedNoSession`); body 9 field + pending + prefix; cache idmap passes; ctor + AppDb (cho idmap); KHÔNG còn `_ensureVehicleId` riêng (dùng repo chung) |
+| `lib/repos/sync_repo.dart` | `_pushAll/_pushOne` + `serverCustomerId` (ensure 1 lần/vòng; null → vehicles/passes `deferred`); `_pushVehicle` cần cha customers; `_pushPass` cần cha + `vehicle*` bắt buộc (thiếu → deferred, KHÔNG POST thiếu cha), body mới; `_pullVehicles/_pullPasses` filter mới `customer.user = auth.id`; + public `ensureServerProfile(user)` |
+| `lib/state/providers.dart` | `passPushRepoProvider` + db; + `serverProfileRepoProvider` |
+| `lib/screens/customer_more.dart` | `_submit` truyền `user: me` vào `pushOne` (để ensure cha) |
+| `lib/app.dart` | `_maybeLaunchSweep`: `retryPending(user: session)` + `ensureServerProfile(session)` best-effort sau login/register (thiếu lot → deferred, message cũ, KHÔNG báo đỏ) |
+| `test/remote_pass_push_mo023_test.dart` | Cập nhật 3 tests body theo REAL-CONTRACT v2 (9 field + pending + vehicle bắt buộc + không còn payment/pass_type) — contract LIVE mới thay §19.3 cũ |
+| `test/server_push_real_mo031_test.dart` (mới, 12 tests) | customer body 4 field; pass body 9 field + pending + prefix + customer là id customers; 4 tests filter link mới + escape; 3 tests deferred (thiếu lot/xe/note); 2 tests giữ nguyên loại xe/tháng |
+
+## Luồng sau sửa (theo hợp đồng)
+
+1. Sau login/register → `ensureServerProfile()`: tìm (idmap → list `user=auth.id`) / tạo `customers` {lot, full_name, phone=auth.phone, user=auth.id}, cache id vào idmap; thiếu lot → deferred + message cũ "Đã lưu trên máy — quầy chưa thấy…" (không báo đỏ).
+2. Đăng ký vé → `ensureServerVehicle()` (tìm qua idmap → tạo {lot, customer, plate, type}, cache) → POST pass đủ 9 field + `status='pending'` + giữ prefix `[PENDING_REVIEW]` trong note.
+3. Thiếu cha → deferred retry (lần mở app sau); pull vé/xe của mình qua `customer.user = auth.id`.
+
+## Giới hạn còn lại (ghi rõ — không phải bug)
+
+1. **`users.customer` link: server không cho tự link** — app KHÔNG đọc/ghi link này; identity đi qua `customers.user = auth.id` + idmap cache (ghi rõ trong code + summary).
+2. **Vé giới hạn khu → `zone NULL`** (= mọi khu, passes server không có field zone); quầy đối soát bằng miệng (giữ từ MO-023).
+3. **Tên/SĐT/pass_code chỉ trong `note`** (parse best-effort desktop BE-047 đọc cả status + prefix).
+4. **1 chiều** — không sync trạng thái duyệt + thanh toán ngược (P2).
+5. Chưa cover trên VM: POST thật lên server staging + multi-user A/B như test LIVE (cần mạng + lot + 2 tài khoản thật); migration idmap `customers` trên DB cũ (chạy lại 0 lỗi nhưng chưa có row thật).
+
+## Verification (06/12/2026, Flutter 3.47.9, `D:\flutter\bin\flutter.bat`)
+
+- `flutter analyze` → **No issues found!**
+- `flutter test` → **All tests passed! (225 tests: 213 cũ + 12 mới MO-031)**
+- grep `print(|debugPrint(` trong `lib/` → 3 hit đều là tên hàm `fingerprint` (không phải log)
+- KHÔNG chạy app, KHÔNG đụng desktop (theo contract).
+
+---
+
 # MO-030 — Build lại APK có fix đăng ký (nối MO-029)
 
 - Build từ commit `a0091a8` (MO-029 đã verify): `flutter analyze` → **No issues found!**; `flutter build apk --release` → `mobile/build/app/outputs/flutter-apk/app-release.apk` (**115.6MB**, 121.178.820 bytes, byte-identical với build cùng commit — minify disabled, JDK 25, KHÔNG sửa code, KHÔNG đụng desktop/server, KHÔNG upload — @leader tự upload). `verified` (build scope).

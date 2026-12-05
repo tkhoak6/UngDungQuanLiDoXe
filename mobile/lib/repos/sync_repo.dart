@@ -9,9 +9,11 @@ import 'package:sqflite/sqflite.dart';
 
 import '../data/pb_client.dart';
 import '../data/remote_pass_push.dart';
+import '../data/server_identity.dart';
 import '../data/sync_engine.dart';
 import '../db/app_db.dart';
 import '../models/entities.dart';
+import 'server_profile_repo.dart';
 
 /// MO-026 MOB-1 — Worker đồng bộ mobile (mirror desktop BE-043→046, thu gọn).
 ///
@@ -180,7 +182,12 @@ class SyncRepo {
     var pullFailed = 0;
     var payBlocked = await _getPayBlockedFlag();
     try {
-      final pr = await _pushAll(pb, lot: lot, customerId: customerId, devId: devId);
+      final pr = await _pushAll(pb,
+          lot: lot,
+          customerId: customerId,
+          devId: devId,
+          authUserId: customerId,
+          user: user);
       pushed = pr.pushed;
       payBlocked = pr.payBlocked;
     } catch (_) {
@@ -227,11 +234,30 @@ class SyncRepo {
 
   /// Đẩy outbox theo thứ tự §2.4. Trả số row đã synced + cờ gate lite
   /// (đã persist — xem [_getPayBlockedFlag]).
+  /// MO-031 — đảm bảo profile server sau login/register (public để
+  /// `app.dart` gọi best-effort sau login). Null = deferred (thiếu
+  /// lot/offline/lỗi — giữ message cũ, KHÔNG báo đỏ).
+  Future<String?> ensureServerProfile(AppUser user) async {
+    final PbClient? pb;
+    try {
+      pb = await _pbLoader().timeout(const Duration(seconds: 8));
+    } catch (_) {
+      return null;
+    }
+    if (pb == null || !pb.hasSession) return null;
+    final authId = pb.client.authStore.record?.id;
+    if (authId == null || authId.isEmpty) return null;
+    return ServerProfileRepo(_db, _pbLoader)
+        .ensureServerCustomer(user: user, authUserId: authId);
+  }
+
   Future<({int pushed, bool payBlocked})> _pushAll(
     PbClient pb, {
     required String lot,
     required String customerId,
     required String devId,
+    required String authUserId,
+    AppUser? user,
   }) async {
     final persistedBlocked = await _getPayBlockedFlag();
     final d = await _db.db;
@@ -259,6 +285,14 @@ class SyncRepo {
     // cho tới khi 1 payment đẩy thành công (mở khóa) — thu ngân thấy dòng
     // vàng trong SyncStatusLine suốt thời gian khóa.
     var payBlocked = persistedBlocked;
+    // MO-031: profile cha cho vehicles/passes (REAL-CONTRACT v2).
+    // Null (thiếu lot/offline/lỗi) → 2 nhóm này deferred từng row, các
+    // nhóm khác vẫn đẩy bình thường.
+    String? serverCustomerId;
+    if (user != null) {
+      serverCustomerId = await ServerProfileRepo(_db, _pbLoader)
+          .ensureServerCustomer(user: user, authUserId: authUserId);
+    }
     for (final r in rows) {
       final id = r['id'] as int;
       final entity = r['entity'] as String;
@@ -270,7 +304,9 @@ class SyncRepo {
           entityId: r['entity_id'] as int,
           lot: lot,
           customerId: customerId,
-          devId: devId);
+          devId: devId,
+          authUserId: authUserId,
+          serverCustomerId: serverCustomerId);
       if (res == _PushOutcome.pushed) {
         ok++;
         if (entity == 'payments') {
@@ -307,15 +343,17 @@ class SyncRepo {
     required String lot,
     required String customerId,
     required String devId,
+    required String authUserId,
+    String? serverCustomerId,
   }) async {
     try {
       switch (entity) {
         case 'vehicles':
           return await _pushVehicle(pb, d,
-              rowId: rowId, localId: entityId, lot: lot, customerId: customerId, devId: devId);
+              rowId: rowId, localId: entityId, lot: lot, customerId: customerId, devId: devId, authUserId: authUserId, serverCustomerId: serverCustomerId);
         case 'passes':
           return await _pushPass(pb, d,
-              rowId: rowId, localId: entityId, lot: lot, customerId: customerId, devId: devId);
+              rowId: rowId, localId: entityId, lot: lot, customerId: customerId, devId: devId, authUserId: authUserId, serverCustomerId: serverCustomerId);
         case 'reservations':
           return await _pushReservation(pb, d,
               rowId: rowId, localId: entityId, lot: lot, customerId: customerId, devId: devId);
@@ -427,6 +465,8 @@ class SyncRepo {
     required String lot,
     required String customerId,
     required String devId,
+    required String authUserId,
+    String? serverCustomerId,
   }) async {
     final rows =
         await d.query('vehicles', where: 'id = ?', whereArgs: [localId], limit: 1);
@@ -441,12 +481,16 @@ class SyncRepo {
       await _markSynced(d, rowId, note: '[SKIP] vehicle-type');
       return _PushOutcome.pushed;
     }
+    // MO-031: xe server cần cha `customers` — thiếu → deferred retry.
+    if (serverCustomerId == null || serverCustomerId.isEmpty) {
+      return _PushOutcome.deferred;
+    }
     final existing = await _remoteId(d, 'vehicles', localId);
     final body = buildVehicleBody(
       licensePlate: plate,
       parkingLotId: lot,
       vehicleType: vtype,
-      customerId: customerId,
+      customerId: serverCustomerId,
     );
     final rec = existing == null
         ? await pb.client.collection('vehicles').create(body: body).timeout(PbClient.rpcTimeout)
@@ -464,6 +508,8 @@ class SyncRepo {
     required String lot,
     required String customerId,
     required String devId,
+    required String authUserId,
+    String? serverCustomerId,
   }) async {
     final rows = await d.rawQuery('''
 SELECT p.*, v.license_plate, v.vehicle_type FROM monthly_passes p
@@ -487,6 +533,10 @@ JOIN vehicles v ON v.id = p.vehicle_id WHERE p.id = ? LIMIT 1''', [localId]);
       await _clearLocalFlag(d, 'passes', localId);
       return _PushOutcome.pushed;
     }
+    // MO-031 REAL-CONTRACT v2: vé cần cha `customers` — thiếu → deferred.
+    if (serverCustomerId == null || serverCustomerId.isEmpty) {
+      return _PushOutcome.deferred;
+    }
     // Dependency: vehicle trước (idempotent — đã map thì tái dùng).
     var vehicleRemote = await _remoteId(
         d, 'vehicles', (p['vehicle_id'] as int?) ?? -1);
@@ -494,7 +544,11 @@ JOIN vehicles v ON v.id = p.vehicle_id WHERE p.id = ? LIMIT 1''', [localId]);
         plate: (p['license_plate'] as String?) ?? '',
         lot: lot,
         vehicleType: vtype,
-        customerId: customerId);
+        customerId: serverCustomerId);
+    // MO-031: `vehicle*` BẮT BUỘC — thiếu xe → deferred, KHÔNG POST thiếu cha.
+    if (vehicleRemote == null || vehicleRemote.isEmpty) {
+      return _PushOutcome.deferred;
+    }
     final note = buildPendingNote(
       passCode: (p['pass_code'] as String?) ?? '',
       customerName: (p['customer_name'] as String?) ?? '',
@@ -504,15 +558,14 @@ JOIN vehicles v ON v.id = p.vehicle_id WHERE p.id = ? LIMIT 1''', [localId]);
     );
     final body = buildMonthlyPassBody(
       parkingLotId: lot,
-      customerId: customerId,
+      customerId: serverCustomerId,
+      vehicleId: vehicleRemote,
       licensePlate: (p['license_plate'] as String?) ?? '',
       vehicleType: vtype,
       price: (p['price'] as int?) ?? 0,
       startDate: (p['start_date'] as String?) ?? '',
       endDate: (p['end_date'] as String?) ?? '',
       note: note,
-      passType: passTypeForMonths(months),
-      vehicleId: vehicleRemote,
     );
     final existing = await _remoteId(d, 'passes', localId);
     final rec = existing == null
@@ -1129,6 +1182,9 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
+  /// MO-031 — pull xe của mình qua link mới `customer.user = auth.id`
+  /// (server đã mở; filter cũ `customer = users.id` SAI — customer là id
+  /// row `customers`, không phải id auth).
   Future<int?> _pullVehicles(PbClient pb,
       {required String lot, required String customerId, required String devId, required String phone}) async {
     late List<RecordModel> items;
@@ -1136,8 +1192,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
       final res = await pb.client.collection('vehicles').getList(
           page: 1,
           perPage: 200,
-          filter:
-              '${_lotFilter(lot)} && customer = "$customerId"',
+          filter: vehiclesMineFilter(parkingLotId: lot, authUserId: customerId),
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
@@ -1210,6 +1265,9 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
     }
   }
 
+  /// MO-031 — pull vé của mình qua link mới `customer.user = auth.id`
+  /// (verify bằng filter này: A thấy 1 vé mình, B thấy 0, B xem vé A bị
+  /// chặn, guest rỗng). Filter cũ `customer = users.id` SAI.
   Future<int?> _pullPasses(PbClient pb,
       {required String lot, required String customerId, required String devId, required String phone}) async {
     late List<RecordModel> items;
@@ -1217,7 +1275,7 @@ JOIN vehicles v ON v.id = s.vehicle_id WHERE s.id = ? LIMIT 1''', [localId]);
       final res = await pb.client.collection('monthly_passes').getList(
           page: 1,
           perPage: 200,
-          filter: '${_lotFilter(lot)} && customer = "$customerId"',
+          filter: passesMineFilter(parkingLotId: lot, authUserId: customerId),
           sort: 'updated').timeout(PbClient.rpcTimeout);
       items = res.items;
     } catch (_) {
