@@ -1,3 +1,9 @@
+# MO-030 — Build lại APK có fix đăng ký (nối MO-029)
+
+- Build từ commit `a0091a8` (MO-029 đã verify): `flutter analyze` → **No issues found!**; `flutter build apk --release` → `mobile/build/app/outputs/flutter-apk/app-release.apk` (**115.6MB**, 121.178.820 bytes, byte-identical với build cùng commit — minify disabled, JDK 25, KHÔNG sửa code, KHÔNG đụng desktop/server, KHÔNG upload — @leader tự upload). `verified` (build scope).
+
+---
+
 # MO-029 — Sửa payload đăng ký khớp schema server (nối syncAccountNow fail)
 
 ## Bối cảnh (verify LIST thật 2026-12-06, server https://mqaue7.bot-keep.xyz)
