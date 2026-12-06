@@ -10,7 +10,7 @@
 - Đăng nhập: `admin` / `Admin@123` (quản trị) hoặc `staff01` / `Staff@123` (nhân viên)
 
 ## 2. Điện thoại — app khách (Android)
-- Link: https://gofile.io/d/8qCQKabf
+- Link: https://github.com/tkhoak6/UngDungQuanLiDoXe/releases/download/v0.4.1-mobile/BaiXeThongMinh-mobile-0.4.1.apk
 - File: `app-release.apk` (~116 MB) — cho phép "cài app lạ" khi máy hỏi
 - Tài khoản demo: `0912345678` / `123456`
 - Sau khi đăng nhập: Cá nhân → biểu tượng máy chủ → ô ID bãi nhập
